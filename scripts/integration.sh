@@ -57,24 +57,15 @@ EOF
 # guidance -> stderr) into a file and reference it as a {file:} secret ref, as an operator would.
 "$BUSBAR_BIN" --generate-signing-key > "$WORK/signing.key" 2>/dev/null
 [ -s "$WORK/signing.key" ] || { echo "--generate-signing-key produced no key" >&2; exit 1; }
-# ── admin-auth config grammar: PROBED, never assumed ──────────────────────────────────────────
-# The admin-token provider is declared two incompatible ways depending on the engine:
-#   1.5.3+ : define once under top-level `identity-providers:`, reference by BARE NAME from
-#            `auth.admin_auth:`. The inline form is RETIRED and fail-closes at boot.
-#   ≤1.5.2 : the inline `auth.admin_auth: [- admin-tokens: {…}]` entry form. The top-level
-#            `identity-providers:` key does not exist and is rejected as an unknown field.
-# This script is run against BOTH (the paired same-branch engine and the last released one), so it
-# cannot hard-code either. `busbar --version` cannot discriminate — core `dev` carried the 1.5.3
-# grammar while still reporting `busbar 1.5.2` — so this is a real CAPABILITY probe: write the
-# modern form, ask the engine's own `--validate` (no server, no network, no state), and fall back
-# ONLY on the exact "unknown field `identity-providers`" rejection. Any other validation error is
-# a genuine failure and is surfaced as one.
+# ── admin-auth config grammar ─────────────────────────────────────────────────────────────────
+# The admin-token provider is defined once under top-level `identity-providers:` and referenced by
+# BARE NAME from `auth.admin_auth:` (1.5.3 and later). The pre-1.5.3 inline form is not supported.
 # From 1.6.0 the version IS the discriminator (see "Which grammar" below). The 1.6.0 operator
 # credential is still `token:` on the `admin-tokens` definition, but ONLY a distribution that links
 # the admin-tokens plugin knows that word: core's bare composition root (no plugins) reads the
 # operator words as empty and rejects `token:` as meaningless (BUSBAR-3015). So the 1.6.0 fixture
 # must be run against the default distribution (dist/default), which CI builds for core >= 1.6.0.
-write_config() { # $1 = grammar: v1.6.0 | modern (1.5.3-1.5.5) | legacy (<=1.5.2)
+write_config() { # $1 = grammar: v1.6.0 | modern (1.5.3-1.5.5)
   # JSON is also YAML. Keep the ORIGINAL operator document available for config apply: the
   # redacted GET /config view is a topology projection, never a round-trippable deploy config.
   python3 - "$1" "$WORK" "$PORT" "$ADMIN_PORT" "$BUSBAR_CONFIG" <<'PY'
@@ -88,12 +79,9 @@ config = {
     'models': {'m': {'provider': 'mock'}},
 }
 token = {'token': {'env': 'BUSBAR_ADMIN_TOKEN'}}
-if grammar == 'legacy':
-    config['auth']['admin_auth'] = [{'admin-tokens': token}]
-else:
-    config['identity-providers'] = {'admin-tokens': {'module': 'admin-tokens', **token}}
-    config['auth']['admin_auth'] = ['admin-tokens']
-    config['store'] = {'module': 'memory'}
+config['identity-providers'] = {'admin-tokens': {'module': 'admin-tokens', **token}}
+config['auth']['admin_auth'] = ['admin-tokens']
+config['store'] = {'module': 'memory'}
 pathlib.Path(target).write_text(json.dumps(config))
 # A visible topology change proves the returned acknowledgement was actually installed.
 config['models']['apply-proof'] = {'provider': 'mock'}
@@ -108,7 +96,7 @@ PY
 # `busbar --version` prints `busbar <semver>`. A core at or past 1.6.0 gets the 1.6.0 fixture and
 # it is held STRICT: `--validate` must accept it, with no fallback to an older grammar (a 1.6.0
 # core that rejects its own fixture is a real failure, never a vintage difference). An older core
-# gets the 1.5.x grammar, where the capability probe above still separates 1.5.3+ from <=1.5.2.
+# gets the 1.5.x identity-providers grammar.
 CORE_VERSION=$("$BUSBAR_BIN" --version | awk '{print $2}')
 [ -n "$CORE_VERSION" ] || { echo "could not read a version from '$BUSBAR_BIN --version'" >&2; exit 1; }
 # `sort -V` puts the smaller of the two first; the core is >= 1.6.0 iff 1.6.0 sorts first (or ties).
@@ -127,19 +115,9 @@ else
   GRAMMAR=modern
   write_config modern
   if ! "$BUSBAR_BIN" --validate > "$WORK/validate.log" 2>&1; then
-    if grep -q 'unknown field `identity-providers`' "$WORK/validate.log"; then
-      GRAMMAR=legacy
-      write_config legacy
-      if ! "$BUSBAR_BIN" --validate > "$WORK/validate.log" 2>&1; then
-        echo "neither admin_auth grammar validates against this busbar:" >&2
-        cat "$WORK/validate.log" >&2
-        exit 1
-      fi
-    else
-      echo "config fixture rejected by busbar --validate (not a grammar-vintage difference):" >&2
-      cat "$WORK/validate.log" >&2
-      exit 1
-    fi
+    echo "config fixture rejected by busbar --validate:" >&2
+    cat "$WORK/validate.log" >&2
+    exit 1
   fi
 fi
 echo "admin_auth config grammar: $GRAMMAR ($("$BUSBAR_BIN" --version))"

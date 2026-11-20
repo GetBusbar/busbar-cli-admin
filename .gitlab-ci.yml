@@ -1,0 +1,27 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+
+stages: [check]
+
+default:
+  tags: [size-m]
+  interruptible: true
+  retry: { max: 2, when: [runner_system_failure, stuck_or_timeout_failure, scheduler_failure] }
+
+variables:
+  GIT_DEPTH: "1"
+
+rust-check:
+  before_script:
+    # /opt/rustup is read-only on the runner VMs: keep toolchain and registry in the workspace.
+    - export RUSTUP_HOME=$CI_PROJECT_DIR/.rustup CARGO_HOME=$CI_PROJECT_DIR/.cargo-home
+  stage: check
+  script:
+    - rustc --version
+    - cargo fmt --check
+    - cargo build --locked --all-targets
+    - cargo clippy --locked --all-targets -- -D warnings
+    - cargo test --locked

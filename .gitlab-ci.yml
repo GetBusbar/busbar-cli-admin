@@ -15,6 +15,9 @@ variables:
   GIT_DEPTH: "1"
 
 rust-check:
+  before_script:
+    # /opt/rustup is read-only on the runner VMs: keep toolchain and registry in the workspace.
+    - export RUSTUP_HOME=$CI_PROJECT_DIR/.rustup CARGO_HOME=$CI_PROJECT_DIR/.cargo-home
   stage: check
   script:
     - rustc --version

@@ -1,14 +1,21 @@
 # busbar-admin
 
+[![CI](https://github.com/GetBusbar/busbar-admin/actions/workflows/ci.yml/badge.svg)](https://github.com/GetBusbar/busbar-admin/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/GetBusbar/busbar-admin/branch/main/graph/badge.svg)](https://codecov.io/gh/GetBusbar/busbar-admin)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 A human-facing CLI for the [busbar](https://github.com/GetBusbar) gateway's **admin API**
 (`/api/v1/admin`). It speaks the frozen v1 contract over HTTP/HTTPS with a thin, hand-rolled
 client (no OpenAPI generator), so it's small and easy to extend.
 
-The contract it targets is committed at [`openapi.json`](openapi.json) (busbar **1.5.2**). Drift is
-caught two ways: CI compares that spec's version against the latest busbar release, and a set of
-contract tests compares the client's own structs against the spec's schemas field by field — locally
-against the committed copy, and in CI against core's spec at the paired branch. The second check is
-the one that sees a shape change made under an unchanged version stamp.
+The contract it targets is committed at [`openapi.json`](openapi.json) (busbar **1.5.4**);
+CI compares that spec's version against the latest busbar release so drift is visible.
+
+Because the client is hand-rolled, a version match is not a shape match:
+[`tests/openapi_conformance.rs`](tests/openapi_conformance.rs) loads that same committed
+`openapi.json` and checks every request/response type in `src/client.rs` against its schema, field
+set, required/nullable-ness, and endpoint wiring. Renaming a Rust field, making a required field
+optional, or resyncing a spec that grew a property all fail `cargo test`.
 
 ## Install
 

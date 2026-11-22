@@ -7,7 +7,7 @@ workflow:
 stages: [check]
 
 default:
-  tags: [size-m]
+  tags: [size-m-arm]
   interruptible: true
   retry: { max: 2, when: [runner_system_failure, stuck_or_timeout_failure, scheduler_failure] }
 

@@ -83,8 +83,9 @@ const UPLOAD_CHUNK: usize = 3 * 16 * 1024;
 ///
 /// The serde route held the whole tarball, its base64 `String`, and then a second, growing copy
 /// of that string inside the JSON body: roughly 4–5x the tarball at peak. This reads a fixed
-/// chunk at a time into one exactly-sized body, so the peak is the body itself (4/3 of the
-/// tarball). Base64 output needs no JSON escaping, so the bytes are the same.
+/// chunk at a time into a body sized from the file metadata. If the file length is unknown or
+/// grows, the request buffer grows as needed, capped at the maximum allowed body size. Base64
+/// output needs no JSON escaping, so the bytes are the same.
 ///
 /// Errors keep the old order and wording: the open and read failures and the size limit are
 /// reported as `read_local` reports them, and only then a missing `file` name.
@@ -97,21 +98,27 @@ pub(crate) fn plugin_upload_body(
     use base64::Engine as _;
     const PREFIX: &[u8] = b"{\"file\":";
     const MIDDLE: &[u8] = b",\"tarball_b64\":\"";
+    const SUFFIX: &[u8] = b"\"}";
     let reader = std::fs::File::open(tarball)
         .with_context(|| format!("opening {label} {}", tarball.display()))?;
-    let mut body = if let Some(name) = file {
+    let (mut body, max_body_len) = if let Some(name) = file {
         // Size the body from the escaped name so it can hold the full payload without growing.
         let name = serde_json::to_vec(name).context("encoding the plugin file name")?;
+        let overhead = PREFIX.len() + name.len() + MIDDLE.len() + SUFFIX.len();
         let encoded_hint = base64::encoded_len(size_hint(&reader, limit), true).unwrap_or(0);
-        let mut body =
-            Vec::with_capacity(PREFIX.len() + name.len() + MIDDLE.len() + encoded_hint + 2);
+        let max_body_len = usize::try_from(limit)
+            .ok()
+            .and_then(|limit| base64::encoded_len(limit, true))
+            .and_then(|encoded| overhead.checked_add(encoded))
+            .unwrap_or(usize::MAX);
+        let mut body = Vec::with_capacity(overhead + encoded_hint);
         body.extend_from_slice(PREFIX);
         body.extend_from_slice(&name);
         body.extend_from_slice(MIDDLE);
-        body
+        (body, max_body_len)
     } else {
         // Read and enforce the limit even without a name to preserve the error order.
-        Vec::new()
+        (Vec::new(), 0)
     };
 
     let mut reader = reader.take(limit + 1);
@@ -132,7 +139,16 @@ pub(crate) fn plugin_upload_body(
         if filled > 0 && file.is_some() {
             let start = body.len();
             let encoded = base64::encoded_len(filled, true).context("plugin tarball too large")?;
-            body.resize(start + encoded, 0);
+            let end = start + encoded;
+            let required = end + SUFFIX.len();
+            if required > body.capacity() {
+                // Keep geometric growth for inputs without a reliable size hint, but avoid
+                // reserving a larger buffer than any request this upload can produce.
+                let doubled = body.capacity().saturating_mul(2);
+                let capacity = doubled.min(max_body_len).max(required);
+                body.reserve_exact(capacity - start);
+            }
+            body.resize(end, 0);
             base64::engine::general_purpose::STANDARD
                 .encode_slice(&chunk[..filled], &mut body[start..])
                 .map_err(|_| anyhow!("encoding the plugin tarball"))?;
@@ -145,7 +161,7 @@ pub(crate) fn plugin_upload_body(
         file.is_some(),
         "tarball path has no usable filename; pass --file"
     );
-    body.extend_from_slice(b"\"}");
+    body.extend_from_slice(SUFFIX);
     Ok(body)
 }
 

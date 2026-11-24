@@ -24,12 +24,12 @@ cargo test --locked
 build_executable() {
   local directory=$1 binary=$2
   (cd "$directory" && cargo build --release --locked --bin "$binary" --message-format=json) |
-    jq -ers --arg binary "$binary" '
-      [.[] | select(.reason == "compiler-artifact" and .target.name == $binary)
-       | select(.target.kind | index("bin"))
-       | .executable | select(type == "string" and length > 0)]
-      | if length == 1 then .[0]
-        else error("expected exactly one executable artifact for " + $binary) end'
+    jq -ern --arg binary "$binary" '
+      reduce (inputs | select(.reason == "compiler-artifact" and .target.name == $binary)
+              | select(.target.kind | index("bin"))
+              | .executable | select(type == "string" and length > 0)) as $path
+        (null; if . == null then $path else error("multiple executables for " + $binary) end)
+      // error("missing executable for " + $binary)'
 }
 
 admin=$(build_executable "$PWD" busbar-admin)

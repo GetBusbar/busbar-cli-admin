@@ -26,6 +26,14 @@ cleanup() {
   fi
   if [ -n "$BUSBAR_PID" ]; then
     kill "$BUSBAR_PID" 2>/dev/null || true
+    # Poll in this shell: no watchdog helper is left sleeping after ordinary exits.
+    for _ in {1..20}; do
+      kill -0 "$BUSBAR_PID" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$BUSBAR_PID" 2>/dev/null; then
+      kill -KILL "$BUSBAR_PID" 2>/dev/null || true
+    fi
     wait "$BUSBAR_PID" 2>/dev/null || true
   fi
   rm -rf "$WORK"
@@ -120,7 +128,12 @@ BUSBAR_PID=$!
 # Wait for the admin listener (a clean `info` is the readiness signal).
 ready=0
 for _ in $(seq 1 60); do
-  if "$ADM" info >/dev/null 2>&1; then ready=1; break; fi
+  kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited before readiness" >&2; exit 1; }
+  if "$ADM" info >/dev/null 2>&1; then
+    kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited during readiness" >&2; exit 1; }
+    ready=1
+    break
+  fi
   sleep 0.5
 done
 [ "$ready" = 1 ] || { echo "busbar admin API never became ready on ${ADMIN_PORT}" >&2; exit 1; }
@@ -129,11 +142,21 @@ pass() { echo "  ok: $1"; }
 fail() { echo "  FAIL: $1" >&2; exit 1; }
 
 # ── info ──────────────────────────────────────────────────────────────────────────────────────
-"$ADM" info | grep -q "^busbar " || fail "info did not report a busbar version"
+"$ADM" info | grep "^busbar " >/dev/null || fail "info did not report a busbar version"
 pass "info"
 
 # ── keys: create → get → list → rotate → revoke ────────────────────────────────────────────────
-KID=$("$ADM" keys create svc-b --json | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+# Retain only the ID and a digest, never the once-shown token itself.
+KID=$("$ADM" keys create svc-b --json | python3 -c '
+import hashlib, json, sys
+value = json.load(sys.stdin)
+token = value.get("token")
+if not isinstance(token, str) or not token.strip():
+    sys.exit("keys create returned no signed token")
+with open(sys.argv[1], "w") as target:
+    json.dump({"id": value["id"], "digest": hashlib.sha256(token.encode()).hexdigest()}, target)
+print(value["id"])
+' "$WORK/created-key.json")
 [ -n "$KID" ] || fail "keys create returned no id"
 pass "keys create ($KID)"
 
@@ -147,20 +170,30 @@ NP=$("$ADM" keys create audit-only --no-pools --json | python3 -c "import sys,js
 [ "$NP" = "[]" ] || fail "keys create --no-pools produced allowed_pools=$NP (expected [] — a NON-empty/null value is a privilege fail-open)"
 pass "keys create --no-pools (allowed_pools=[])"
 
-"$ADM" keys list --json | python3 -c "import sys,json;ids=[k['id'] for k in json.load(sys.stdin)['items']];assert '$KID' in ids" \
+"$ADM" keys list --json | python3 -c "import sys,json;ids=[k['id'] for k in json.load(sys.stdin)['items']];assert sys.argv[1] in ids" "$KID" \
   || fail "keys list did not contain the created key"
 pass "keys list"
 
-"$ADM" keys rotate "$KID" | grep -q "NEW CREDENTIAL" || fail "keys rotate did not print a fresh credential"
+"$ADM" keys rotate "$KID" --json | python3 -c '
+import hashlib, json, sys
+value = json.load(sys.stdin)
+with open(sys.argv[1]) as source:
+    created = json.load(source)
+token = value.get("token")
+sys.exit(0 if isinstance(token, str) and token.strip()
+         and hashlib.sha256(token.encode()).hexdigest() != created["digest"] else 1)
+' "$WORK/created-key.json" || fail "keys rotate did not return a fresh credential"
 pass "keys rotate"
 
-"$ADM" keys revoke "$KID" | grep -qi "revoked" || fail "keys revoke did not confirm"
-pass "keys revoke"
+"$ADM" keys revoke "$KID" | grep -i "revoked" >/dev/null || fail "keys revoke did not confirm"
+"$ADM" keys get "$KID" --json | python3 -c "import sys,json;assert json.load(sys.stdin)['state']=='revoked'" \
+  || fail "keys revoke: key is not revoked"
+pass "keys revoke (revoked state persisted)"
 
 # ── keys delete (tombstone) ────────────────────────────────────────────────────────────────────
 TID=$("$ADM" keys create throwaway --json | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
-"$ADM" keys delete "$TID" | grep -qi "tombstone" || fail "keys delete did not confirm a tombstone"
-"$ADM" keys list --json | python3 -c "import sys,json;ids=[k['id'] for k in json.load(sys.stdin)['items']];assert '$TID' not in ids" \
+"$ADM" keys delete "$TID" | grep -i "tombstone" >/dev/null || fail "keys delete did not confirm a tombstone"
+"$ADM" keys list --json | python3 -c "import sys,json;ids=[k['id'] for k in json.load(sys.stdin)['items']];assert sys.argv[1] not in ids" "$TID" \
   || fail "deleted key still appears in the list"
 pass "keys delete (tombstoned, hidden from list)"
 

@@ -4,9 +4,10 @@ use super::*;
 fn parse_labels_splits_on_first_equals_only() {
     // A value containing '=' (a URL query string, a base64 pad) must survive intact — the
     // split is on the FIRST '=', not all of them.
-    let m = parse_labels(&["url=http://x?a=b".into(), "team=platform".into()]).unwrap();
-    assert_eq!(m.get("url").map(String::as_str), Some("http://x?a=b"));
-    assert_eq!(m.get("team").map(String::as_str), Some("platform"));
+    let pairs = ["url=http://x?a=b".into(), "team=platform".into()];
+    let m = parse_labels(&pairs).unwrap();
+    assert_eq!(m.get("url").copied(), Some("http://x?a=b"));
+    assert_eq!(m.get("team").copied(), Some("platform"));
 }
 
 #[test]
@@ -16,8 +17,9 @@ fn parse_labels_rejects_a_pair_with_no_equals() {
 
 #[test]
 fn parse_labels_allows_empty_value() {
-    let m = parse_labels(&["k=".into()]).unwrap();
-    assert_eq!(m.get("k").map(String::as_str), Some(""));
+    let pairs = ["k=".into()];
+    let m = parse_labels(&pairs).unwrap();
+    assert_eq!(m.get("k").copied(), Some(""));
 }
 
 // Calls the REAL `resolve_allowed_pools` that `cmd_keys_create` uses, never a copy of it: a
@@ -27,7 +29,7 @@ fn parse_labels_allows_empty_value() {
 fn allowed_pools_tristate_no_pools_is_empty_not_none() {
     assert_eq!(
         resolve_allowed_pools(true, &[]),
-        Some(Vec::new()),
+        Some(&[] as &[String]),
         "--no-pools => NO pools"
     );
     assert_eq!(
@@ -35,9 +37,10 @@ fn allowed_pools_tristate_no_pools_is_empty_not_none() {
         None,
         "omitted => ALL pools"
     );
+    let pools = ["p1".to_string()];
     assert_eq!(
-        resolve_allowed_pools(false, &["p1".into()]),
-        Some(vec!["p1".into()]),
+        resolve_allowed_pools(false, &pools),
+        Some(pools.as_slice()),
         "a list => exactly those pools"
     );
 }
@@ -258,7 +261,7 @@ fn token_file_is_read_and_its_contents_never_reach_an_error() {
     assert_eq!(t.as_str(), CANARY);
     assert!(!argv);
 
-    let e = resolve_token(Some("x"), Some(ValueSource::CommandLine), Some(&f)).unwrap_err();
+    let e = resolve_token(Some("x".into()), Some(ValueSource::CommandLine), Some(&f)).unwrap_err();
     assert!(!format!("{e:#}").contains(CANARY));
 
     let missing = tmp("absent-token");
@@ -270,7 +273,12 @@ fn token_file_is_read_and_its_contents_never_reach_an_error() {
 fn token_file_wins_over_the_env_token() {
     let f = tmp("token-env");
     std::fs::write(&f, "from-file\r\n").unwrap();
-    let (t, _) = resolve_token(Some("from-env"), Some(ValueSource::EnvVariable), Some(&f)).unwrap();
+    let (t, _) = resolve_token(
+        Some("from-env".into()),
+        Some(ValueSource::EnvVariable),
+        Some(&f),
+    )
+    .unwrap();
     assert_eq!(t.as_str(), "from-file");
 }
 
@@ -279,7 +287,7 @@ fn only_an_argv_token_is_flagged_for_the_warning() {
     let m = Cli::command()
         .try_get_matches_from(["busbar-admin", "--token", "t", "info"])
         .unwrap();
-    let (_, argv) = resolve_token(Some("t"), m.value_source("token"), None).unwrap();
+    let (_, argv) = resolve_token(Some("t".into()), m.value_source("token"), None).unwrap();
     assert!(argv, "--token on argv must warn");
 
     let m = Cli::command()
@@ -287,7 +295,7 @@ fn only_an_argv_token_is_flagged_for_the_warning() {
         .unwrap();
     assert_eq!(m.value_source("token"), Some(ValueSource::CommandLine));
 
-    let (_, argv) = resolve_token(Some("t"), Some(ValueSource::EnvVariable), None).unwrap();
+    let (_, argv) = resolve_token(Some("t".into()), Some(ValueSource::EnvVariable), None).unwrap();
     assert!(!argv, "the env token must not warn");
 }
 
@@ -346,8 +354,13 @@ fn competing_secret_writers_fail_before_minting() {
 
 #[test]
 fn human_output_escapes_terminal_controls_and_preserves_valid_text() {
-    assert_eq!(terminal_text("normal café"), "normal café");
-    assert_eq!(terminal_text("name\n\u{1b}[2J\r"), "name\\n\\u{1b}[2J\\r");
+    let mut out = Vec::new();
+    write_terminal_line(&mut out, format_args!("normal café")).unwrap();
+    write_terminal_line(&mut out, format_args!("name\n\u{1b}[2J\r")).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "normal café\nname\\n\\u{1b}[2J\\r\n"
+    );
     let mut value = created();
     value.name = "\u{1b}]52;clipboard\u{7}".into();
     let mut output = Vec::new();
@@ -389,4 +402,115 @@ fn failed_credential_write_retains_private_recovery_file() {
         "partial credential bytes"
     );
     std::fs::remove_file(temporary).unwrap();
+}
+
+// ── allocation-free renderers vs. the String-building originals ──────────────────────────
+
+fn old_truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+fn old_pools_summary(pools: &Option<Vec<String>>) -> String {
+    match pools {
+        None => "(all)".into(),
+        Some(p) if p.is_empty() => "(none)".into(),
+        Some(p) => old_truncate(&p.join(","), 12),
+    }
+}
+
+#[test]
+fn borrowed_cells_render_exactly_as_the_strings_they_replace() {
+    let texts = [
+        "",
+        "a",
+        "exactly-twenty-chars",
+        "twenty-one-characters",
+        "héllo wörld ünïcödé ñ and more",
+        "日本語のテキストはとても長いです本当に",
+        "日本語のテキストはとても長いです本当に長い",
+        "\u{1b}[31mred\u{7}",
+    ];
+    for t in texts {
+        for max in [0, 1, 12, 16, 20] {
+            assert_eq!(truncate(t, max).to_string(), old_truncate(t, max));
+            assert_eq!(
+                format!("[{:<20}]", truncate(t, max)),
+                format!("[{:<20}]", old_truncate(t, max))
+            );
+            assert_eq!(
+                format!("[{:>7}]", truncate(t, max)),
+                format!("[{:>7}]", old_truncate(t, max))
+            );
+        }
+    }
+    let pools = [
+        None,
+        Some(vec![]),
+        Some(vec!["a".to_string()]),
+        Some(vec!["pool-a".to_string(), "pool-b".to_string()]),
+        Some(vec!["abcdef".to_string(), "ghijk".to_string()]),
+        Some(vec!["abcdef".to_string(), "ghijkl".to_string()]),
+        Some(vec![
+            "ünï".to_string(),
+            "日本語".to_string(),
+            "x".to_string(),
+            "".to_string(),
+        ]),
+    ];
+    for p in &pools {
+        assert_eq!(
+            format!("[{:<12}]", pools_summary(p)),
+            format!("[{:<12}]", old_pools_summary(p))
+        );
+    }
+    for v in [None, Some(true), Some(false)] {
+        let old = v.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
+        assert_eq!(format!("[{:<8}]", opt(v)), format!("[{old:<8}]"));
+    }
+}
+
+#[test]
+fn streamed_terminal_lines_match_escaping_the_formatted_line() {
+    for t in [
+        "plain",
+        "café",
+        "a\nb\r\u{1b}[2J\u{7}\u{0}\u{9b}z",
+        "",
+        "\u{7f}",
+    ] {
+        let mut out = Vec::new();
+        write_terminal_line(&mut out, format_args!("{:<12}|{t}|{}", t, 7)).unwrap();
+        let line = format!("{:<12}|{t}|{}", t, 7);
+        let mut expected = String::new();
+        for c in line.chars() {
+            if c.is_control() {
+                expected.extend(c.escape_default());
+            } else {
+                expected.push(c);
+            }
+        }
+        expected.push('\n');
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+}
+
+#[test]
+fn streamed_json_matches_the_pretty_string_it_replaces() {
+    let big: Vec<String> = (0..20_000).map(|i| format!("value-{i}")).collect();
+    let long = "x".repeat(3 * 64 * 1024);
+    for value in [
+        serde_json::json!({"a": 1}),
+        serde_json::json!({"items": big, "long": long, "n": 1.50}),
+        serde_json::to_value(created()).unwrap(),
+    ] {
+        let mut out = Vec::new();
+        write_json(&value, &mut out).unwrap();
+        let expected = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
+        assert_eq!(out, expected.as_bytes());
+    }
 }

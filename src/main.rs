@@ -7,23 +7,49 @@
 //! [`client`]; this module is the clap surface + human/JSON rendering.
 
 macro_rules! human_println {
-    ($($arg:tt)*) => { writeln!(&mut std::io::stdout().lock(), "{}", terminal_text(&format!($($arg)*)))? };
+    ($($arg:tt)*) => { write_terminal_line(&mut std::io::stdout().lock(), format_args!($($arg)*))? };
 }
 
-fn terminal_text(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() {
-            output.extend(c.escape_default());
-        } else {
-            output.push(c);
+/// Write `args` and a newline to `out`, escaping control characters as each formatter fragment
+/// arrives. This avoids copying a complete line and lets stdout flush at the trailing newline.
+fn write_terminal_line(out: &mut dyn Write, args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+    struct Escaper<'a> {
+        out: &'a mut dyn Write,
+        error: Option<std::io::Error>,
+    }
+    impl Escaper<'_> {
+        fn put(&mut self, bytes: &[u8]) -> std::fmt::Result {
+            self.out.write_all(bytes).map_err(|e| {
+                self.error = Some(e);
+                std::fmt::Error
+            })
         }
     }
-    output
+    impl std::fmt::Write for Escaper<'_> {
+        fn write_str(&mut self, mut s: &str) -> std::fmt::Result {
+            while let Some((i, c)) = s.char_indices().find(|(_, c)| c.is_control()) {
+                self.put(&s.as_bytes()[..i])?;
+                for e in c.escape_default() {
+                    // `escape_default` of a control character yields ASCII only.
+                    self.put(&[e as u8])?;
+                }
+                s = &s[i + c.len_utf8()..];
+            }
+            self.put(s.as_bytes())
+        }
+    }
+    let mut escaper = Escaper { out, error: None };
+    if std::fmt::Write::write_fmt(&mut escaper, args).is_err() {
+        return Err(escaper
+            .error
+            .unwrap_or_else(|| std::io::Error::other("formatter error")));
+    }
+    escaper.out.write_all(b"\n")
 }
 
 mod client;
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
@@ -33,22 +59,25 @@ use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use client::{
-    Client, CreateKeyReq, CreatedKeyView, InspectPluginReq, InstallPluginReq, KeyView, PluginView,
-    RotatedKeyView, Tls,
+    Client, CreateKeyReq, CreatedKeyView, KeyView, PluginView, RotatedKeyView, Secret, Tls,
 };
+
+const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
+const MAX_CONFIG_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PLUGIN_TARBALL_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Resolve the three distinct `allowed_pools` states the server understands: omitted (`None`) =
 /// ALL pools; an explicit empty list (`--no-pools`) = NO pools; a non-empty list = exactly those.
 /// A shared function so `cmd_keys_create` and its test exercise the SAME mapping — collapsing
 /// `--no-pools` into `None` would mint an all-pools key when no-pools was asked for (fail-open on
 /// privilege).
-fn resolve_allowed_pools(no_pools: bool, pools: &[String]) -> Option<Vec<String>> {
+fn resolve_allowed_pools(no_pools: bool, pools: &[String]) -> Option<&[String]> {
     if no_pools {
-        Some(Vec::new())
+        Some(&[])
     } else if pools.is_empty() {
         None
     } else {
-        Some(pools.to_vec())
+        Some(pools)
     }
 }
 
@@ -248,11 +277,7 @@ enum ConfigCmd {
 
 fn main() {
     if let Err(e) = run() {
-        let _ = writeln!(
-            &mut std::io::stderr().lock(),
-            "error: {}",
-            terminal_text(&format!("{e:#}"))
-        );
+        let _ = write_terminal_line(&mut std::io::stderr().lock(), format_args!("error: {e:#}"));
         std::process::exit(1);
     }
 }
@@ -265,16 +290,17 @@ shell history; prefer --token-file or BUSBAR_ADMIN_TOKEN";
 /// and whether it came from argv (the caller warns). The token-file's contents never appear in an
 /// error.
 fn resolve_token(
-    token: Option<&str>,
+    token: Option<String>,
     source: Option<ValueSource>,
     token_file: Option<&Path>,
 ) -> Result<(Zeroizing<String>, bool)> {
+    let token = token.map(Zeroizing::new);
     let from_argv = source == Some(ValueSource::CommandLine);
     if let Some(path) = token_file {
         if from_argv {
             anyhow::bail!("--token and --token-file are mutually exclusive");
         }
-        let bytes = client::read_local(path, 64 * 1024, "--token-file")?;
+        let bytes = client::read_local(path, MAX_TOKEN_FILE_BYTES, "--token-file")?;
         let raw = std::str::from_utf8(&bytes).context("--token-file must be UTF-8")?;
         let tok = raw.trim_end_matches(['\r', '\n']);
         if tok.is_empty() {
@@ -283,7 +309,7 @@ fn resolve_token(
         return Ok((Zeroizing::new(tok.to_string()), false));
     }
     let tok = token.context("no admin token: pass --token or set BUSBAR_ADMIN_TOKEN")?;
-    Ok((Zeroizing::new(tok.to_string()), from_argv))
+    Ok((tok, from_argv))
 }
 
 fn wipe_arg_tokens(matches: &mut clap::ArgMatches) {
@@ -297,16 +323,15 @@ fn wipe_arg_tokens(matches: &mut clap::ArgMatches) {
 
 fn run() -> Result<()> {
     let mut matches = Cli::command().get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let token_source = matches.value_source("token");
     wipe_arg_tokens(&mut matches);
-    let g = &cli.global;
+    let g = &mut cli.global;
 
-    let endpoint = g.endpoint.clone().context(
+    let endpoint = g.endpoint.as_deref().context(
         "no endpoint: pass --endpoint or set BUSBAR_ENDPOINT (e.g. http://localhost:8081)",
     )?;
-    let (token, from_argv) =
-        resolve_token(g.token.as_deref(), token_source, g.token_file.as_deref())?;
+    let (token, from_argv) = resolve_token(g.token.take(), token_source, g.token_file.as_deref())?;
     if from_argv {
         writeln!(&mut std::io::stderr().lock(), "{ARGV_TOKEN_WARNING}")?;
     }
@@ -314,11 +339,12 @@ fn run() -> Result<()> {
 
     let tls = Tls {
         insecure: g.insecure,
-        ca_cert: g.ca_cert.clone(),
-        client_cert: g.client_cert.clone(),
-        client_key: g.client_key.clone(),
+        ca_cert: g.ca_cert.as_deref(),
+        client_cert: g.client_cert.as_deref(),
+        client_key: g.client_key.as_deref(),
     };
-    let c = Client::new(&endpoint, &token, tls)?;
+    let c = Client::new(endpoint, &token, tls)?;
+    drop(token);
     let json = g.json;
 
     match &cli.command {
@@ -336,7 +362,7 @@ fn run() -> Result<()> {
         },
         Command::Config(cfg) => match cfg {
             ConfigCmd::Version => cmd_config_version(&c, json),
-            ConfigCmd::Show => cmd_config_show(&c, json),
+            ConfigCmd::Show => cmd_config_show(&c),
             ConfigCmd::Apply { file } => cmd_config_apply(&c, file, json),
         },
         Command::Plugins(p) => match p {
@@ -356,10 +382,57 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
     write_json(v, &mut std::io::stdout().lock())
 }
 
+/// Pretty JSON plus a newline, streamed through a fixed zeroizing buffer rather than rendered to
+/// one whole `String` first: a large view (`config show`) no longer holds a full second copy of
+/// itself, and the buffer is wiped on drop as the old `Zeroizing<String>` was. Same bytes.
 fn write_json<T: serde::Serialize>(v: &T, out: &mut dyn Write) -> Result<()> {
-    let text = Zeroizing::new(serde_json::to_string_pretty(v)?);
-    writeln!(out, "{}", text.as_str())?;
+    let mut buffered = ZeroizingBufWriter::new(out);
+    serde_json::to_writer_pretty(&mut buffered, v).map_err(std::io::Error::from)?;
+    buffered.write_all(b"\n")?;
+    buffered.flush()?;
     Ok(())
+}
+
+/// A `BufWriter` whose buffer is zeroized on drop (rendered views can carry a credential).
+struct ZeroizingBufWriter<'a> {
+    out: &'a mut dyn Write,
+    buf: Zeroizing<Vec<u8>>,
+}
+
+impl<'a> ZeroizingBufWriter<'a> {
+    const CAPACITY: usize = 64 * 1024;
+
+    fn new(out: &'a mut dyn Write) -> Self {
+        Self {
+            out,
+            buf: Zeroizing::new(Vec::with_capacity(Self::CAPACITY)),
+        }
+    }
+
+    fn drain(&mut self) -> std::io::Result<()> {
+        let result = self.out.write_all(&self.buf);
+        self.buf.clear();
+        result
+    }
+}
+
+impl Write for ZeroizingBufWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() + data.len() > Self::CAPACITY {
+            self.drain()?;
+        }
+        if data.len() >= Self::CAPACITY {
+            self.out.write_all(data)?;
+        } else {
+            self.buf.extend_from_slice(data);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.drain()?;
+        self.out.flush()
+    }
 }
 
 fn cmd_info(c: &Client, json: bool) -> Result<()> {
@@ -369,7 +442,7 @@ fn cmd_info(c: &Client, json: bool) -> Result<()> {
     }
     human_println!("busbar {}", info.version);
     match info.uptime_seconds {
-        Some(s) => human_println!("  uptime:           {}", human_duration(s)),
+        Some(s) => human_println!("  uptime:           {}", HumanDuration(s)),
         None => human_println!("  uptime:           (unknown)"),
     }
     human_println!("  config version:   {}", info.config_version);
@@ -387,18 +460,14 @@ fn cmd_info(c: &Client, json: bool) -> Result<()> {
         info.topology.models,
         info.topology.providers
     );
-    let am = if info.build.auth_modules.is_empty() {
-        "(none)".to_string()
-    } else {
-        info.build.auth_modules.join(", ")
-    };
-    let hp = if info.build.hook_plugins.is_empty() {
-        "(none)".to_string()
-    } else {
-        info.build.hook_plugins.join(", ")
-    };
-    human_println!("  auth modules:     {am}");
-    human_println!("  hook plugins:     {hp}");
+    human_println!(
+        "  auth modules:     {}",
+        CommaList(&info.build.auth_modules)
+    );
+    human_println!(
+        "  hook plugins:     {}",
+        CommaList(&info.build.hook_plugins)
+    );
     human_println!("  weighted floor:   {}", info.build.weighted_floor);
     Ok(())
 }
@@ -437,23 +506,44 @@ fn cmd_keys_list(c: &Client, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn parse_labels(pairs: &[String]) -> Result<std::collections::BTreeMap<String, String>> {
+fn parse_labels(pairs: &[String]) -> Result<BTreeMap<&str, &str>> {
     pairs
         .iter()
         .map(|p| {
             p.split_once('=')
-                .map(|(k, v)| (k.to_string(), v.to_string()))
                 .ok_or_else(|| anyhow::anyhow!("--label must be KEY=VALUE, got {p:?}"))
         })
         .collect()
 }
 
-fn pools_summary(pools: &Option<Vec<String>>) -> String {
-    match pools {
-        None => "(all)".into(),
-        Some(p) if p.is_empty() => "(none)".into(),
-        Some(p) => truncate(&p.join(","), 12),
+/// The POOLS cell: `(all)`, `(none)`, or the comma-joined list cut to 12 characters — streamed
+/// over the list (no joined `String`).
+struct PoolsSummary<'a>(&'a Option<Vec<String>>);
+
+impl std::fmt::Display for PoolsSummary<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MAX: usize = 12;
+        let pools = match self.0 {
+            None => return f.pad("(all)"),
+            Some(p) if p.is_empty() => return f.pad("(none)"),
+            Some(p) => p,
+        };
+        let joined = || {
+            pools
+                .iter()
+                .enumerate()
+                .flat_map(|(i, p)| (i > 0).then_some(',').into_iter().chain(p.chars()))
+        };
+        if joined().nth(MAX).is_none() {
+            f.pad(Cell::whole(joined()).as_str())
+        } else {
+            f.pad(Cell::cut(joined(), MAX).as_str())
+        }
     }
+}
+
+fn pools_summary(pools: &Option<Vec<String>>) -> PoolsSummary<'_> {
+    PoolsSummary(pools)
 }
 
 fn cmd_keys_create(
@@ -463,15 +553,11 @@ fn cmd_keys_create(
     secret_to: Option<&Path>,
 ) -> Result<()> {
     let req = CreateKeyReq {
-        name: a.name.clone(),
-        // Three distinct states the server understands: omitted (None) = ALL pools;
-        // explicit [] (--no-pools) = NO pools; a non-empty list = exactly those. Collapsing
-        // --no-pools into None would silently mint an ALL-pools key when NO pools was asked for
-        // (a fail-open on privilege), so the empty list must survive as Some(vec![]).
+        name: &a.name,
         allowed_pools: resolve_allowed_pools(a.no_pools, &a.allowed_pools),
-        group: a.group.clone(),
-        parent: a.parent.clone(),
-        expires_in: a.expires_in.clone(),
+        group: a.group.as_deref(),
+        parent: a.parent.as_deref(),
+        expires_in: a.expires_in.as_deref(),
         expires_at: a.expires_at,
         labels: parse_labels(&a.labels)?,
         issue_aws_credential: a.issue_aws_credential,
@@ -493,15 +579,15 @@ impl Drop for SinkLock {
     }
 }
 
-struct SecretSink {
-    path: std::path::PathBuf,
+struct SecretSink<'a> {
+    path: &'a Path,
     file: std::fs::File,
     temporary: Option<std::path::PathBuf>,
     _lock: Option<SinkLock>,
 }
 
-impl SecretSink {
-    fn open(path: &Path) -> Result<Self> {
+impl<'a> SecretSink<'a> {
+    fn open(path: &'a Path) -> Result<Self> {
         let inherited = path
             .strip_prefix("/dev/fd")
             .ok()
@@ -513,7 +599,7 @@ impl SecretSink {
                 .open(path)
                 .with_context(|| format!("opening --output-secret-to {}", path.display()))?;
             return Ok(Self {
-                path: path.to_owned(),
+                path,
                 file,
                 temporary: None,
                 _lock: None,
@@ -538,36 +624,31 @@ impl SecretSink {
         lock_name.push(name);
         lock_name.push(".busbar-lock");
         let lock_path = parent.join(lock_name);
-        let mut lock_options = std::fs::OpenOptions::new();
-        lock_options.write(true).create_new(true);
+        let mut private_file = std::fs::OpenOptions::new();
+        private_file.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            lock_options.mode(0o600);
+            private_file.mode(0o600);
         }
-        let mut lock_file = lock_options.open(&lock_path).with_context(|| {
+        let mut lock_file = private_file.open(&lock_path).with_context(|| {
             format!(
                 "locking --output-secret-to {}; another writer or stale lock may exist",
                 path.display()
             )
         })?;
         let lock = SinkLock(lock_path);
-        writeln!(lock_file, "{}", std::process::id()).context("recording credential writer")?;
+        let pid = std::process::id();
+        writeln!(lock_file, "{pid}").context("recording credential writer")?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        for _ in 0..128 {
+        const TEMP_FILE_ATTEMPTS: usize = 128;
+        for _ in 0..TEMP_FILE_ATTEMPTS {
             let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let temporary = parent.join(format!(".busbar-secret-{}-{serial}", std::process::id()));
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-            }
-            match options.open(&temporary) {
+            let temporary = parent.join(format!(".busbar-secret-{pid}-{serial}"));
+            match private_file.open(&temporary) {
                 Ok(file) => {
                     return Ok(Self {
-                        path: path.to_owned(),
+                        path,
                         file,
                         temporary: Some(temporary),
                         _lock: Some(lock),
@@ -591,7 +672,7 @@ impl SecretSink {
             self.file.flush().context("flushing credential output")?;
             if let Some(temporary) = &temporary {
                 self.file.sync_all().context("syncing credential output")?;
-                std::fs::rename(temporary, &self.path).context("publishing --output-secret-to")?;
+                std::fs::rename(temporary, self.path).context("publishing --output-secret-to")?;
             }
             Ok(())
         })();
@@ -602,7 +683,7 @@ impl SecretSink {
     }
 }
 
-impl Drop for SecretSink {
+impl Drop for SecretSink<'_> {
     fn drop(&mut self) {
         if let Some(temporary) = &self.temporary {
             let _ = std::fs::remove_file(temporary);
@@ -632,46 +713,49 @@ fn json_without_secrets<T: serde::Serialize>(view: &T) -> Result<serde_json::Val
     Ok(v)
 }
 
+fn write_credential_line(
+    out: &mut dyn Write,
+    secret_path: Option<&Path>,
+    prefix: &str,
+    credential: &Secret,
+    suffix: &str,
+) -> std::io::Result<()> {
+    match secret_path {
+        Some(path) => write_terminal_line(
+            out,
+            format_args!("{prefix}(written to {}){suffix}", path.display()),
+        ),
+        None => write_terminal_line(out, format_args!("{prefix}{}{suffix}", credential.expose())),
+    }
+}
+
 fn render_created(
     created: &CreatedKeyView,
     json: bool,
-    mut secret_to: Option<&mut SecretSink>,
+    mut secret_to: Option<&mut SecretSink<'_>>,
     out: &mut dyn Write,
 ) -> Result<()> {
     if let Some(p) = secret_to.as_mut() {
         p.write(created)?;
     }
     if json {
-        let text = Zeroizing::new(match secret_to.as_ref() {
-            None => serde_json::to_string_pretty(created)?,
-            Some(_) => serde_json::to_string_pretty(&json_without_secrets(created)?)?,
-        });
-        writeln!(out, "{}", text.as_str())?;
-        return Ok(());
+        return match secret_to.as_ref() {
+            None => write_json(created, out),
+            Some(_) => write_json(&json_without_secrets(created)?, out),
+        };
     }
-    let shown = |v: &str| {
-        Zeroizing::new(match secret_to.as_ref() {
-            None => terminal_text(v),
-            Some(p) => terminal_text(&format!("(written to {})", p.path.display())),
-        })
-    };
-    writeln!(
+    let secret_path = secret_to.as_ref().map(|sink| sink.path);
+    write_terminal_line(
         out,
-        "created key {} ({})",
-        terminal_text(&created.id),
-        terminal_text(&created.name)
+        format_args!("created key {} ({})", created.id, created.name),
     )?;
     if let Some(g) = &created.group {
-        writeln!(
-            out,
-            "  group: {}{}",
-            terminal_text(g),
-            if created.group_provisioned {
-                "  (auto-provisioned)"
-            } else {
-                ""
-            }
-        )?;
+        let note = if created.group_provisioned {
+            "  (auto-provisioned)"
+        } else {
+            ""
+        };
+        write_terminal_line(out, format_args!("  group: {g}{note}"))?;
     }
     writeln!(out, "  expires_at: {} (unix seconds)", created.expires_at)?;
     writeln!(out)?;
@@ -687,15 +771,17 @@ fn render_created(
         out,
         "  └─────────────────────────────────────────────────────────────┘"
     )?;
-    writeln!(out, "  token: {}", shown(created.token.expose()).as_str())?;
+    write_credential_line(out, secret_path, "  token: ", &created.token, "")?;
     if let Some(id) = &created.aws_access_key_id {
-        writeln!(out, "  aws_access_key_id:     {}", terminal_text(id))?;
+        write_terminal_line(out, format_args!("  aws_access_key_id:     {id}"))?;
     }
     if let Some(sk) = &created.aws_secret_access_key {
-        writeln!(
+        write_credential_line(
             out,
-            "  aws_secret_access_key: {}  (shown once)",
-            shown(sk.expose()).as_str()
+            secret_path,
+            "  aws_secret_access_key: ",
+            sk,
+            "  (shown once)",
         )?;
     }
     Ok(())
@@ -713,18 +799,13 @@ fn cmd_keys_get(c: &Client, id: &str, json: bool) -> Result<()> {
     );
     human_println!("  enabled:    {}", k.enabled);
     human_println!("  group:      {}", k.group.as_deref().unwrap_or("(none)"));
-    human_println!(
-        "  pools:      {}",
-        match &k.allowed_pools {
-            None => "(all)".to_string(),
-            Some(p) if p.is_empty() => "(none)".to_string(),
-            Some(p) => p.join(", "),
-        }
-    );
+    match k.allowed_pools.as_deref() {
+        None => human_println!("  pools:      (all)"),
+        Some(pools) => human_println!("  pools:      {}", CommaList(pools)),
+    }
     human_println!("  created_at: {}", k.created_at);
     if !k.labels.is_empty() {
-        let labels: Vec<String> = k.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        human_println!("  labels:     {}", labels.join(", "));
+        human_println!("  labels:     {}", KeyLabels(&k.labels));
     }
     Ok(())
 }
@@ -738,31 +819,22 @@ fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -
 fn render_rotated(
     rotated: &RotatedKeyView,
     json: bool,
-    mut secret_to: Option<&mut SecretSink>,
+    mut secret_to: Option<&mut SecretSink<'_>>,
     out: &mut dyn Write,
 ) -> Result<()> {
     if let Some(p) = secret_to.as_mut() {
         p.write(rotated)?;
     }
     if json {
-        let text = Zeroizing::new(match secret_to.as_ref() {
-            None => serde_json::to_string_pretty(rotated)?,
-            Some(_) => serde_json::to_string_pretty(&json_without_secrets(rotated)?)?,
-        });
-        writeln!(out, "{}", text.as_str())?;
-        return Ok(());
+        return match secret_to.as_ref() {
+            None => write_json(rotated, out),
+            Some(_) => write_json(&json_without_secrets(rotated)?, out),
+        };
     }
-    let shown = |v: &str| {
-        Zeroizing::new(match secret_to.as_ref() {
-            None => terminal_text(v),
-            Some(p) => terminal_text(&format!("(written to {})", p.path.display())),
-        })
-    };
-    writeln!(
+    let secret_path = secret_to.as_ref().map(|sink| sink.path);
+    write_terminal_line(
         out,
-        "rotated key {} ({})",
-        terminal_text(&rotated.id),
-        terminal_text(&rotated.name)
+        format_args!("rotated key {} ({})", rotated.id, rotated.name),
     )?;
     writeln!(out)?;
     writeln!(
@@ -778,13 +850,13 @@ fn render_rotated(
         "  └─────────────────────────────────────────────────────────────────┘"
     )?;
     if let Some(t) = &rotated.token {
-        writeln!(out, "  token: {}", shown(t.expose()).as_str())?;
+        write_credential_line(out, secret_path, "  token: ", t, "")?;
         if let Some(exp) = rotated.expires_at {
             writeln!(out, "  expires_at: {exp} (unix seconds)")?;
         }
     }
     if let Some(s) = &rotated.secret {
-        writeln!(out, "  secret: {}", shown(s.expose()).as_str())?;
+        write_credential_line(out, secret_path, "  secret: ", s, "")?;
     }
     Ok(())
 }
@@ -851,27 +923,19 @@ fn print_plugin_rows(items: &[PluginView]) -> Result<()> {
     Ok(())
 }
 
+/// The streamed install/inspect body; `file` defaults to the tarball's basename.
+fn plugin_body(tarball: &Path, file: Option<&str>) -> Result<Vec<u8>> {
+    let file = file.or_else(|| tarball.file_name().and_then(|f| f.to_str()));
+    client::plugin_upload_body(tarball, file, MAX_PLUGIN_TARBALL_BYTES, "plugin tarball")
+}
+
 fn cmd_plugins_install(
     c: &Client,
     tarball: &std::path::Path,
     file: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    use base64::Engine as _;
-    let bytes = client::read_local(tarball, 128 * 1024 * 1024, "plugin tarball")?;
-    let file = match file {
-        Some(f) => f.to_string(),
-        None => tarball
-            .file_name()
-            .and_then(|f| f.to_str())
-            .context("tarball path has no usable filename; pass --file")?
-            .to_string(),
-    };
-    let req = InstallPluginReq {
-        file,
-        tarball_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-    };
-    let installed = c.install_plugin(&req)?;
+    let installed = c.install_plugin(plugin_body(tarball, file)?)?;
     if json {
         return print_json(&installed);
     }
@@ -894,21 +958,7 @@ fn cmd_plugins_inspect(
     file: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    use base64::Engine as _;
-    let bytes = client::read_local(tarball, 128 * 1024 * 1024, "plugin tarball")?;
-    let file = match file {
-        Some(f) => f.to_string(),
-        None => tarball
-            .file_name()
-            .and_then(|f| f.to_str())
-            .context("tarball path has no usable filename; pass --file")?
-            .to_string(),
-    };
-    let req = InspectPluginReq {
-        file,
-        tarball_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-    };
-    let preview = c.inspect_plugin(&req)?;
+    let preview = c.inspect_plugin(plugin_body(tarball, file)?)?;
     if json {
         return print_json(&preview);
     }
@@ -1009,22 +1059,26 @@ fn cmd_config_version(c: &Client, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_config_show(c: &Client, json: bool) -> Result<()> {
+fn cmd_config_show(c: &Client) -> Result<()> {
     let cfg = c.config()?;
-    if json {
-        return print_json(&cfg);
-    }
     // The effective config is a rich nested doc; pretty-print it (it carries no secrets).
     print_json(&cfg)
 }
 
 fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()> {
-    let raw = client::read_local(file, 32 * 1024 * 1024, "config file")?;
-    let mut body: serde_json::Value = serde_json::from_slice(&raw)
+    let mut encoded = client::read_local(file, MAX_CONFIG_FILE_BYTES, "config file")?;
+    let mut body: serde_json::Value = serde_json::from_slice(&encoded)
         .with_context(|| format!("parsing {} as JSON", file.display()))?;
-    let result = c.config_apply(&body);
+    // The parsed value owns its data. Wipe the input, then reuse its allocation for compact
+    // JSON. Reads from pipes can leave spare capacity, so trim it before writing the body.
+    let input_len = encoded.len();
+    encoded.zeroize();
+    encoded.shrink_to(input_len);
+    let encoded_result = serde_json::to_writer(&mut *encoded, &body);
     wipe_json(&mut body);
-    let resp = result?;
+    drop(body);
+    encoded_result.context("encoding the config body")?;
+    let resp = c.config_apply(std::mem::take(&mut *encoded))?;
     if json {
         print_json(&resp)?;
     }
@@ -1046,7 +1100,7 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
         if !resp.reload_to_apply.is_empty() {
             human_println!(
                 "restart required to apply: {}",
-                resp.reload_to_apply.join(", ")
+                CommaList(&resp.reload_to_apply)
             );
         }
         if !resp.note.is_empty() {
@@ -1058,36 +1112,126 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
 
 // ── small render helpers ─────────────────────────────────────────────────────────────────────
 
-fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
-    v.map(|x| x.to_string()).unwrap_or_else(|| "-".into())
+struct CommaList<'a>(&'a [String]);
+
+impl std::fmt::Display for CommaList<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some((first, rest)) = self.0.split_first() else {
+            return f.write_str("(none)");
+        };
+        f.write_str(first)?;
+        for item in rest {
+            write!(f, ", {item}")?;
+        }
+        Ok(())
+    }
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let head: String = s.chars().take(max.saturating_sub(1)).collect();
-        format!("{head}…")
+struct KeyLabels<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Display for KeyLabels<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (key, value)) in self.0.iter().enumerate() {
+            if i != 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{key}={value}")?;
+        }
+        Ok(())
     }
 }
 
-fn human_duration(secs: u64) -> String {
-    let d = secs / 86_400;
-    let h = (secs % 86_400) / 3_600;
-    let m = (secs % 3_600) / 60;
-    let s = secs % 60;
-    let mut parts = Vec::new();
-    if d > 0 {
-        parts.push(format!("{d}d"));
+/// `v` rendered, or `-` when absent — a borrowed `Display` (no per-cell `String`). The value's
+/// own `Display` applies the caller's width/alignment, as the `String` it replaces did.
+struct Opt<T>(Option<T>);
+
+impl<T: std::fmt::Display> std::fmt::Display for Opt<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(v) => v.fmt(f),
+            None => f.pad("-"),
+        }
     }
-    if h > 0 {
-        parts.push(format!("{h}h"));
+}
+
+fn opt<T: std::fmt::Display>(v: Option<T>) -> Opt<T> {
+    Opt(v)
+}
+
+/// The longest cell [`Cell`] is asked to cut to; bounds its stack buffer (4 bytes per char).
+const MAX_CELL_CHARS: usize = 32;
+
+/// A table cell cut to at most `max` characters, the last an ellipsis when cut — rendered on the
+/// stack so a row costs no allocation. Width/alignment apply to the cut text via `pad`.
+struct Cell {
+    buf: [u8; MAX_CELL_CHARS * 4],
+    len: usize,
+}
+
+impl Cell {
+    /// The characters of `chars`, which the caller knows number at most [`MAX_CELL_CHARS`].
+    fn whole(chars: impl Iterator<Item = char>) -> Self {
+        let mut cell = Self {
+            buf: [0; MAX_CELL_CHARS * 4],
+            len: 0,
+        };
+        for c in chars.take(MAX_CELL_CHARS) {
+            cell.len += c.encode_utf8(&mut cell.buf[cell.len..]).len();
+        }
+        cell
     }
-    if m > 0 {
-        parts.push(format!("{m}m"));
+
+    /// Cut the character stream `chars` (already known to exceed `max`) to `max` characters.
+    fn cut(chars: impl Iterator<Item = char>, max: usize) -> Self {
+        let keep = max.min(MAX_CELL_CHARS).saturating_sub(1);
+        Self::whole(chars.take(keep).chain(std::iter::once('…')))
     }
-    parts.push(format!("{s}s"));
-    parts.join(" ")
+
+    fn as_str(&self) -> &str {
+        // Only whole encoded characters are ever appended.
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or_default()
+    }
+}
+
+/// `s` cut to at most `max` characters (see [`Cell`]); borrowed when it already fits.
+struct Truncated<'a> {
+    s: &'a str,
+    max: usize,
+}
+
+impl std::fmt::Display for Truncated<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.s.chars().nth(self.max).is_none() {
+            f.pad(self.s)
+        } else {
+            f.pad(Cell::cut(self.s.chars(), self.max).as_str())
+        }
+    }
+}
+
+fn truncate(s: &str, max: usize) -> Truncated<'_> {
+    debug_assert!(max <= MAX_CELL_CHARS);
+    Truncated { s, max }
+}
+
+struct HumanDuration(u64);
+
+impl std::fmt::Display for HumanDuration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const SECONDS_PER_MINUTE: u64 = 60;
+        const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
+        const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
+        let secs = self.0;
+        let days = secs / SECONDS_PER_DAY;
+        let hours = (secs % SECONDS_PER_DAY) / SECONDS_PER_HOUR;
+        let mins = (secs % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
+        for (amount, unit) in [(days, 'd'), (hours, 'h'), (mins, 'm')] {
+            if amount > 0 {
+                write!(f, "{amount}{unit} ")?;
+            }
+        }
+        write!(f, "{}s", secs % SECONDS_PER_MINUTE)
+    }
 }
 
 #[cfg(test)]

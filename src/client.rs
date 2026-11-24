@@ -17,7 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use anyhow::{anyhow, Context, Result};
 use reqwest::blocking::{Client as HttpClient, RequestBuilder, Response};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,12 @@ pub(crate) fn read_local(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let file =
         std::fs::File::open(path).with_context(|| format!("opening {label} {}", path.display()))?;
-    let mut bytes = Zeroizing::new(Vec::new());
+    // Size the buffer from the file's length up front: `Take` hides the size hint `File` would
+    // give `read_to_end`, so without this the Vec doubles its way up, copying the contents on each
+    // growth and leaving the pre-growth copies (a token file, a client key) un-zeroized in freed
+    // heap. Capped at `limit + 1` (the most `take` can yield); a length-less file (a pipe,
+    // `/dev/fd/N`) just falls back to growth.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(size_hint(&file, limit + 1)));
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("reading {label}"))?;
@@ -40,23 +45,143 @@ pub(crate) fn read_local(
     Ok(bytes)
 }
 
+/// The capacity to reserve for reading `file`: its length, capped at `cap`; 0 when unknown.
+fn size_hint(file: &std::fs::File, cap: u64) -> usize {
+    file.metadata()
+        .map_or(0, |m| m.len().min(cap))
+        .try_into()
+        .unwrap_or(0)
+}
+
+/// The proxy variables reqwest consults (via hyper-util's env matcher).
+const PROXY_ENV: [&str; 6] = [
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+];
+
+/// Whether the client can be built without loading the platform's root store.
+///
+/// Loading the native roots is nearly the whole cost of a run (~170–770 ms on macOS, measured;
+/// the request itself is single-digit ms), yet a plain-`http` endpoint never handshakes: redirects
+/// are refused, so no request can hop to `https`. The one TLS session an `http` request could
+/// still need is to an `https://` proxy, so the roots are skipped only when no proxy variable is
+/// set at all. `--ca-cert` / `--insecure` / mTLS inputs are still read and validated as before.
+fn skip_built_in_roots(scheme: &str) -> bool {
+    scheme == "http" && PROXY_ENV.iter().all(|v| std::env::var_os(v).is_none())
+}
+
+/// Bytes of tarball read per base64 step: a multiple of 3, so no chunk but the last is padded.
+const UPLOAD_CHUNK: usize = 3 * 16 * 1024;
+
+/// Build the `POST /plugins` and `POST /plugins/inspect` body — `{"file":…,"tarball_b64":…}`,
+/// byte-identical to `serde_json::to_vec` of [`InstallPluginReq`] / [`InspectPluginReq`] (pinned
+/// by `transport_tests`) — by streaming the tarball through base64 straight into the body.
+///
+/// The serde route held the whole tarball, its base64 `String`, and then a second, growing copy
+/// of that string inside the JSON body: roughly 4–5x the tarball at peak. This reads a fixed
+/// chunk at a time into a body sized from the file metadata. If the file length is unknown or
+/// grows, the request buffer grows as needed, capped at the maximum allowed body size. Base64
+/// output needs no JSON escaping, so the bytes are the same.
+///
+/// Errors keep the old order and wording: the open and read failures and the size limit are
+/// reported as `read_local` reports them, and only then a missing `file` name.
+pub(crate) fn plugin_upload_body(
+    tarball: &std::path::Path,
+    file: Option<&str>,
+    limit: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    const PREFIX: &[u8] = b"{\"file\":";
+    const MIDDLE: &[u8] = b",\"tarball_b64\":\"";
+    const SUFFIX: &[u8] = b"\"}";
+    let reader = std::fs::File::open(tarball)
+        .with_context(|| format!("opening {label} {}", tarball.display()))?;
+    let (mut body, max_body_len) = if let Some(name) = file {
+        // Size the body from the escaped name so it can hold the full payload without growing.
+        let name = serde_json::to_vec(name).context("encoding the plugin file name")?;
+        let overhead = PREFIX.len() + name.len() + MIDDLE.len() + SUFFIX.len();
+        let encoded_hint = base64::encoded_len(size_hint(&reader, limit), true).unwrap_or(0);
+        let max_body_len = usize::try_from(limit)
+            .ok()
+            .and_then(|limit| base64::encoded_len(limit, true))
+            .and_then(|encoded| overhead.checked_add(encoded))
+            .unwrap_or(usize::MAX);
+        let mut body = Vec::with_capacity(overhead + encoded_hint);
+        body.extend_from_slice(PREFIX);
+        body.extend_from_slice(&name);
+        body.extend_from_slice(MIDDLE);
+        (body, max_body_len)
+    } else {
+        // Read and enforce the limit even without a name to preserve the error order.
+        (Vec::new(), 0)
+    };
+
+    let mut reader = reader.take(limit + 1);
+    let mut chunk = Zeroizing::new(vec![0u8; UPLOAD_CHUNK]);
+    let mut total: u64 = 0;
+    loop {
+        let mut filled = 0;
+        while filled < UPLOAD_CHUNK {
+            match reader.read(&mut chunk[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e).with_context(|| format!("reading {label}")),
+            }
+        }
+        total += filled as u64;
+        anyhow::ensure!(total <= limit, "{label} exceeds its {limit}-byte limit");
+        if filled > 0 && file.is_some() {
+            let start = body.len();
+            let encoded = base64::encoded_len(filled, true).context("plugin tarball too large")?;
+            let end = start + encoded;
+            let required = end + SUFFIX.len();
+            if required > body.capacity() {
+                // Keep geometric growth for inputs without a reliable size hint, but avoid
+                // reserving a larger buffer than any request this upload can produce.
+                let doubled = body.capacity().saturating_mul(2);
+                let capacity = doubled.min(max_body_len).max(required);
+                body.reserve_exact(capacity - start);
+            }
+            body.resize(end, 0);
+            base64::engine::general_purpose::STANDARD
+                .encode_slice(&chunk[..filled], &mut body[start..])
+                .map_err(|_| anyhow!("encoding the plugin tarball"))?;
+        }
+        if filled < UPLOAD_CHUNK {
+            break;
+        }
+    }
+    anyhow::ensure!(
+        file.is_some(),
+        "tarball path has no usable filename; pass --file"
+    );
+    body.extend_from_slice(SUFFIX);
+    Ok(body)
+}
+
 /// Header the admin plane authenticates on (the API also accepts `Authorization: Bearer <token>`).
 const X_ADMIN_TOKEN: &str = "x-admin-token";
 const ADMIN_PREFIX: &str = "/api/v1/admin";
+const MAX_PEM_BYTES: u64 = 1024 * 1024;
 
 /// TLS / transport knobs, mirroring the Terraform provider (`insecure`, `ca_cert_pem`,
 /// `client_cert_pem` + `client_key_pem`) for parity — here the cert inputs are file paths.
 #[derive(Default)]
-pub struct Tls {
+pub struct Tls<'a> {
     pub insecure: bool,
-    pub ca_cert: Option<std::path::PathBuf>,
-    pub client_cert: Option<std::path::PathBuf>,
-    pub client_key: Option<std::path::PathBuf>,
+    pub ca_cert: Option<&'a std::path::Path>,
+    pub client_cert: Option<&'a std::path::Path>,
+    pub client_key: Option<&'a std::path::Path>,
 }
 
 /// The admin client: an endpoint base URL, an admin token, and a configured HTTP client.
 pub struct Client {
-    base: String,
     http: HttpClient,
     endpoint: String,
 }
@@ -64,7 +189,7 @@ pub struct Client {
 impl Client {
     /// Build a client. `endpoint` is the gateway base (e.g. `http://localhost:8081`); `token` is
     /// the admin token sent as `x-admin-token`. TLS knobs mirror the Terraform provider.
-    pub fn new(endpoint: &str, token: &str, tls: Tls) -> Result<Self> {
+    pub fn new(endpoint: &str, token: &str, tls: Tls<'_>) -> Result<Self> {
         let parsed = reqwest::Url::parse(endpoint)
             .map_err(|_| anyhow!("endpoint must be a valid HTTP(S) URL"))?;
         anyhow::ensure!(
@@ -81,13 +206,12 @@ impl Client {
             "admin token must be nonempty and contain no control characters"
         );
         let endpoint = parsed.as_str().trim_end_matches('/').to_string();
-        let base = format!("{endpoint}{ADMIN_PREFIX}");
 
         let mut headers = HeaderMap::new();
         let mut tok = HeaderValue::from_str(token)
             .context("admin token contains characters invalid for an HTTP header")?;
         tok.set_sensitive(true);
-        headers.insert(X_ADMIN_TOKEN, tok.clone());
+        headers.insert(X_ADMIN_TOKEN, tok);
         // Send both carriers; the gateway accepts either.
         let mut bearer = HeaderValue::from_str(&Zeroizing::new(format!("Bearer {token}")))
             .context("admin token contains characters invalid for an HTTP header")?;
@@ -107,16 +231,20 @@ impl Client {
         if tls.insecure {
             builder = builder.danger_accept_invalid_certs(true);
         }
-        if let Some(ca) = &tls.ca_cert {
-            let pem = read_local(ca, 1024 * 1024, "--ca-cert")?;
+        if let Some(ca) = tls.ca_cert {
+            let pem = read_local(ca, MAX_PEM_BYTES, "--ca-cert")?;
             let cert = reqwest::Certificate::from_pem(&pem)
                 .with_context(|| format!("parsing --ca-cert {} as PEM", ca.display()))?;
             builder = builder.add_root_certificate(cert);
         }
-        match (&tls.client_cert, &tls.client_key) {
+        match (tls.client_cert, tls.client_key) {
             (Some(cert), Some(key)) => {
-                let mut pem = read_local(cert, 1024 * 1024, "--client-cert")?;
-                let keypem = read_local(key, 1024 * 1024, "--client-key")?;
+                let certpem = read_local(cert, MAX_PEM_BYTES, "--client-cert")?;
+                let keypem = read_local(key, MAX_PEM_BYTES, "--client-key")?;
+                // One exact allocation: appending to `certpem` would reallocate and could leave
+                // an un-zeroized copy of the private key behind in freed heap.
+                let mut pem = Zeroizing::new(Vec::with_capacity(certpem.len() + 1 + keypem.len()));
+                pem.extend_from_slice(&certpem);
                 pem.push(b'\n');
                 pem.extend_from_slice(&keypem);
                 let identity = reqwest::Identity::from_pem(&pem)
@@ -131,16 +259,20 @@ impl Client {
             }
         }
 
+        if skip_built_in_roots(parsed.scheme()) {
+            builder = builder.tls_built_in_root_certs(false);
+        }
+
         let http = builder.build().context("building the HTTP client")?;
-        Ok(Self {
-            base,
-            http,
-            endpoint,
-        })
+        Ok(Self { http, endpoint })
     }
 
     fn url(&self, rel: &str) -> String {
-        format!("{}{}", self.base, rel)
+        let mut url = String::with_capacity(self.endpoint.len() + ADMIN_PREFIX.len() + rel.len());
+        url.push_str(&self.endpoint);
+        url.push_str(ADMIN_PREFIX);
+        url.push_str(rel);
+        url
     }
 
     /// Execute a prepared request, mapping transport + HTTP errors onto helpful messages.
@@ -179,19 +311,13 @@ impl Client {
     }
 
     /// GET a relative admin path and decode the JSON body into `T`.
-    pub fn get<T: DeserializeOwned>(&self, rel: &str) -> Result<T> {
-        let resp = self.execute(self.http.get(self.url(rel)))?;
-        Self::decode(resp)
-    }
-
-    /// GET returning the raw JSON value (for `--json` passthrough and untyped shapes).
-    pub fn get_raw(&self, rel: &str) -> Result<serde_json::Value> {
+    fn get<T: DeserializeOwned>(&self, rel: &str) -> Result<T> {
         let resp = self.execute(self.http.get(self.url(rel)))?;
         Self::decode(resp)
     }
 
     /// Send a request with a JSON body (or none) and decode into `T`.
-    pub fn send<B: Serialize, T: DeserializeOwned>(
+    fn send<B: Serialize, T: DeserializeOwned>(
         &self,
         method: Method,
         rel: &str,
@@ -205,8 +331,25 @@ impl Client {
         Self::decode(resp)
     }
 
+    /// Send an already-encoded JSON body and decode into `T`. The request is the one
+    /// `RequestBuilder::json` would build (same `Content-Type`, same bytes) minus its re-encode.
+    fn send_json_body<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        rel: &str,
+        body: Vec<u8>,
+    ) -> Result<T> {
+        let req = self
+            .http
+            .request(method, self.url(rel))
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(body);
+        let resp = self.execute(req)?;
+        Self::decode(resp)
+    }
+
     /// Send a request expecting NO body back (204). Returns Ok(()) on success.
-    pub fn send_no_content(&self, method: Method, rel: &str) -> Result<()> {
+    fn send_no_content(&self, method: Method, rel: &str) -> Result<()> {
         let req = self.http.request(method, self.url(rel));
         self.execute(req)?;
         Ok(())
@@ -237,14 +380,16 @@ impl Client {
 
     fn read_body(resp: Response) -> Result<Zeroizing<Vec<u8>>> {
         const LIMIT: u64 = 32 * 1024 * 1024;
-        anyhow::ensure!(
-            resp.content_length().is_none_or(|n| n <= LIMIT),
-            "gateway response exceeds the 32 MiB limit"
-        );
-        let mut body = Zeroizing::new(Vec::new());
+        let length = resp.content_length().unwrap_or(0);
+        anyhow::ensure!(length <= LIMIT, "gateway response exceeds the 32 MiB limit");
+        // Reserve the advertised length (already capped at LIMIT above) so an honest response
+        // lands in one allocation: no doubling copies, and no un-zeroized pre-growth copies of a
+        // credential-bearing body left in freed heap. A chunked response falls back to growth.
+        let hint = length.try_into().unwrap_or(0);
+        let mut body = Zeroizing::new(Vec::with_capacity(hint));
         resp.take(LIMIT + 1)
             .read_to_end(&mut body)
-            .map_err(|_| anyhow!("reading the gateway response body failed"))?;
+            .map_err(|e| anyhow!("reading the gateway response body failed ({})", e.kind()))?;
         anyhow::ensure!(
             body.len() as u64 <= LIMIT,
             "gateway response exceeds the 32 MiB limit"
@@ -265,7 +410,7 @@ impl Client {
     }
 
     /// `POST /api/v1/admin/keys` — mint a key. Returns the once-shown secret.
-    pub fn create_key(&self, req: &CreateKeyReq) -> Result<CreatedKeyView> {
+    pub fn create_key(&self, req: &CreateKeyReq<'_>) -> Result<CreatedKeyView> {
         self.send(Method::POST, "/keys", Some(req))
     }
 
@@ -317,16 +462,16 @@ impl Client {
 
     /// `POST /api/v1/admin/plugins` — install a signed plugin tarball (bytes ride as base64;
     /// the engine re-verifies the signed manifest server-side).
-    pub fn install_plugin(&self, req: &InstallPluginReq) -> Result<PluginInstallView> {
-        self.send(Method::POST, "/plugins", Some(req))
+    pub fn install_plugin(&self, body: Vec<u8>) -> Result<PluginInstallView> {
+        self.send_json_body(Method::POST, "/plugins", body)
     }
 
     /// `POST /api/v1/admin/plugins/inspect` — STATELESS preview of a candidate plugin tarball
     /// (bytes ride as base64). The engine verifies the signature and parses the manifest WITHOUT
     /// installing anything, returning the manifest's settings schema plus name/version/kind/trust.
     /// An untrusted/rejected candidate is reported (via `trust`), never refused.
-    pub fn inspect_plugin(&self, req: &InspectPluginReq) -> Result<InspectView> {
-        self.send(Method::POST, "/plugins/inspect", Some(req))
+    pub fn inspect_plugin(&self, body: Vec<u8>) -> Result<InspectView> {
+        self.send_json_body(Method::POST, "/plugins/inspect", body)
     }
 
     /// `POST /api/v1/admin/plugins/reload` — re-scan the plugins directory and return the
@@ -342,12 +487,12 @@ impl Client {
 
     /// `GET /api/v1/admin/config` — the effective running config (carries `version`).
     pub fn config(&self) -> Result<serde_json::Value> {
-        self.get_raw("/config")
+        self.get("/config")
     }
 
     /// `POST /api/v1/admin/config/apply` — apply a full config carried in the body.
-    pub fn config_apply(&self, body: &serde_json::Value) -> Result<ConfigApplyView> {
-        self.send(Method::POST, "/config/apply", Some(body))
+    pub fn config_apply(&self, body: Vec<u8>) -> Result<ConfigApplyView> {
+        self.send_json_body(Method::POST, "/config/apply", body)
     }
 }
 
@@ -372,7 +517,7 @@ pub struct ConfigApplyView {
 ///
 /// It (de)serializes as the bare string, so `--json` output stays byte-identical, but its `Debug`
 /// prints `<redacted>` and it has no `Display`: rendering it takes an explicit [`Secret::expose`].
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Secret(String);
 
@@ -395,6 +540,7 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+#[cfg(test)]
 impl From<&str> for Secret {
     fn from(s: &str) -> Self {
         Secret(s.to_string())
@@ -472,26 +618,26 @@ pub struct KeyPage {
 /// (`deny_unknown_fields`), so the removed 1.4.x budget/rpm/tpm fields must never be sent —
 /// per-key enforcement moved onto the bound `group`. Omitted (`None`) fields are dropped.
 #[derive(Debug, Serialize)]
-pub struct CreateKeyReq {
-    pub name: String,
+pub struct CreateKeyReq<'a> {
+    pub name: &'a str,
     /// Omitted = ALL pools; an explicit `[]` = NO pools.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_pools: Option<Vec<String>>,
+    pub allowed_pools: Option<&'a [String]>,
     /// The `groups:` bucket this key binds to (at most one).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
+    pub group: Option<&'a str>,
     /// Auto-provision target: create `group` as a leaf under this existing parent group.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
+    pub parent: Option<&'a str>,
     /// Token lifetime as a duration string (`7d`, `24h`, `30m`, `3600s`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_in: Option<String>,
+    pub expires_in: Option<&'a str>,
     /// Token expiry as absolute Unix seconds (mutually exclusive with `expires_in`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
     /// Mint-time labels echoed onto the key's metric series.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub labels: std::collections::BTreeMap<String, String>,
+    pub labels: std::collections::BTreeMap<&'a str, &'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub issue_aws_credential: bool,
 }
@@ -610,6 +756,12 @@ pub struct PluginPage {
 }
 
 /// `POST /plugins` request body: install a signed plugin tarball (bytes as base64).
+///
+/// The wire body is streamed by [`plugin_upload_body`] instead of serialized from this struct (a
+/// whole-tarball base64 `String` is the copy that path removes); this type stays the contract
+/// reference the spec tests audit, and `transport_tests` pins the streamed bytes to its
+/// `serde_json` encoding.
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 pub struct InstallPluginReq {
     /// The bare `.tar.gz` filename to store the artifact under.
@@ -637,7 +789,9 @@ pub struct PluginInstallView {
 
 /// `POST /plugins/inspect` request body (`InspectPluginReq`): SAME shape as `InstallPluginReq`
 /// (`file` + `tarball_b64`). Inspect never writes to disk, so `file` is accepted only for shape
-/// parity with the install flow and is otherwise unused server-side.
+/// parity with the install flow and is otherwise unused server-side. Streamed on the wire by
+/// [`plugin_upload_body`], like [`InstallPluginReq`].
+#[cfg(test)]
 #[derive(Debug, Serialize)]
 pub struct InspectPluginReq {
     pub file: String,

@@ -53,7 +53,7 @@ fn a_mint_body_that_fails_to_decode_never_echoes_the_token() {
         r#"{"id":"vk_1","name":"n","token":"bbk_CANARY_9f3c1e_do_not_print","expires_at":"soon"}"#,
     );
     let req = CreateKeyReq {
-        name: "n".into(),
+        name: "n",
         allowed_pools: None,
         group: None,
         parent: None,

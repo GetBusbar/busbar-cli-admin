@@ -48,7 +48,7 @@ fn create_key_req_omits_none_fields_and_never_sends_legacy_budget() {
     // deny_unknown_fields on the server rejects any stray field. This pins the exact minimal
     // body and fails if a 1.4.x budget/rpm/tpm field is ever reintroduced onto the struct.
     let req = CreateKeyReq {
-        name: "svc".into(),
+        name: "svc",
         allowed_pools: None,
         group: None,
         parent: None,
@@ -81,10 +81,10 @@ fn create_key_req_omits_none_fields_and_never_sends_legacy_budget() {
 
 #[test]
 fn create_key_req_empty_allowed_pools_serializes_as_empty_array() {
-    // The --no-pools path sets Some(vec![]); it must reach the wire as `[]`, not be dropped.
+    // The --no-pools path sets Some(&[]); it must reach the wire as `[]`, not be dropped.
     let req = CreateKeyReq {
-        name: "svc".into(),
-        allowed_pools: Some(Vec::new()),
+        name: "svc",
+        allowed_pools: Some(&[]),
         group: None,
         parent: None,
         expires_in: None,

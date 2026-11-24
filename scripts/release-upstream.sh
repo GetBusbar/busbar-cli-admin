@@ -9,6 +9,10 @@ CORE=${2:?path to the paired core checkout}
 }
 CORE_VER=${CORE_TAG#v}
 ROOT=$(pwd)
+# A release commit must never include unrelated work already in the index.
+git -C "$ROOT" diff --cached --quiet -- . ':!openapi.json' ':!.busbar-core' || {
+  echo "unrelated staged changes must be unstaged before releasing" >&2; exit 1;
+}
 fresh_dir=$(mktemp -d)
 fresh="$fresh_dir/openapi.json"
 trap 'rm -f "$fresh"; rmdir "$fresh_dir"' EXIT
@@ -30,7 +34,7 @@ publish_release() {
   fi
   git -C "$ROOT" push --atomic origin HEAD:main "refs/tags/$release"
 }
-if git -C "$ROOT" diff --quiet -- openapi.json .busbar-core; then
+if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   current=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"/v\1/p' Cargo.toml | head -n1)
   if [ -n "$current" ] && [ "$(git -C "$ROOT" log -1 --format=%s)" = "release: $current — refresh openapi.json to busbar $CORE_TAG" ]; then
     bash scripts/qualify-release.sh "$CORE"

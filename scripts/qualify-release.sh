@@ -21,12 +21,21 @@ BUSBAR_SPEC="$PWD/openapi.json" cargo test --locked spec_contract -- --nocapture
 BUSBAR_SPEC="$paired" cargo test --locked spec_contract -- --nocapture
 cargo test --locked
 
-cargo build --release --locked
+build_executable() {
+  local directory=$1 binary=$2
+  (cd "$directory" && cargo build --release --locked --bin "$binary" --message-format=json) |
+    jq -ers --arg binary "$binary" '
+      [.[] | select(.reason == "compiler-artifact" and .target.name == $binary)
+       | select(.target.kind | index("bin"))
+       | .executable | select(type == "string" and length > 0)]
+      | if length == 1 then .[0]
+        else error("expected exactly one executable artifact for " + $binary) end'
+}
+
+admin=$(build_executable "$PWD" busbar-admin)
 if [ -f "$CORE/dist/default/Cargo.toml" ]; then
-  (cd "$CORE/dist/default" && cargo build --release --locked --bin busbar)
-  engine="$CORE/dist/default/target/release/busbar"
+  engine=$(build_executable "$CORE/dist/default" busbar)
 else
-  (cd "$CORE" && cargo build --release --locked --bin busbar)
-  engine="$CORE/target/release/busbar"
+  engine=$(build_executable "$CORE" busbar)
 fi
-bash scripts/integration.sh "$engine" "$PWD/target/release/busbar-admin"
+bash scripts/integration.sh "$engine" "$admin"

@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end integration test: boot a REAL busbar gateway and exercise keys, read-only inspection,
-# and config apply, asserting real effects — the same "prove it works against a real busbar" bar the
-# plugin repos hold themselves to. Bidirectional by design, and driven against THREE engines:
-#   - busbar-admin's CI `integration` job: the PAIRED engine — core checked out at the SAME BRANCH
-#     as this run and built from source. This is the gate that blocks the release train; it proves
-#     "this client works with the engine it will ship beside".
-#   - busbar-admin's CI `integration-released` job: the last RELEASED busbar. Answers the different
-#     and equally real question "does the client work with the gateway users actually have today?".
-#     Non-blocking by design — it may legitimately go red mid-cycle.
-#   - busbar core's own qa-gate runs this against its FRESHLY-BUILT busbar (catches ENGINE drift
-#     that would break the admin client) — the reverse of how core tests each plugin.
+# and config apply, asserting real effects against the supplied engine.
+# Release qualification passes the binary built from its paired core checkout.
 #
 # Usage: integration.sh <busbar-binary> <busbar-admin-binary>
 # Both must be executable. Uses ports 19080/19081 on localhost; override with BUSBAR_ITEST_PORT /
@@ -64,7 +56,7 @@ EOF
 # credential is still `token:` on the `admin-tokens` definition, but ONLY a distribution that links
 # the admin-tokens plugin knows that word: core's bare composition root (no plugins) reads the
 # operator words as empty and rejects `token:` as meaningless (BUSBAR-3015). So the 1.6.0 fixture
-# must be run against the default distribution (dist/default), which CI builds for core >= 1.6.0.
+# must be run against the default distribution (dist/default), which release qualification builds when present.
 write_config() { # $1 = grammar: v1.6.0 | modern (1.5.3-1.5.5)
   # JSON is also YAML. Keep the ORIGINAL operator document available for config apply: the
   # redacted GET /config view is a topology projection, never a round-trippable deploy config.

@@ -6,11 +6,10 @@ A human-facing CLI for the [busbar](https://github.com/GetBusbar) gateway's **ad
 (`/api/v1/admin`). It speaks the frozen v1 contract over HTTP/HTTPS with a thin, hand-rolled
 client (no OpenAPI generator), so it's small and easy to extend.
 
-The contract it targets is committed at [`openapi.json`](openapi.json) (busbar **1.6.0**, the core version pinned in [`.busbar-core`](.busbar-core)). Drift is
-caught two ways: CI compares that spec's version against the latest busbar release, and a set of
-contract tests compares the client's own structs against the spec's schemas field by field — locally
-against the committed copy, and in CI against core's spec at the paired branch. The second check is
-the one that sees a shape change made under an unchanged version stamp.
+The contract it targets is committed at [`openapi.json`](openapi.json) (busbar **1.6.0**, the core version pinned in [`.busbar-core`](.busbar-core)). Contract tests compare the client's
+modeled fields with that document during `cargo test`. Release qualification also checks the
+specification supplied by the paired core checkout, including shape changes that retain the same
+version number.
 
 ## Install
 
@@ -27,8 +26,8 @@ GitHub is a public source mirror; it runs no release workflow.
 
 ## Configuration
 
-Every global flag has an environment-variable fallback. Resolution order is
-**CLI flag → environment variable → a clear error**.
+The endpoint and token have environment-variable fallbacks. An explicit flag takes precedence
+over the corresponding environment variable.
 
 | Flag            | Env var               | Purpose                                                        |
 | --------------- | --------------------- | -------------------------------------------------------------- |

@@ -588,6 +588,19 @@ struct SecretSink<'a> {
 
 impl<'a> SecretSink<'a> {
     fn open(path: &'a Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            // Path::components normalizes trailing separators and literal `.` away.
+            // Reject those spellings before recognizing /dev/fd/N as well.
+            let bytes = path.as_os_str().as_bytes();
+            anyhow::ensure!(
+                !bytes.is_empty()
+                    && !bytes.ends_with(b"/")
+                    && bytes.rsplit(|b| *b == b'/').next() != Some(b".".as_slice()),
+                "--output-secret-to requires a filename"
+            );
+        }
         let inherited = path
             .strip_prefix("/dev/fd")
             .ok()
@@ -673,6 +686,26 @@ impl<'a> SecretSink<'a> {
             if let Some(temporary) = &temporary {
                 self.file.sync_all().context("syncing credential output")?;
                 std::fs::rename(temporary, self.path).context("publishing --output-secret-to")?;
+                #[cfg(unix)]
+                {
+                    let parent = self
+                        .path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    // Renaming publishes the credential. Sync its directory entry too,
+                    // where supported. A write/execute-only directory still permits
+                    // publication even when it cannot be opened for this durability step.
+                    if let Err(error) = std::fs::File::open(parent).and_then(|f| f.sync_all()) {
+                        let _ = write_terminal_line(
+                            &mut std::io::stderr().lock(),
+                            format_args!(
+                                "warning: credential published at {}. Could not sync the directory entry to disk: {error}",
+                                self.path.display()
+                            ),
+                        );
+                    }
+                }
             }
             Ok(())
         })();

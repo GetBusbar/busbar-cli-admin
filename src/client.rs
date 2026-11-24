@@ -4,9 +4,8 @@
 //! (`crates/busbar/src/admin/v1/contract`; the committed `openapi.json` at the repo root is the
 //! canonical spec this client is audited against, refreshed from core's generated document). The
 //! audit is not a one-off: `spec_contract_tests` below re-runs it on every `cargo test`, against
-//! the committed spec locally and against core's PAIRED spec in CI, so a shape change made under
-//! an unchanged version stamp cannot pass unnoticed. Only the fields busbar-admin renders are
-//! modelled; unknown fields are ignored (the contract is additive-only), so a newer gateway never
+//! the committed spec by default. Release qualification repeats it against the paired core spec.
+//! Only the fields busbar-admin renders are modelled; unknown fields are ignored (the contract is additive-only), so a newer gateway never
 //! breaks an older CLI. To add an endpoint: add a typed response struct and a method on
 //! [`Client`] that calls [`Client::get`] / [`Client::send`] with the relative path — every method
 //! funnels through those two seams for uniform auth, TLS, and error mapping.
@@ -328,7 +327,9 @@ impl Client {
             req = req.json(b);
         }
         let resp = self.execute(req)?;
-        Self::decode(resp)
+        Self::decode(resp).context(
+            "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly",
+        )
     }
 
     /// Send an already-encoded JSON body and decode into `T`. The request is the one
@@ -345,13 +346,20 @@ impl Client {
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(body);
         let resp = self.execute(req)?;
-        Self::decode(resp)
+        Self::decode(resp).context(
+            "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly",
+        )
     }
 
     /// Send a request expecting NO body back (204). Returns Ok(()) on success.
     fn send_no_content(&self, method: Method, rel: &str) -> Result<()> {
         let req = self.http.request(method, self.url(rel));
-        self.execute(req)?;
+        let resp = self.execute(req)?;
+        anyhow::ensure!(
+            resp.status() == StatusCode::NO_CONTENT,
+            "gateway returned {}; deletion not confirmed (expected 204 No Content); inspect gateway state before retrying; do not retry blindly",
+            resp.status()
+        );
         Ok(())
     }
 
@@ -411,7 +419,21 @@ impl Client {
 
     /// `POST /api/v1/admin/keys` — mint a key. Returns the once-shown secret.
     pub fn create_key(&self, req: &CreateKeyReq<'_>) -> Result<CreatedKeyView> {
-        self.send(Method::POST, "/keys", Some(req))
+        let view: CreatedKeyView = self.send(Method::POST, "/keys", Some(req))?;
+        // Keep a usable secondary credential recoverable even if the primary token is absent.
+        let usable_aws = view
+            .aws_access_key_id
+            .as_ref()
+            .is_some_and(|id| !id.is_empty())
+            && view
+                .aws_secret_access_key
+                .as_ref()
+                .is_some_and(|secret| !secret.expose().is_empty());
+        anyhow::ensure!(
+            !view.token.expose().is_empty() || usable_aws,
+            "gateway acknowledged key creation but returned no usable credential; inspect gateway state before retrying; do not retry blindly"
+        );
+        Ok(view)
     }
 
     fn key_path(id: &str, suffix: &str) -> Result<String> {
@@ -441,7 +463,14 @@ impl Client {
     /// `POST /api/v1/admin/keys/{id}/rotate` — mint a fresh credential in place (same id,
     /// budgets, usage). The new token/secret is shown once.
     pub fn rotate_key(&self, id: &str) -> Result<RotatedKeyView> {
-        self.send(Method::POST, &Self::key_path(id, "/rotate")?, None::<&()>)
+        let view: RotatedKeyView =
+            self.send(Method::POST, &Self::key_path(id, "/rotate")?, None::<&()>)?;
+        anyhow::ensure!(
+            view.token.as_ref().is_some_and(|token| !token.expose().is_empty())
+                || view.secret.as_ref().is_some_and(|secret| !secret.expose().is_empty()),
+            "gateway acknowledged key rotation but returned no usable credential; the previous credential may already be invalid; inspect gateway state before retrying; do not retry blindly"
+        );
+        Ok(view)
     }
 
     /// `DELETE /api/v1/admin/keys/{id}` — revoke AND forget (tombstone) a key (204).
@@ -517,7 +546,7 @@ pub struct ConfigApplyView {
 ///
 /// It (de)serializes as the bare string, so `--json` output stays byte-identical, but its `Debug`
 /// prints `<redacted>` and it has no `Display`: rendering it takes an explicit [`Secret::expose`].
-#[derive(PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Secret(String);
 
@@ -608,7 +637,6 @@ pub struct KeyView {
 /// `GET /keys` — the cursor-paginated envelope.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct KeyPage {
-    #[serde(default)]
     pub items: Vec<KeyView>,
     #[serde(default)]
     pub next_cursor: Option<String>,
@@ -661,7 +689,9 @@ pub struct CreatedKeyView {
     pub enabled: bool,
     #[serde(default)]
     pub created_at: u64,
-    /// The busbar-signed token — shown exactly once.
+    /// The busbar-signed token — shown exactly once. Missing tokens are accepted only when
+    /// the endpoint can preserve a usable once-shown AWS credential instead.
+    #[serde(default)]
     pub token: Secret,
     /// Unix-seconds expiry of the signed token.
     #[serde(default)]
@@ -749,7 +779,6 @@ pub struct PluginView {
 /// `GET /plugins?type=` — the cursor-paginated plugin-catalog envelope.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct PluginPage {
-    #[serde(default)]
     pub items: Vec<PluginView>,
     #[serde(default)]
     pub next_cursor: Option<String>,
@@ -838,7 +867,6 @@ pub struct InspectView {
 /// `POST /plugins/reload` response: the reconciled dynamic-library inventory.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct PluginReloadView {
-    #[serde(default)]
     pub plugins: Vec<PluginView>,
     #[serde(default)]
     pub note: String,
@@ -901,23 +929,12 @@ pub struct HookTransportView {
 /// `GET /hooks` — the cursor-paginated hook-registry envelope.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct HookPage {
-    #[serde(default)]
     pub items: Vec<HookView>,
     #[serde(default)]
     pub next_cursor: Option<String>,
 }
 
-/// STRUCTURAL spec-contract check — the thing the `spec-drift` CI job could not see.
-///
-/// `spec-drift` compares `openapi.json`'s `info.version` against the latest busbar release, so it
-/// is blind to any shape change made under an UNCHANGED version stamp. That is not hypothetical:
-/// core `dev` and this repo's committed copy are both stamped 1.5.2 while core has already renamed
-/// the hook `settings` bag to `settings_keys` (a redaction fix) on `HookView`, `HookDesiredStatus`
-/// and `HookReportedStatus`, and added `drift_keys` to `HookStatusView`. A version-only check can
-/// never go red on that, and a check that cannot fail is not a check.
-///
-/// This module closes the gap by comparing the structs in this file against the SPEC DOCUMENT,
-/// field by field, in both directions:
+/// Compare the modeled fields against the OpenAPI document in both directions:
 ///
 ///   * **no phantom fields** — every field this client models must exist in the schema. This is
 ///     the anti-RENAME arm: `settings` → `settings_keys` goes red here.
@@ -929,12 +946,8 @@ pub struct HookPage {
 /// The modelled field set is not a hand-maintained list — it is derived by SERIALIZING a real
 /// instance of each struct, so the table cannot drift away from the types it claims to describe.
 ///
-/// **Which document.** By default the committed `openapi.json`. Set `BUSBAR_SPEC` to a path and
-/// the same assertions run against that document instead — which is how CI runs this, BLOCKING,
-/// against core at the run's branch. That paired run is consumption-scoped, so core racing ahead
-/// with new endpoints and new optional fields does NOT turn it red (the failure mode that forced
-/// the whole-document diff to be non-blocking); only a REMOVAL, a RENAME, or a new REQUIRED field
-/// this client ignores can fail it.
+/// By default, tests read the committed `openapi.json`. Release qualification also sets
+/// `BUSBAR_SPEC` to the paired core document and repeats the checks.
 #[cfg(test)]
 #[path = "spec_contract_tests.rs"]
 mod spec_contract_tests;

@@ -275,9 +275,20 @@ impl Client {
     }
 
     /// Execute a prepared request, mapping transport + HTTP errors onto helpful messages.
-    fn execute(&self, req: RequestBuilder) -> Result<Response> {
-        let resp = req.send().map_err(|e| self.transport_error(e))?;
-        self.check_status(resp)
+    fn execute(&self, req: RequestBuilder, mutation: bool, rel: &str) -> Result<Response> {
+        // Building cannot dispatch a request, so it must never imply an uncertain mutation.
+        let request = req.build().map_err(|e| self.transport_error(e))?;
+        let method = request.method().clone();
+        let resp = self.http.execute(request).map_err(|e| {
+            let uncertain = mutation && !e.is_connect() && !e.is_builder();
+            let error = self.transport_error(e);
+            if uncertain {
+                error.context("mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly")
+            } else {
+                error
+            }
+        })?;
+        self.check_status(resp, &method, rel)
     }
 
     /// Turn a reqwest transport error into an actionable message (connection refused, DNS, TLS…).
@@ -296,10 +307,18 @@ impl Client {
     }
 
     /// Report HTTP status without echoing untrusted response bodies; 401/403 get dedicated hints.
-    fn check_status(&self, resp: Response) -> Result<Response> {
+    fn check_status(&self, resp: Response, method: &Method, rel: &str) -> Result<Response> {
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
+        }
+        if status == StatusCode::CONFLICT
+            && ((method == Method::POST && rel.ends_with("/rotate")) || method == Method::DELETE)
+        {
+            if let Some(message) = Self::committed_mutation(resp, method, rel) {
+                return Err(anyhow!(message));
+            }
+            return Err(anyhow!("gateway returned {status}; response body withheld because it may contain credentials"));
         }
         let msg = match status {
             StatusCode::UNAUTHORIZED => format!("admin token rejected ({status})"),
@@ -309,9 +328,63 @@ impl Client {
         Err(anyhow!(msg))
     }
 
+    /// Recognize only the committed contract, with a small bounded, zeroized body.
+    /// All text rendered to the operator is fixed, never supplied by the server.
+    fn committed_mutation(resp: Response, method: &Method, rel: &str) -> Option<&'static str> {
+        const LIMIT: u64 = 16 * 1024;
+        if resp.content_length().is_some_and(|length| length > LIMIT) {
+            return None;
+        }
+        let mut body = Zeroizing::new(Vec::with_capacity(LIMIT as usize + 1));
+        resp.take(LIMIT + 1).read_to_end(&mut body).ok()?;
+        if body.len() as u64 > LIMIT {
+            return None;
+        }
+        // Error bodies can carry credentials in any field. The same string type
+        // used for minted credentials decodes JSON escapes and wipes on drop.
+        #[derive(Deserialize)]
+        struct ErrorCode {
+            code: Secret,
+            #[serde(rename = "message")]
+            _message: Secret,
+        }
+        #[derive(Deserialize)]
+        struct Applied {
+            error: ErrorCode,
+            effect: Secret,
+            operation: Secret,
+            resource: Secret,
+            recovery: Secret,
+            credential_recoverable: bool,
+        }
+        let value: Applied = serde_json::from_slice(&body).ok()?;
+        if value.error.code.expose() != "mutation_applied"
+            || value.effect.expose() != "applied"
+            || value.credential_recoverable
+        {
+            return None;
+        }
+        let id = value.resource.expose().strip_prefix("key:")?;
+        if method == Method::POST
+            && value.operation.expose() == "key.rotate"
+            && value.recovery.expose() == "rotate_with_new_action"
+            && Self::key_path(id, "/rotate").ok()?.as_str() == rel
+        {
+            Some("gateway committed key rotation, but the new credential is unrecoverable and the previous credential is invalid; reconcile the key and rotate with a new action to obtain a usable credential; do not retry the old action")
+        } else if method == Method::DELETE
+            && value.operation.expose() == "key.delete"
+            && value.recovery.expose() == "reread_resource"
+            && Self::key_path(id, "").ok()?.as_str() == rel
+        {
+            Some("gateway committed key deletion; reconcile gateway state by rereading the key before taking further action; do not retry blindly")
+        } else {
+            None
+        }
+    }
+
     /// GET a relative admin path and decode the JSON body into `T`.
     fn get<T: DeserializeOwned>(&self, rel: &str) -> Result<T> {
-        let resp = self.execute(self.http.get(self.url(rel)))?;
+        let resp = self.execute(self.http.get(self.url(rel)), false, rel)?;
         Self::decode(resp)
     }
 
@@ -326,7 +399,7 @@ impl Client {
         if let Some(b) = body {
             req = req.json(b);
         }
-        let resp = self.execute(req)?;
+        let resp = self.execute(req, true, rel)?;
         Self::decode(resp).context(
             "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly",
         )
@@ -339,22 +412,28 @@ impl Client {
         method: Method,
         rel: &str,
         body: Vec<u8>,
+        mutation: bool,
     ) -> Result<T> {
         let req = self
             .http
             .request(method, self.url(rel))
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(body);
-        let resp = self.execute(req)?;
-        Self::decode(resp).context(
-            "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly",
-        )
+        let resp = self.execute(req, mutation, rel)?;
+        let decoded = Self::decode(resp);
+        if !mutation {
+            decoded
+        } else {
+            decoded.context(
+                "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly",
+            )
+        }
     }
 
     /// Send a request expecting NO body back (204). Returns Ok(()) on success.
     fn send_no_content(&self, method: Method, rel: &str) -> Result<()> {
         let req = self.http.request(method, self.url(rel));
-        let resp = self.execute(req)?;
+        let resp = self.execute(req, true, rel)?;
         anyhow::ensure!(
             resp.status() == StatusCode::NO_CONTENT,
             "gateway returned {}; deletion not confirmed (expected 204 No Content); inspect gateway state before retrying; do not retry blindly",
@@ -485,6 +564,8 @@ impl Client {
             self.http
                 .get(self.url("/plugins"))
                 .query(&[("type", plugin_type)]),
+            false,
+            "/plugins",
         )?;
         Self::decode(resp)
     }
@@ -492,7 +573,7 @@ impl Client {
     /// `POST /api/v1/admin/plugins` — install a signed plugin tarball (bytes ride as base64;
     /// the engine re-verifies the signed manifest server-side).
     pub fn install_plugin(&self, body: Vec<u8>) -> Result<PluginInstallView> {
-        self.send_json_body(Method::POST, "/plugins", body)
+        self.send_json_body(Method::POST, "/plugins", body, true)
     }
 
     /// `POST /api/v1/admin/plugins/inspect` — STATELESS preview of a candidate plugin tarball
@@ -500,7 +581,7 @@ impl Client {
     /// installing anything, returning the manifest's settings schema plus name/version/kind/trust.
     /// An untrusted/rejected candidate is reported (via `trust`), never refused.
     pub fn inspect_plugin(&self, body: Vec<u8>) -> Result<InspectView> {
-        self.send_json_body(Method::POST, "/plugins/inspect", body)
+        self.send_json_body(Method::POST, "/plugins/inspect", body, false)
     }
 
     /// `POST /api/v1/admin/plugins/reload` — re-scan the plugins directory and return the
@@ -521,7 +602,7 @@ impl Client {
 
     /// `POST /api/v1/admin/config/apply` — apply a full config carried in the body.
     pub fn config_apply(&self, body: Vec<u8>) -> Result<ConfigApplyView> {
-        self.send_json_body(Method::POST, "/config/apply", body)
+        self.send_json_body(Method::POST, "/config/apply", body, true)
     }
 }
 

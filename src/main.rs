@@ -326,6 +326,14 @@ fn run() -> Result<()> {
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let token_source = matches.value_source("token");
     wipe_arg_tokens(&mut matches);
+    // Check credential output handles before token files or the HTTP client can
+    // allocate a descriptor whose inherited number was closed.
+    #[cfg(unix)]
+    if let (Command::Keys(KeysCmd::Create(_) | KeysCmd::Rotate { .. }), Some(path)) =
+        (&cli.command, cli.global.output_secret_to.as_deref())
+    {
+        inherited_secret_fd(path)?;
+    }
     let g = &mut cli.global;
 
     let endpoint = g.endpoint.as_deref().context(
@@ -579,6 +587,73 @@ impl Drop for SinkLock {
     }
 }
 
+#[cfg(unix)]
+fn inherited_secret_fd(path: &Path) -> Result<Option<std::os::fd::RawFd>> {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    let Some(number) = path.strip_prefix("/dev/fd").ok().and_then(|p| p.to_str()) else {
+        return Ok(None);
+    };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    let fd = number
+        .parse::<std::os::fd::RawFd>()
+        .context("invalid inherited secret descriptor")?;
+    let flags = OFlag::from_bits_retain(
+        fcntl(fd, FcntlArg::F_GETFL).context("checking inherited secret descriptor")?,
+    );
+    anyhow::ensure!(
+        (flags & OFlag::O_ACCMODE) == OFlag::O_WRONLY
+            || (flags & OFlag::O_ACCMODE) == OFlag::O_RDWR,
+        "inherited secret descriptor is not writable"
+    );
+    Ok(Some(fd))
+}
+
+#[cfg(unix)]
+fn duplicate_secret_fd(path: &Path) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    // Validate before allocating the owned target, so a closed source cannot
+    // accidentally become the /dev/null handle we just allocated.
+    let source = inherited_secret_fd(path)?.context("invalid inherited secret descriptor")?;
+    let file = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+    let target = file.as_raw_fd();
+    anyhow::ensure!(source != target, "inherited secret descriptor is closed");
+    // Replace a valid, exclusively owned descriptor. File continues to own the
+    // target on both success and failure; no raw descriptor escapes RAII.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "fuchsia",
+        target_os = "hurd"
+    ))]
+    nix::unistd::dup3(source, target, nix::fcntl::OFlag::O_CLOEXEC)
+        .context("duplicating inherited secret descriptor")?;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "fuchsia",
+        target_os = "hurd"
+    )))]
+    {
+        nix::unistd::dup2(source, target).context("duplicating inherited secret descriptor")?;
+        nix::fcntl::fcntl(
+            target,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+        )
+        .context("protecting inherited secret descriptor")?;
+    }
+    Ok(file)
+}
+
 struct SecretSink<'a> {
     path: &'a Path,
     file: std::fs::File,
@@ -607,6 +682,9 @@ impl<'a> SecretSink<'a> {
             .and_then(|p| p.to_str())
             .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
         if inherited {
+            #[cfg(unix)]
+            let file = duplicate_secret_fd(path)?;
+            #[cfg(not(unix))]
             let file = std::fs::OpenOptions::new()
                 .write(true)
                 .open(path)

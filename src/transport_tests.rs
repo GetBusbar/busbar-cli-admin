@@ -247,3 +247,32 @@ fn pre_encoded_json_body_matches_the_json_builder_request() {
     assert!(request.contains("\r\ncontent-type: application/json\r\n"));
     assert!(request.contains("\r\ncontent-length: 14\r\n"));
 }
+
+#[test]
+fn collection_envelopes_require_the_collection_but_allow_empty_arrays() {
+    for body in ["{}", r#"{"next_cursor":null}"#] {
+        assert!(serde_json::from_str::<KeyPage>(body).is_err());
+        assert!(serde_json::from_str::<PluginPage>(body).is_err());
+        assert!(serde_json::from_str::<HookPage>(body).is_err());
+    }
+    assert!(serde_json::from_str::<PluginReloadView>("{}").is_err());
+    let page = r#"{"items":[]}"#;
+    assert!(serde_json::from_str::<KeyPage>(page)
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(serde_json::from_str::<PluginPage>(page)
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(serde_json::from_str::<HookPage>(page)
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(
+        serde_json::from_str::<PluginReloadView>(r#"{"plugins":[]}"#)
+            .unwrap()
+            .plugins
+            .is_empty()
+    );
+}

@@ -125,3 +125,81 @@ fn error_responses_never_echo_credentials_or_terminal_controls() {
         assert!(error.to_string().contains("502"));
     }
 }
+
+fn mint_request() -> CreateKeyReq<'static> {
+    CreateKeyReq {
+        name: "n",
+        allowed_pools: None,
+        group: None,
+        parent: None,
+        expires_in: None,
+        expires_at: None,
+        labels: Default::default(),
+        issue_aws_credential: false,
+    }
+}
+
+#[test]
+fn deletion_requires_confirmed_no_content() {
+    for status in ["200 OK", "202 Accepted", "205 Reset Content"] {
+        let endpoint = serve_status(status, "");
+        let error = client(&endpoint).delete_key("vk_1").unwrap_err();
+        assert!(error.to_string().contains("deletion not confirmed"));
+    }
+    let endpoint = serve_status("204 No Content", "");
+    client(&endpoint).delete_key("vk_1").unwrap();
+}
+
+#[test]
+fn acknowledged_malformed_mutations_warn_against_blind_retry() {
+    let endpoint = serve_once(r#"{"token":"bbk_CANARY_9f3c1e_do_not_print"}"#);
+    let error = client(&endpoint).create_key(&mint_request()).unwrap_err();
+    assert_no_canary("acknowledged create", &error);
+    assert!(error.to_string().contains("gateway acknowledged"));
+    assert!(error.to_string().contains("do not retry blindly"));
+}
+
+#[test]
+fn mint_requires_a_credential_but_preserves_usable_aws_recovery() {
+    for body in [
+        r#"{"id":"vk_1","name":"n"}"#,
+        r#"{"id":"vk_1","name":"n","token":""}"#,
+        r#"{"id":"vk_1","name":"n","token":"","aws_access_key_id":"AKIA1","aws_secret_access_key":""}"#,
+        r#"{"id":"vk_1","name":"n","token":"","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print"}"#,
+    ] {
+        let endpoint = serve_once(body);
+        let error = client(&endpoint).create_key(&mint_request()).unwrap_err();
+        assert_no_canary("unusable mint", &error);
+        assert!(error.to_string().contains("do not retry blindly"));
+    }
+    for body in [
+        r#"{"id":"vk_1","name":"n","token":"","aws_access_key_id":"AKIA1","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print"}"#,
+        r#"{"id":"vk_1","name":"n","aws_access_key_id":"AKIA1","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print"}"#,
+    ] {
+        let endpoint = serve_once(body);
+        let view = client(&endpoint).create_key(&mint_request()).unwrap();
+        assert_eq!(view.aws_secret_access_key.unwrap().expose(), CANARY);
+    }
+}
+
+#[test]
+fn rotation_requires_at_least_one_nonempty_credential() {
+    for body in [
+        r#"{"id":"vk_1","name":"n"}"#,
+        r#"{"id":"vk_1","name":"n","token":"","secret":""}"#,
+    ] {
+        let endpoint = serve_once(body);
+        let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("previous credential may already be invalid"));
+        assert!(error.to_string().contains("do not retry blindly"));
+    }
+    for body in [
+        r#"{"id":"vk_1","name":"n","token":"bbk_CANARY_9f3c1e_do_not_print","secret":""}"#,
+        r#"{"id":"vk_1","name":"n","token":"","secret":"bbk_CANARY_9f3c1e_do_not_print"}"#,
+    ] {
+        let endpoint = serve_once(body);
+        client(&endpoint).rotate_key("vk_1").unwrap();
+    }
+}

@@ -332,6 +332,67 @@ fn invalid_secret_destination_prevents_rotation_request() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn malformed_secret_suffixes_prevent_rotation_requests() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = Client::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "token",
+        Tls::default(),
+    )
+    .unwrap();
+    let file = tmp("malformed-secret-suffix.json");
+    std::fs::write(&file, "old").unwrap();
+    // Path components normalize these suffixes away; validate the literal spelling.
+    for spelling in [
+        format!("{}/", file.display()),
+        format!("{}/.", file.display()),
+        "/".into(),
+        ".".into(),
+        "/dev/fd/1/".into(),
+        "/dev/fd/1/.".into(),
+    ] {
+        let error = cmd_keys_rotate(&client, "vk_1", true, Some(Path::new(&spelling))).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("requires a filename"),
+            "malformed path {spelling:?} was not rejected as a destination: {error:#}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "old");
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_publication_preserves_write_only_parent_support_and_private_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tmp("write-only-secret-parent");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let path = directory.join("secret.json");
+    let outcome = (|| {
+        let mut sink = SecretSink::open(&path)?;
+        let temporary = sink.temporary.clone().unwrap();
+        sink.write(&created())?;
+        Ok::<_, anyhow::Error>(temporary)
+    })();
+    // Restore traversal/read access before assertions, even on publication failure.
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let temporary = outcome.unwrap();
+    assert!(!temporary.exists());
+    assert!(std::fs::read_to_string(&path).unwrap().contains(CANARY));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn unused_secret_sink_preserves_previous_contents() {
     let path = tmp("untouched-secret.json");

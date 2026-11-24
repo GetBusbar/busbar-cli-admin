@@ -149,7 +149,7 @@ fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json
 
 /// Exercise every advertised JSON type (including nullable alternatives) against the real
 /// response deserializer. Each object probe varies one field at a time to avoid a Cartesian product.
-fn schema_probes(
+pub(super) fn schema_probes(
     spec: &serde_json::Value,
     schema: &serde_json::Value,
     depth: usize,
@@ -345,18 +345,7 @@ fn info_shapes_match_the_spec() {
     );
 }
 
-#[test]
-fn key_shapes_match_the_spec() {
-    let spec = spec();
-    assert_matches(spec, "KeyView", &sample_key_view());
-    assert_matches(
-        spec,
-        "KeyPageView",
-        &KeyPage {
-            items: vec![],
-            next_cursor: None,
-        },
-    );
+pub(super) fn assert_create_key_request_matches(spec: &serde_json::Value) {
     assert_request_matches(
         spec,
         "CreateKeyReq",
@@ -371,6 +360,21 @@ fn key_shapes_match_the_spec() {
             issue_aws_credential: true,
         },
     );
+}
+
+#[test]
+fn key_shapes_match_the_spec() {
+    let spec = spec();
+    assert_matches(spec, "KeyView", &sample_key_view());
+    assert_matches(
+        spec,
+        "KeyPageView",
+        &KeyPage {
+            items: vec![],
+            next_cursor: None,
+        },
+    );
+    assert_create_key_request_matches(spec);
     assert_matches(
         spec,
         "CreatedKeyView",

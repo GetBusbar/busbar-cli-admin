@@ -152,6 +152,7 @@ pub(crate) fn plugin_upload_body(
 /// Header the admin plane authenticates on (the API also accepts `Authorization: Bearer <token>`).
 const X_ADMIN_TOKEN: &str = "x-admin-token";
 const ADMIN_PREFIX: &str = "/api/v1/admin";
+const MAX_PEM_BYTES: u64 = 1024 * 1024;
 
 /// TLS / transport knobs, mirroring the Terraform provider (`insecure`, `ca_cert_pem`,
 /// `client_cert_pem` + `client_key_pem`) for parity — here the cert inputs are file paths.
@@ -215,15 +216,15 @@ impl Client {
             builder = builder.danger_accept_invalid_certs(true);
         }
         if let Some(ca) = tls.ca_cert {
-            let pem = read_local(ca, 1024 * 1024, "--ca-cert")?;
+            let pem = read_local(ca, MAX_PEM_BYTES, "--ca-cert")?;
             let cert = reqwest::Certificate::from_pem(&pem)
                 .with_context(|| format!("parsing --ca-cert {} as PEM", ca.display()))?;
             builder = builder.add_root_certificate(cert);
         }
         match (tls.client_cert, tls.client_key) {
             (Some(cert), Some(key)) => {
-                let certpem = read_local(cert, 1024 * 1024, "--client-cert")?;
-                let keypem = read_local(key, 1024 * 1024, "--client-key")?;
+                let certpem = read_local(cert, MAX_PEM_BYTES, "--client-cert")?;
+                let keypem = read_local(key, MAX_PEM_BYTES, "--client-key")?;
                 // One exact allocation: appending to `certpem` would reallocate and could leave
                 // an un-zeroized copy of the private key behind in freed heap.
                 let mut pem = Zeroizing::new(Vec::with_capacity(certpem.len() + 1 + keypem.len()));
@@ -294,13 +295,13 @@ impl Client {
     }
 
     /// GET a relative admin path and decode the JSON body into `T`.
-    pub fn get<T: DeserializeOwned>(&self, rel: &str) -> Result<T> {
+    fn get<T: DeserializeOwned>(&self, rel: &str) -> Result<T> {
         let resp = self.execute(self.http.get(self.url(rel)))?;
         Self::decode(resp)
     }
 
     /// Send a request with a JSON body (or none) and decode into `T`.
-    pub fn send<B: Serialize, T: DeserializeOwned>(
+    fn send<B: Serialize, T: DeserializeOwned>(
         &self,
         method: Method,
         rel: &str,
@@ -332,7 +333,7 @@ impl Client {
     }
 
     /// Send a request expecting NO body back (204). Returns Ok(()) on success.
-    pub fn send_no_content(&self, method: Method, rel: &str) -> Result<()> {
+    fn send_no_content(&self, method: Method, rel: &str) -> Result<()> {
         let req = self.http.request(method, self.url(rel));
         self.execute(req)?;
         Ok(())
@@ -500,7 +501,7 @@ pub struct ConfigApplyView {
 ///
 /// It (de)serializes as the bare string, so `--json` output stays byte-identical, but its `Debug`
 /// prints `<redacted>` and it has no `Display`: rendering it takes an explicit [`Secret::expose`].
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Secret(String);
 
@@ -523,6 +524,7 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+#[cfg(test)]
 impl From<&str> for Secret {
     fn from(s: &str) -> Self {
         Secret(s.to_string())

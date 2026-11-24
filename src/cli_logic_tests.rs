@@ -253,6 +253,60 @@ fn inherited_secret_descriptors_are_neither_chmodded_nor_truncated() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn inherited_secret_descriptor_shares_seek_offset() {
+    use std::io::{Seek, SeekFrom};
+    use std::os::fd::AsRawFd as _;
+    let path = tmp("inherited-offset.json");
+    std::fs::write(&path, b"prefix:").unwrap();
+    let mut original = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    original.seek(SeekFrom::End(0)).unwrap();
+    let descriptor = std::path::PathBuf::from(format!("/dev/fd/{}", original.as_raw_fd()));
+    let mut sink = SecretSink::open(&descriptor).unwrap();
+    sink.write(&serde_json::json!({"token": CANARY})).unwrap();
+    let contents = std::fs::read(&path).unwrap();
+    assert!(contents.starts_with(b"prefix:"));
+    assert_eq!(original.stream_position().unwrap(), contents.len() as u64);
+    drop(sink);
+    original.write_all(b"tail").unwrap();
+    assert!(std::fs::read(&path).unwrap().ends_with(b"tail"));
+}
+
+#[cfg(unix)]
+#[test]
+fn inherited_secret_descriptor_preserves_append_mode() {
+    use std::io::{Seek, SeekFrom};
+    use std::os::fd::AsRawFd as _;
+    let path = tmp("inherited-append.json");
+    std::fs::write(&path, b"prefix:").unwrap();
+    let mut original = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    original.seek(SeekFrom::Start(0)).unwrap();
+    let descriptor = std::path::PathBuf::from(format!("/dev/fd/{}", original.as_raw_fd()));
+    SecretSink::open(&descriptor)
+        .unwrap()
+        .write(&serde_json::json!({"token": CANARY}))
+        .unwrap();
+    let contents = std::fs::read(&path).unwrap();
+    assert!(contents.starts_with(b"prefix:"));
+    assert_eq!(original.stream_position().unwrap(), contents.len() as u64);
+}
+
+#[cfg(unix)]
+#[test]
+fn inherited_secret_descriptor_cannot_upgrade_read_only_access() {
+    use std::os::fd::AsRawFd as _;
+    let path = tmp("inherited-read-only.json");
+    std::fs::write(&path, b"unchanged").unwrap();
+    let original = std::fs::File::open(&path).unwrap();
+    let descriptor = std::path::PathBuf::from(format!("/dev/fd/{}", original.as_raw_fd()));
+    assert!(SecretSink::open(&descriptor).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+}
+
 #[test]
 fn token_file_is_read_and_its_contents_never_reach_an_error() {
     let f = tmp("token");

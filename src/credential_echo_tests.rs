@@ -9,7 +9,8 @@ fn serve_once(body: &'static str) -> String {
     serve_status("200 OK", body)
 }
 
-fn serve_status(status: &'static str, body: &'static str) -> String {
+fn serve_status(status: &'static str, body: impl Into<String>) -> String {
+    let body = body.into();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -201,5 +202,132 @@ fn rotation_requires_at_least_one_nonempty_credential() {
     ] {
         let endpoint = serve_once(body);
         client(&endpoint).rotate_key("vk_1").unwrap();
+    }
+}
+
+fn applied_body(operation: &str, recovery: &str) -> serde_json::Value {
+    serde_json::json!({
+        "error": {"code": "mutation_applied", "message": CANARY},
+        "effect": "applied", "operation": operation, "resource": "key:vk_1",
+        "recovery": recovery, "credential_recoverable": false
+    })
+}
+
+#[test]
+fn committed_rotation_and_deletion_have_fixed_actionable_guidance() {
+    let endpoint = serve_status(
+        "409 Conflict",
+        applied_body("key.rotate", "rotate_with_new_action").to_string(),
+    );
+    let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
+    assert_no_canary("committed rotation", &error);
+    assert!(error.to_string().contains("committed key rotation"));
+    assert!(error.to_string().contains("unrecoverable"));
+    assert!(error.to_string().contains("new action"));
+
+    let endpoint = serve_status(
+        "409 Conflict",
+        applied_body("key.delete", "reread_resource").to_string(),
+    );
+    let error = client(&endpoint).delete_key("vk_1").unwrap_err();
+    assert_no_canary("committed deletion", &error);
+    assert!(error.to_string().contains("committed key deletion"));
+    assert!(error.to_string().contains("rereading the key"));
+}
+
+#[test]
+fn conflicts_require_every_committed_discriminator_to_match() {
+    for (field, replacement) in [
+        ("error", serde_json::json!({"code": CANARY})),
+        ("effect", serde_json::json!("unknown")),
+        ("operation", serde_json::json!("key.delete")),
+        ("resource", serde_json::json!("key:vk_other")),
+        ("recovery", serde_json::json!("reread_resource")),
+        ("credential_recoverable", serde_json::json!(true)),
+    ] {
+        let mut body = applied_body("key.rotate", "rotate_with_new_action");
+        body[field] = replacement;
+        let endpoint = serve_status("409 Conflict", body.to_string());
+        let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
+        assert_no_canary(field, &error);
+        assert!(error.to_string().contains("response body withheld"));
+    }
+    for body in [CANARY.to_string(), "x".repeat(16 * 1024 + 1)] {
+        let endpoint = serve_status("409 Conflict", body);
+        let error = client(&endpoint).delete_key("vk_1").unwrap_err();
+        assert_no_canary("unrecognized conflict", &error);
+        assert!(error.to_string().contains("response body withheld"));
+    }
+}
+
+#[test]
+fn inspect_response_errors_do_not_advise_mutation_recovery() {
+    for status in ["200 OK", "409 Conflict"] {
+        let endpoint = serve_status(status, CANARY);
+        let error = client(&endpoint)
+            .inspect_plugin(b"{}".to_vec())
+            .unwrap_err();
+        assert_no_canary("stateless inspection", &error);
+        let text = error.to_string();
+        assert!(!text.contains("acknowledged"));
+        assert!(!text.contains("retry"));
+        assert!(!text.contains("committed"));
+    }
+}
+
+#[test]
+fn dropped_responses_warn_only_for_dispatched_mutations() {
+    fn dropped_endpoint() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buffer = [0; 4096];
+            let _ = socket.read(&mut buffer);
+        });
+        format!("http://{address}")
+    }
+    let error = client(&dropped_endpoint()).rotate_key("vk_1").unwrap_err();
+    assert!(error.to_string().contains("mutation outcome is uncertain"));
+    let error = client(&dropped_endpoint()).info().unwrap_err();
+    assert!(!error.to_string().contains("uncertain"));
+    let error = client(&dropped_endpoint())
+        .inspect_plugin(b"{}".to_vec())
+        .unwrap_err();
+    assert!(!error.to_string().contains("uncertain"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
+    assert!(!error.to_string().contains("uncertain"));
+}
+
+#[test]
+fn committed_contract_accepts_escaped_strings_and_requires_a_message_string() {
+    let id = "vk_\"\\quoted";
+    let mut body = applied_body("key.rotate", "rotate_with_new_action");
+    body["resource"] = serde_json::json!(format!("key:{id}"));
+    let encoded = body
+        .to_string()
+        .replace("mutation_applied", r"mutation_\u0061pplied");
+    let endpoint = serve_status("409 Conflict", encoded);
+    let error = client(&endpoint).rotate_key(id).unwrap_err();
+    assert_no_canary("escaped committed contract", &error);
+    assert!(error.to_string().contains("committed key rotation"));
+
+    for message in [None, Some(serde_json::json!(42))] {
+        let mut body = applied_body("key.rotate", "rotate_with_new_action");
+        match message {
+            None => {
+                body["error"].as_object_mut().unwrap().remove("message");
+            }
+            Some(value) => {
+                body["error"]["message"] = value;
+            }
+        }
+        let endpoint = serve_status("409 Conflict", body.to_string());
+        let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
+        assert!(error.to_string().contains("response body withheld"));
     }
 }

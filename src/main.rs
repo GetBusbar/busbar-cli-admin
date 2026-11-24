@@ -1066,19 +1066,19 @@ fn cmd_config_show(c: &Client) -> Result<()> {
 }
 
 fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()> {
-    let raw = client::read_local(file, MAX_CONFIG_FILE_BYTES, "config file")?;
-    let mut body: serde_json::Value = serde_json::from_slice(&raw)
+    let mut encoded = client::read_local(file, MAX_CONFIG_FILE_BYTES, "config file")?;
+    let mut body: serde_json::Value = serde_json::from_slice(&encoded)
         .with_context(|| format!("parsing {} as JSON", file.display()))?;
-    // Encode exactly what `RequestBuilder::json` would (compact `serde_json`), sized from the
-    // file — a compact re-encode is never much larger than its source — then wipe and free the
-    // source and the parsed tree BEFORE the round trip instead of holding all three across it.
-    let mut encoded = Vec::with_capacity(raw.len());
-    drop(raw);
-    let encoded_result = serde_json::to_writer(&mut encoded, &body);
+    // The parsed value owns its data. Wipe the input, then reuse its allocation for compact
+    // JSON. Reads from pipes can leave spare capacity, so trim it before writing the body.
+    let input_len = encoded.len();
+    encoded.zeroize();
+    encoded.shrink_to(input_len);
+    let encoded_result = serde_json::to_writer(&mut *encoded, &body);
     wipe_json(&mut body);
     drop(body);
     encoded_result.context("encoding the config body")?;
-    let resp = c.config_apply(encoded)?;
+    let resp = c.config_apply(std::mem::take(&mut *encoded))?;
     if json {
         print_json(&resp)?;
     }

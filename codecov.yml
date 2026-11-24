@@ -1,5 +1,4 @@
-# Codecov is INFORMATIONAL here, never a gate. The correctness gate is CI's `build` / `integration` /
-# `spec-drift` jobs; coverage is an observation surfaced on the README badge and as per-PR context. So:
+# GitLab runs the rust-check job. Codecov reports coverage on the README badge and in PR checks.
 #   * status.*.informational: true  → Codecov posts a check for visibility but it is NEVER "failing",
 #     so it can never block a PR or turn a branch red over a coverage delta.
 #   * comment: false                → no bot comments on PRs; the signal lives on the badge + the

@@ -4,7 +4,13 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+cleanup() {
+  local ec=$?
+  trap - EXIT
+  rm -rf "$WORK"
+  exit "$ec"
+}
+trap cleanup EXIT
 cat > "$WORK/busbar" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -12,7 +18,21 @@ case "${1:-}" in
   --version) echo 'busbar 1.6.0' ;;
   --generate-signing-key) echo 'fixture-signing-key' ;;
   --validate) exit 0 ;;
-  '') exec sleep 120 ;;
+  '')
+    echo "$$" > "$CALLER_STATE.pid"
+    if [ "$CALLER_CASE" = exited ]; then exit 23; fi
+    if [ "$CALLER_CASE" = stubborn ]; then
+      # Python ignores TERM without creating child processes, and announces readiness only
+      # after installing the handler so cleanup cannot win a startup race.
+      exec python3 - "$CALLER_STATE.ready" <<'PYTHON'
+import pathlib, signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path(sys.argv[1]).touch()
+while True:
+    signal.pause()
+PYTHON
+    fi
+    exec sleep 120 ;;
   *) exit 2 ;;
 esac
 SH
@@ -20,18 +40,36 @@ cat > "$WORK/admin" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 case "$1 ${2:-}" in
-  'info ') echo 'busbar 1.6.0' ;;
+  'info ')
+    # Synchronize the simulated old listener with the newly launched child exiting.
+    if [ "$CALLER_CASE" = exited ]; then
+      while [ ! -f "$CALLER_STATE.pid" ]; do sleep 0.01; done
+      while kill -0 "$(cat "$CALLER_STATE.pid")" 2>/dev/null; do sleep 0.01; done
+    elif [ "$CALLER_CASE" = stubborn ]; then
+      while [ ! -f "$CALLER_STATE.ready" ]; do sleep 0.01; done
+    fi
+    echo 'busbar 1.6.0'
+    # A pipe buffer's worth of trailing output reliably exposes early-closing grep.
+    python3 -c 'print("fixture detail" * 8192)'
+    ;;
   'keys create')
     case "$3" in
       throwaway) echo '{"id":"key2"}' ;;
       audit-only) echo '{"id":"audit","allowed_pools":[]}' ;;
-      *) echo '{"id":"key1"}' ;;
+      *) python3 -c 'import json; print(json.dumps({"id": "key" + chr(39) + "1", "token": "fixture-original-credential"}))' ;;
     esac ;;
-  'keys get') echo '{"state":"active"}' ;;
-  'keys list') echo '{"items":[{"id":"key1"}]}' ;;
-  'keys rotate') echo 'NEW CREDENTIAL' ;;
-  'keys revoke') echo 'revoked' ;;
-  'keys delete') echo 'tombstone' ;;
+  'keys get')
+    if [ -f "$CALLER_STATE.revoked" ]; then echo '{"state":"revoked"}';
+    else echo '{"state":"active"}'; fi ;;
+  'keys list') python3 -c 'import json; print(json.dumps({"items": [{"id": "key" + chr(39) + "1"}]}))' ;;
+  'keys rotate')
+    if [ "$CALLER_CASE" = no-credential ]; then echo '{"token":"","secret":null}';
+    elif [ "$CALLER_CASE" = unchanged-credential ]; then echo '{"token":"fixture-original-credential"}';
+    else echo '{"token":"fixture-private-credential"}'; fi ;;
+  'keys revoke')
+    [ "$CALLER_CASE" = revoke-no-effect ] || touch "$CALLER_STATE.revoked"
+    echo 'revoked'; python3 -c 'print("fixture detail" * 8192)' ;;
+  'keys delete') echo 'tombstone'; python3 -c 'print("fixture detail" * 8192)' ;;
   'hooks list'|'plugins list') echo '{}' ;;
   'config version')
     version=1
@@ -64,7 +102,7 @@ PY
       refuse) echo 'fixture: apply always fails' >&2; exit 27 ;;
       false-ack) echo '{"applied":false,"config_version":1}'; exit 0 ;;
       stale) echo '{"applied":true,"config_version":1}'; exit 0 ;;
-      success|no-effect) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":2}' ;;
+      success|stubborn|no-effect) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":2}' ;;
       *) exit 2 ;;
     esac ;;
   *) echo "unexpected admin call: $*" >&2; exit 2 ;;
@@ -80,18 +118,58 @@ exec /usr/bin/mktemp -d "$TMPDIR/integration.XXXXXXXX"
 SH
 chmod +x "$WORK/bin/mktemp"
 export PATH="$WORK/bin:$PATH"
-for scenario in refuse false-ack stale no-effect success; do
+# Only the stubborn-child regression needs a deadline. Ordinary runs have no timer.
+run_driver() {
+  if [ "$CALLER_CASE" != stubborn ]; then
+    bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/admin"
+    return $?
+  fi
+  python3 - "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/admin" <<'PYTHON'
+import os, signal, subprocess, sys
+child = subprocess.Popen(['bash', *sys.argv[1:]], start_new_session=True)
+try:
+    result = child.wait(timeout=60)
+except subprocess.TimeoutExpired:
+    os.killpg(child.pid, signal.SIGKILL)
+    child.wait()
+    print('integration fixture exceeded its deadline', file=sys.stderr)
+    sys.exit(124)
+sys.exit(result)
+PYTHON
+}
+for scenario in refuse false-ack stale no-effect no-credential unchanged-credential revoke-no-effect exited success stubborn; do
   export CALLER_CASE=$scenario CALLER_STATE="$WORK/$scenario.applied"
-  if bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/admin" >"$WORK/$scenario.log" 2>&1; then
-    [ "$scenario" = success ] || { cat "$WORK/$scenario.log"; echo "$scenario passed unexpectedly" >&2; exit 1; }
+  if run_driver >"$WORK/$scenario.log" 2>&1; then
+    [[ "$scenario" = success || "$scenario" = stubborn ]] || { cat "$WORK/$scenario.log"; echo "$scenario passed unexpectedly" >&2; exit 1; }
     grep -q 'INTEGRATION OK' "$WORK/$scenario.log"
   else
-    [ "$scenario" != success ] || { cat "$WORK/$scenario.log"; exit 1; }
+    result=$?
+    [ "$result" -ne 124 ] || { cat "$WORK/$scenario.log"; exit 1; }
+    [[ "$scenario" != success && "$scenario" != stubborn ]] || { cat "$WORK/$scenario.log"; exit 1; }
     if grep -q 'INTEGRATION OK' "$WORK/$scenario.log"; then
       echo "$scenario claimed integration success after refusing the apply" >&2; exit 1
     fi
   fi
-  [ -f "$CALLER_STATE.invoked" ] || { cat "$WORK/$scenario.log"; echo 'apply was never exercised' >&2; exit 1; }
+  case "$scenario" in
+    no-credential|unchanged-credential)
+      grep -q 'FAIL: keys rotate did not return a fresh credential' "$WORK/$scenario.log"
+      [ ! -f "$CALLER_STATE.revoked" ] || { echo 'rotation failure reached revoke' >&2; exit 1; } ;;
+    revoke-no-effect)
+      grep -q 'FAIL: keys revoke: key is not revoked' "$WORK/$scenario.log" ;;
+  esac
+  if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != exited ]]; then
+    [ -f "$CALLER_STATE.invoked" ] || { cat "$WORK/$scenario.log"; echo 'apply was never exercised' >&2; exit 1; }
+  else
+    [ ! -f "$CALLER_STATE.invoked" ] || { echo "$scenario unexpectedly reached apply" >&2; exit 1; }
+  fi
+  if [ -f "$CALLER_STATE.pid" ]; then
+    pid=$(cat "$CALLER_STATE.pid")
+    if kill -0 "$pid" 2>/dev/null; then echo "fixture gateway leaked: $pid" >&2; exit 1; fi
+    rm "$CALLER_STATE.pid"
+  fi
+  if grep -Eq 'fixture-(private|original)-credential' "$WORK/$scenario.log"; then
+    echo 'integration printed a credential' >&2; exit 1
+  fi
 done
 
 [ -z "$(ls -A "$TMPDIR")" ] || { echo 'integration leaked temporary credentials' >&2; exit 1; }

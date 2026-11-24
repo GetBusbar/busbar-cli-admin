@@ -4,9 +4,10 @@ use super::*;
 fn parse_labels_splits_on_first_equals_only() {
     // A value containing '=' (a URL query string, a base64 pad) must survive intact — the
     // split is on the FIRST '=', not all of them.
-    let m = parse_labels(&["url=http://x?a=b".into(), "team=platform".into()]).unwrap();
-    assert_eq!(m.get("url").map(String::as_str), Some("http://x?a=b"));
-    assert_eq!(m.get("team").map(String::as_str), Some("platform"));
+    let pairs = ["url=http://x?a=b".into(), "team=platform".into()];
+    let m = parse_labels(&pairs).unwrap();
+    assert_eq!(m.get("url").copied(), Some("http://x?a=b"));
+    assert_eq!(m.get("team").copied(), Some("platform"));
 }
 
 #[test]
@@ -16,8 +17,9 @@ fn parse_labels_rejects_a_pair_with_no_equals() {
 
 #[test]
 fn parse_labels_allows_empty_value() {
-    let m = parse_labels(&["k=".into()]).unwrap();
-    assert_eq!(m.get("k").map(String::as_str), Some(""));
+    let pairs = ["k=".into()];
+    let m = parse_labels(&pairs).unwrap();
+    assert_eq!(m.get("k").copied(), Some(""));
 }
 
 // Calls the REAL `resolve_allowed_pools` that `cmd_keys_create` uses, never a copy of it: a
@@ -27,7 +29,7 @@ fn parse_labels_allows_empty_value() {
 fn allowed_pools_tristate_no_pools_is_empty_not_none() {
     assert_eq!(
         resolve_allowed_pools(true, &[]),
-        Some(Vec::new()),
+        Some(&[] as &[String]),
         "--no-pools => NO pools"
     );
     assert_eq!(
@@ -35,9 +37,10 @@ fn allowed_pools_tristate_no_pools_is_empty_not_none() {
         None,
         "omitted => ALL pools"
     );
+    let pools = ["p1".to_string()];
     assert_eq!(
-        resolve_allowed_pools(false, &["p1".into()]),
-        Some(vec!["p1".into()]),
+        resolve_allowed_pools(false, &pools),
+        Some(pools.as_slice()),
         "a list => exactly those pools"
     );
 }
@@ -258,7 +261,7 @@ fn token_file_is_read_and_its_contents_never_reach_an_error() {
     assert_eq!(t.as_str(), CANARY);
     assert!(!argv);
 
-    let e = resolve_token(Some("x"), Some(ValueSource::CommandLine), Some(&f)).unwrap_err();
+    let e = resolve_token(Some("x".into()), Some(ValueSource::CommandLine), Some(&f)).unwrap_err();
     assert!(!format!("{e:#}").contains(CANARY));
 
     let missing = tmp("absent-token");
@@ -270,7 +273,12 @@ fn token_file_is_read_and_its_contents_never_reach_an_error() {
 fn token_file_wins_over_the_env_token() {
     let f = tmp("token-env");
     std::fs::write(&f, "from-file\r\n").unwrap();
-    let (t, _) = resolve_token(Some("from-env"), Some(ValueSource::EnvVariable), Some(&f)).unwrap();
+    let (t, _) = resolve_token(
+        Some("from-env".into()),
+        Some(ValueSource::EnvVariable),
+        Some(&f),
+    )
+    .unwrap();
     assert_eq!(t.as_str(), "from-file");
 }
 
@@ -279,7 +287,7 @@ fn only_an_argv_token_is_flagged_for_the_warning() {
     let m = Cli::command()
         .try_get_matches_from(["busbar-admin", "--token", "t", "info"])
         .unwrap();
-    let (_, argv) = resolve_token(Some("t"), m.value_source("token"), None).unwrap();
+    let (_, argv) = resolve_token(Some("t".into()), m.value_source("token"), None).unwrap();
     assert!(argv, "--token on argv must warn");
 
     let m = Cli::command()
@@ -287,7 +295,7 @@ fn only_an_argv_token_is_flagged_for_the_warning() {
         .unwrap();
     assert_eq!(m.value_source("token"), Some(ValueSource::CommandLine));
 
-    let (_, argv) = resolve_token(Some("t"), Some(ValueSource::EnvVariable), None).unwrap();
+    let (_, argv) = resolve_token(Some("t".into()), Some(ValueSource::EnvVariable), None).unwrap();
     assert!(!argv, "the env token must not warn");
 }
 

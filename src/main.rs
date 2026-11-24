@@ -79,13 +79,13 @@ use client::{Client, CreateKeyReq, CreatedKeyView, KeyView, PluginView, RotatedK
 /// A shared function so `cmd_keys_create` and its test exercise the SAME mapping — collapsing
 /// `--no-pools` into `None` would mint an all-pools key when no-pools was asked for (fail-open on
 /// privilege).
-fn resolve_allowed_pools(no_pools: bool, pools: &[String]) -> Option<Vec<String>> {
+fn resolve_allowed_pools(no_pools: bool, pools: &[String]) -> Option<&[String]> {
     if no_pools {
-        Some(Vec::new())
+        Some(&[])
     } else if pools.is_empty() {
         None
     } else {
-        Some(pools.to_vec())
+        Some(pools)
     }
 }
 
@@ -302,10 +302,11 @@ shell history; prefer --token-file or BUSBAR_ADMIN_TOKEN";
 /// and whether it came from argv (the caller warns). The token-file's contents never appear in an
 /// error.
 fn resolve_token(
-    token: Option<&str>,
+    token: Option<String>,
     source: Option<ValueSource>,
     token_file: Option<&Path>,
 ) -> Result<(Zeroizing<String>, bool)> {
+    let token = token.map(Zeroizing::new);
     let from_argv = source == Some(ValueSource::CommandLine);
     if let Some(path) = token_file {
         if from_argv {
@@ -320,7 +321,7 @@ fn resolve_token(
         return Ok((Zeroizing::new(tok.to_string()), false));
     }
     let tok = token.context("no admin token: pass --token or set BUSBAR_ADMIN_TOKEN")?;
-    Ok((Zeroizing::new(tok.to_string()), from_argv))
+    Ok((tok, from_argv))
 }
 
 fn wipe_arg_tokens(matches: &mut clap::ArgMatches) {
@@ -334,16 +335,15 @@ fn wipe_arg_tokens(matches: &mut clap::ArgMatches) {
 
 fn run() -> Result<()> {
     let mut matches = Cli::command().get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let token_source = matches.value_source("token");
     wipe_arg_tokens(&mut matches);
-    let g = &cli.global;
+    let g = &mut cli.global;
 
-    let endpoint = g.endpoint.clone().context(
+    let endpoint = g.endpoint.as_deref().context(
         "no endpoint: pass --endpoint or set BUSBAR_ENDPOINT (e.g. http://localhost:8081)",
     )?;
-    let (token, from_argv) =
-        resolve_token(g.token.as_deref(), token_source, g.token_file.as_deref())?;
+    let (token, from_argv) = resolve_token(g.token.take(), token_source, g.token_file.as_deref())?;
     if from_argv {
         writeln!(&mut std::io::stderr().lock(), "{ARGV_TOKEN_WARNING}")?;
     }
@@ -351,11 +351,12 @@ fn run() -> Result<()> {
 
     let tls = Tls {
         insecure: g.insecure,
-        ca_cert: g.ca_cert.clone(),
-        client_cert: g.client_cert.clone(),
-        client_key: g.client_key.clone(),
+        ca_cert: g.ca_cert.as_deref(),
+        client_cert: g.client_cert.as_deref(),
+        client_key: g.client_key.as_deref(),
     };
-    let c = Client::new(&endpoint, &token, tls)?;
+    let c = Client::new(endpoint, &token, tls)?;
+    drop(token);
     let json = g.json;
 
     match &cli.command {
@@ -521,12 +522,11 @@ fn cmd_keys_list(c: &Client, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn parse_labels(pairs: &[String]) -> Result<std::collections::BTreeMap<String, String>> {
+fn parse_labels(pairs: &[String]) -> Result<std::collections::BTreeMap<&str, &str>> {
     pairs
         .iter()
         .map(|p| {
             p.split_once('=')
-                .map(|(k, v)| (k.to_string(), v.to_string()))
                 .ok_or_else(|| anyhow::anyhow!("--label must be KEY=VALUE, got {p:?}"))
         })
         .collect()
@@ -569,15 +569,11 @@ fn cmd_keys_create(
     secret_to: Option<&Path>,
 ) -> Result<()> {
     let req = CreateKeyReq {
-        name: a.name.clone(),
-        // Three distinct states the server understands: omitted (None) = ALL pools;
-        // explicit [] (--no-pools) = NO pools; a non-empty list = exactly those. Collapsing
-        // --no-pools into None would silently mint an ALL-pools key when NO pools was asked for
-        // (a fail-open on privilege), so the empty list must survive as Some(vec![]).
+        name: &a.name,
         allowed_pools: resolve_allowed_pools(a.no_pools, &a.allowed_pools),
-        group: a.group.clone(),
-        parent: a.parent.clone(),
-        expires_in: a.expires_in.clone(),
+        group: a.group.as_deref(),
+        parent: a.parent.as_deref(),
+        expires_in: a.expires_in.as_deref(),
         expires_at: a.expires_at,
         labels: parse_labels(&a.labels)?,
         issue_aws_credential: a.issue_aws_credential,

@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 /// Fields a schema marks REQUIRED that this CLI deliberately does not model, each with the
 /// reason it is safe to ignore. Entries are `(schema, field, why)`. Anything not listed here
@@ -12,13 +13,16 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
     // currently empty — kept as the documented seam for the next one.
 ];
 
-fn spec() -> serde_json::Value {
-    let path = std::env::var("BUSBAR_SPEC")
-        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.json").to_string());
-    let raw = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("reading the OpenAPI document at {path}: {e}"));
-    serde_json::from_str(&raw)
-        .unwrap_or_else(|e| panic!("parsing the OpenAPI document at {path}: {e}"))
+fn spec() -> &'static serde_json::Value {
+    static SPEC: OnceLock<serde_json::Value> = OnceLock::new();
+    SPEC.get_or_init(|| {
+        let path = std::env::var("BUSBAR_SPEC")
+            .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.json").to_string());
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading the OpenAPI document at {path}: {e}"));
+        serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("parsing the OpenAPI document at {path}: {e}"))
+    })
 }
 
 /// The field names a struct actually puts on (or reads off) the wire, taken from its own
@@ -268,11 +272,11 @@ fn assert_matches<T: Serialize + DeserializeOwned>(
 
 #[test]
 fn spec_contract_rejects_changed_type_and_nullability() {
+    let mut document = spec().clone();
     for property in [
         serde_json::json!({"type":"string"}),
         serde_json::json!({"type":["boolean","null"]}),
     ] {
-        let mut document = spec();
         document["components"]["schemas"]["ConfigApplyView"]["properties"]["applied"] = property;
         let value = ConfigApplyView {
             applied: true,
@@ -307,7 +311,7 @@ fn sample_key_view() -> KeyView {
 fn info_shapes_match_the_spec() {
     let spec = spec();
     assert_matches(
-        &spec,
+        spec,
         "InfoView",
         &InfoView {
             version: "1.5.2".into(),
@@ -329,7 +333,7 @@ fn info_shapes_match_the_spec() {
         },
     );
     assert_matches(
-        &spec,
+        spec,
         "BuildInfo",
         &BuildInfo {
             auth_modules: vec![],
@@ -338,7 +342,7 @@ fn info_shapes_match_the_spec() {
         },
     );
     assert_matches(
-        &spec,
+        spec,
         "TopologyInfo",
         &TopologyInfo {
             pools: 0,
@@ -351,9 +355,9 @@ fn info_shapes_match_the_spec() {
 #[test]
 fn key_shapes_match_the_spec() {
     let spec = spec();
-    assert_matches(&spec, "KeyView", &sample_key_view());
+    assert_matches(spec, "KeyView", &sample_key_view());
     assert_matches(
-        &spec,
+        spec,
         "KeyPageView",
         &KeyPage {
             items: vec![],
@@ -361,21 +365,21 @@ fn key_shapes_match_the_spec() {
         },
     );
     assert_request_matches(
-        &spec,
+        spec,
         "CreateKeyReq",
         &CreateKeyReq {
-            name: "svc".into(),
-            allowed_pools: Some(vec![]),
-            group: Some("g".into()),
-            parent: Some("p".into()),
-            expires_in: Some("7d".into()),
+            name: "svc",
+            allowed_pools: Some(&[]),
+            group: Some("g"),
+            parent: Some("p"),
+            expires_in: Some("7d"),
             expires_at: Some(0),
-            labels: [("k".to_string(), "v".to_string())].into_iter().collect(),
+            labels: [("k", "v")].into_iter().collect(),
             issue_aws_credential: true,
         },
     );
     assert_matches(
-        &spec,
+        spec,
         "CreatedKeyView",
         &CreatedKeyView {
             id: "vk_1".into(),
@@ -394,7 +398,7 @@ fn key_shapes_match_the_spec() {
         },
     );
     assert_matches(
-        &spec,
+        spec,
         "RotatedKeyView",
         &RotatedKeyView {
             id: "vk_1".into(),
@@ -411,7 +415,7 @@ fn key_shapes_match_the_spec() {
         },
     );
     assert_matches(
-        &spec,
+        spec,
         "RevokeView",
         &RevokeView {
             revoked: "vk_1".into(),
@@ -441,9 +445,9 @@ fn sample_plugin_view() -> PluginView {
 #[test]
 fn plugin_shapes_match_the_spec() {
     let spec = spec();
-    assert_matches(&spec, "PluginView", &sample_plugin_view());
+    assert_matches(spec, "PluginView", &sample_plugin_view());
     assert_matches(
-        &spec,
+        spec,
         "Page_PluginView",
         &PluginPage {
             items: vec![],
@@ -451,7 +455,7 @@ fn plugin_shapes_match_the_spec() {
         },
     );
     assert_request_matches(
-        &spec,
+        spec,
         "InstallPluginReq",
         &InstallPluginReq {
             file: "p.tar.gz".into(),
@@ -459,7 +463,7 @@ fn plugin_shapes_match_the_spec() {
         },
     );
     assert_request_matches(
-        &spec,
+        spec,
         "InspectPluginReq",
         &InspectPluginReq {
             file: "p.tar.gz".into(),
@@ -467,7 +471,7 @@ fn plugin_shapes_match_the_spec() {
         },
     );
     assert_matches(
-        &spec,
+        spec,
         "PluginInstallView",
         &PluginInstallView {
             file: "p.tar.gz".into(),
@@ -480,7 +484,7 @@ fn plugin_shapes_match_the_spec() {
         },
     );
     assert_matches(
-        &spec,
+        spec,
         "PluginSchemaView",
         &InspectView {
             name: "p".into(),
@@ -497,7 +501,7 @@ fn plugin_shapes_match_the_spec() {
         },
     );
     assert_matches(
-        &spec,
+        spec,
         "PluginReloadView",
         &PluginReloadView {
             plugins: vec![],
@@ -510,7 +514,7 @@ fn plugin_shapes_match_the_spec() {
 fn hook_shapes_match_the_spec() {
     let spec = spec();
     assert_matches(
-        &spec,
+        spec,
         "HookView",
         &HookView {
             name: "h".into(),
@@ -535,7 +539,7 @@ fn hook_shapes_match_the_spec() {
         },
     );
     assert_matches(
-        &spec,
+        spec,
         "HookTransportView",
         &HookTransportView {
             kind: "plugin".into(),
@@ -543,7 +547,7 @@ fn hook_shapes_match_the_spec() {
         },
     );
     assert_matches(
-        &spec,
+        spec,
         "Page_HookView",
         &HookPage {
             items: vec![],
@@ -555,7 +559,7 @@ fn hook_shapes_match_the_spec() {
 #[test]
 fn config_shapes_match_the_spec() {
     assert_matches(
-        &spec(),
+        spec(),
         "ConfigApplyView",
         &ConfigApplyView {
             reload_to_apply: vec!["admin".into()],

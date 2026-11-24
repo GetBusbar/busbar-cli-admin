@@ -99,14 +99,20 @@ pub(crate) fn plugin_upload_body(
     const MIDDLE: &[u8] = b",\"tarball_b64\":\"";
     let reader = std::fs::File::open(tarball)
         .with_context(|| format!("opening {label} {}", tarball.display()))?;
-    let name = file.unwrap_or("");
-    let encoded_hint = base64::encoded_len(size_hint(&reader, limit), true).unwrap_or(0);
-    // `name.len() + 2` is exact unless the name needs JSON escapes (then the Vec grows once).
-    let mut body =
-        Vec::with_capacity(PREFIX.len() + name.len() + 2 + MIDDLE.len() + encoded_hint + 2);
-    body.extend_from_slice(PREFIX);
-    serde_json::to_writer(&mut body, name).context("encoding the plugin file name")?;
-    body.extend_from_slice(MIDDLE);
+    let mut body = if let Some(name) = file {
+        // Size the body from the escaped name so it can hold the full payload without growing.
+        let name = serde_json::to_vec(name).context("encoding the plugin file name")?;
+        let encoded_hint = base64::encoded_len(size_hint(&reader, limit), true).unwrap_or(0);
+        let mut body =
+            Vec::with_capacity(PREFIX.len() + name.len() + MIDDLE.len() + encoded_hint + 2);
+        body.extend_from_slice(PREFIX);
+        body.extend_from_slice(&name);
+        body.extend_from_slice(MIDDLE);
+        body
+    } else {
+        // Read and enforce the limit even without a name to preserve the error order.
+        Vec::new()
+    };
 
     let mut reader = reader.take(limit + 1);
     let mut chunk = Zeroizing::new(vec![0u8; UPLOAD_CHUNK]);
@@ -123,7 +129,7 @@ pub(crate) fn plugin_upload_body(
         }
         total += filled as u64;
         anyhow::ensure!(total <= limit, "{label} exceeds its {limit}-byte limit");
-        if filled > 0 {
+        if filled > 0 && file.is_some() {
             let start = body.len();
             let encoded = base64::encoded_len(filled, true).context("plugin tarball too large")?;
             body.resize(start + encoded, 0);
@@ -135,11 +141,11 @@ pub(crate) fn plugin_upload_body(
             break;
         }
     }
-    body.extend_from_slice(b"\"}");
     anyhow::ensure!(
         file.is_some(),
         "tarball path has no usable filename; pass --file"
     );
+    body.extend_from_slice(b"\"}");
     Ok(body)
 }
 
@@ -150,16 +156,15 @@ const ADMIN_PREFIX: &str = "/api/v1/admin";
 /// TLS / transport knobs, mirroring the Terraform provider (`insecure`, `ca_cert_pem`,
 /// `client_cert_pem` + `client_key_pem`) for parity — here the cert inputs are file paths.
 #[derive(Default)]
-pub struct Tls {
+pub struct Tls<'a> {
     pub insecure: bool,
-    pub ca_cert: Option<std::path::PathBuf>,
-    pub client_cert: Option<std::path::PathBuf>,
-    pub client_key: Option<std::path::PathBuf>,
+    pub ca_cert: Option<&'a std::path::Path>,
+    pub client_cert: Option<&'a std::path::Path>,
+    pub client_key: Option<&'a std::path::Path>,
 }
 
 /// The admin client: an endpoint base URL, an admin token, and a configured HTTP client.
 pub struct Client {
-    base: String,
     http: HttpClient,
     endpoint: String,
 }
@@ -167,7 +172,7 @@ pub struct Client {
 impl Client {
     /// Build a client. `endpoint` is the gateway base (e.g. `http://localhost:8081`); `token` is
     /// the admin token sent as `x-admin-token`. TLS knobs mirror the Terraform provider.
-    pub fn new(endpoint: &str, token: &str, tls: Tls) -> Result<Self> {
+    pub fn new(endpoint: &str, token: &str, tls: Tls<'_>) -> Result<Self> {
         let parsed = reqwest::Url::parse(endpoint)
             .map_err(|_| anyhow!("endpoint must be a valid HTTP(S) URL"))?;
         anyhow::ensure!(
@@ -184,7 +189,6 @@ impl Client {
             "admin token must be nonempty and contain no control characters"
         );
         let endpoint = parsed.as_str().trim_end_matches('/').to_string();
-        let base = format!("{endpoint}{ADMIN_PREFIX}");
 
         let mut headers = HeaderMap::new();
         let mut tok = HeaderValue::from_str(token)
@@ -210,13 +214,13 @@ impl Client {
         if tls.insecure {
             builder = builder.danger_accept_invalid_certs(true);
         }
-        if let Some(ca) = &tls.ca_cert {
+        if let Some(ca) = tls.ca_cert {
             let pem = read_local(ca, 1024 * 1024, "--ca-cert")?;
             let cert = reqwest::Certificate::from_pem(&pem)
                 .with_context(|| format!("parsing --ca-cert {} as PEM", ca.display()))?;
             builder = builder.add_root_certificate(cert);
         }
-        match (&tls.client_cert, &tls.client_key) {
+        match (tls.client_cert, tls.client_key) {
             (Some(cert), Some(key)) => {
                 let certpem = read_local(cert, 1024 * 1024, "--client-cert")?;
                 let keypem = read_local(key, 1024 * 1024, "--client-key")?;
@@ -243,15 +247,15 @@ impl Client {
         }
 
         let http = builder.build().context("building the HTTP client")?;
-        Ok(Self {
-            base,
-            http,
-            endpoint,
-        })
+        Ok(Self { http, endpoint })
     }
 
     fn url(&self, rel: &str) -> String {
-        format!("{}{}", self.base, rel)
+        let mut url = String::with_capacity(self.endpoint.len() + ADMIN_PREFIX.len() + rel.len());
+        url.push_str(&self.endpoint);
+        url.push_str(ADMIN_PREFIX);
+        url.push_str(rel);
+        url
     }
 
     /// Execute a prepared request, mapping transport + HTTP errors onto helpful messages.
@@ -291,12 +295,6 @@ impl Client {
 
     /// GET a relative admin path and decode the JSON body into `T`.
     pub fn get<T: DeserializeOwned>(&self, rel: &str) -> Result<T> {
-        let resp = self.execute(self.http.get(self.url(rel)))?;
-        Self::decode(resp)
-    }
-
-    /// GET returning the raw JSON value (for `--json` passthrough and untyped shapes).
-    pub fn get_raw(&self, rel: &str) -> Result<serde_json::Value> {
         let resp = self.execute(self.http.get(self.url(rel)))?;
         Self::decode(resp)
     }
@@ -365,14 +363,12 @@ impl Client {
 
     fn read_body(resp: Response) -> Result<Zeroizing<Vec<u8>>> {
         const LIMIT: u64 = 32 * 1024 * 1024;
-        anyhow::ensure!(
-            resp.content_length().is_none_or(|n| n <= LIMIT),
-            "gateway response exceeds the 32 MiB limit"
-        );
+        let length = resp.content_length().unwrap_or(0);
+        anyhow::ensure!(length <= LIMIT, "gateway response exceeds the 32 MiB limit");
         // Reserve the advertised length (already capped at LIMIT above) so an honest response
         // lands in one allocation: no doubling copies, and no un-zeroized pre-growth copies of a
         // credential-bearing body left in freed heap. A chunked response falls back to growth.
-        let hint = resp.content_length().unwrap_or(0).try_into().unwrap_or(0);
+        let hint = length.try_into().unwrap_or(0);
         let mut body = Zeroizing::new(Vec::with_capacity(hint));
         resp.take(LIMIT + 1)
             .read_to_end(&mut body)
@@ -397,7 +393,7 @@ impl Client {
     }
 
     /// `POST /api/v1/admin/keys` — mint a key. Returns the once-shown secret.
-    pub fn create_key(&self, req: &CreateKeyReq) -> Result<CreatedKeyView> {
+    pub fn create_key(&self, req: &CreateKeyReq<'_>) -> Result<CreatedKeyView> {
         self.send(Method::POST, "/keys", Some(req))
     }
 
@@ -474,7 +470,7 @@ impl Client {
 
     /// `GET /api/v1/admin/config` — the effective running config (carries `version`).
     pub fn config(&self) -> Result<serde_json::Value> {
-        self.get_raw("/config")
+        self.get("/config")
     }
 
     /// `POST /api/v1/admin/config/apply` — apply a full config carried in the body.
@@ -604,26 +600,26 @@ pub struct KeyPage {
 /// (`deny_unknown_fields`), so the removed 1.4.x budget/rpm/tpm fields must never be sent —
 /// per-key enforcement moved onto the bound `group`. Omitted (`None`) fields are dropped.
 #[derive(Debug, Serialize)]
-pub struct CreateKeyReq {
-    pub name: String,
+pub struct CreateKeyReq<'a> {
+    pub name: &'a str,
     /// Omitted = ALL pools; an explicit `[]` = NO pools.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_pools: Option<Vec<String>>,
+    pub allowed_pools: Option<&'a [String]>,
     /// The `groups:` bucket this key binds to (at most one).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
+    pub group: Option<&'a str>,
     /// Auto-provision target: create `group` as a leaf under this existing parent group.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent: Option<String>,
+    pub parent: Option<&'a str>,
     /// Token lifetime as a duration string (`7d`, `24h`, `30m`, `3600s`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_in: Option<String>,
+    pub expires_in: Option<&'a str>,
     /// Token expiry as absolute Unix seconds (mutually exclusive with `expires_in`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
     /// Mint-time labels echoed onto the key's metric series.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub labels: std::collections::BTreeMap<String, String>,
+    pub labels: std::collections::BTreeMap<&'a str, &'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub issue_aws_credential: bool,
 }

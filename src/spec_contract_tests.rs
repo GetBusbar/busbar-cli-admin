@@ -25,35 +25,22 @@ fn spec() -> &'static serde_json::Value {
     })
 }
 
-/// The field names a struct actually puts on (or reads off) the wire, taken from its own
-/// `Serialize` impl rather than from a list someone has to remember to update.
-fn modelled<T: Serialize>(v: &T) -> BTreeSet<String> {
-    serde_json::to_value(v)
-        .expect("a contract struct must serialize")
-        .as_object()
-        .expect("a contract struct must serialize to a JSON object")
-        .keys()
-        .cloned()
-        .collect()
-}
-
-fn schema_fields(spec: &serde_json::Value, name: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+fn schema_fields<'a>(
+    spec: &'a serde_json::Value,
+    name: &str,
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
     let s = spec
         .pointer(&format!("/components/schemas/{name}"))
         .unwrap_or_else(|| panic!("schema {name} is absent from the OpenAPI document"));
     let props = s
         .get("properties")
         .and_then(|p| p.as_object())
-        .map(|o| o.keys().cloned().collect())
+        .map(|o| o.keys().map(String::as_str).collect())
         .unwrap_or_default();
     let required = s
         .get("required")
         .and_then(|r| r.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
         .unwrap_or_default();
     (props, required)
 }
@@ -119,20 +106,25 @@ fn schema_accepts(
 }
 
 fn assert_request_matches<T: Serialize>(spec: &serde_json::Value, schema: &str, instance: &T) {
-    assert_fields_match(spec, schema, instance);
-    let wire = serde_json::to_value(instance).unwrap();
+    let wire = serde_json::to_value(instance).expect("a contract struct must serialize");
+    assert_fields_match(spec, schema, &wire);
     assert!(
         schema_accepts(spec, &spec["components"]["schemas"][schema], &wire),
         "{schema}: serialized field types do not match the contract"
     );
 }
 
-/// Assert one struct against one schema, in both directions.
-fn assert_fields_match<T: Serialize>(spec: &serde_json::Value, schema: &str, instance: &T) {
-    let modelled = modelled(instance);
+/// Compare the fields a struct serializes against one schema, in both directions.
+fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json::Value) {
+    let modelled: BTreeSet<_> = wire
+        .as_object()
+        .expect("a contract struct must serialize to a JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
     let (props, required) = schema_fields(spec, schema);
 
-    let phantom: Vec<_> = modelled.difference(&props).cloned().collect();
+    let phantom: Vec<_> = modelled.difference(&props).copied().collect();
     assert!(
         phantom.is_empty(),
         "{schema}: this client models {phantom:?}, which the spec does NOT have — a renamed \
@@ -141,12 +133,12 @@ fn assert_fields_match<T: Serialize>(spec: &serde_json::Value, schema: &str, ins
 
     let ignored: Vec<_> = required
         .difference(&modelled)
+        .copied()
         .filter(|f| {
             !DELIBERATELY_UNRENDERED
                 .iter()
-                .any(|(s, field, _)| *s == schema && field == &f.as_str())
+                .any(|(s, field, _)| *s == schema && field == f)
         })
-        .cloned()
         .collect();
     assert!(
         ignored.is_empty(),
@@ -263,7 +255,8 @@ fn assert_matches<T: Serialize + DeserializeOwned>(
     schema: &str,
     instance: &T,
 ) {
-    assert_fields_match(spec, schema, instance);
+    let wire = serde_json::to_value(instance).expect("a contract struct must serialize");
+    assert_fields_match(spec, schema, &wire);
     let document = &spec["components"]["schemas"][schema];
     for value in schema_probes(spec, document, 0) {
         assert!(serde_json::from_value::<T>(value).is_ok(), "{schema}: an advertised JSON type or nullable alternative cannot decode in this client");

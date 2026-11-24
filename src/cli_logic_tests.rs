@@ -354,8 +354,13 @@ fn competing_secret_writers_fail_before_minting() {
 
 #[test]
 fn human_output_escapes_terminal_controls_and_preserves_valid_text() {
-    assert_eq!(terminal_text("normal café"), "normal café");
-    assert_eq!(terminal_text("name\n\u{1b}[2J\r"), "name\\n\\u{1b}[2J\\r");
+    let mut out = Vec::new();
+    write_terminal_line(&mut out, format_args!("normal café")).unwrap();
+    write_terminal_line(&mut out, format_args!("name\n\u{1b}[2J\r")).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "normal café\nname\\n\\u{1b}[2J\\r\n"
+    );
     let mut value = created();
     value.name = "\u{1b}]52;clipboard\u{7}".into();
     let mut output = Vec::new();
@@ -480,7 +485,16 @@ fn streamed_terminal_lines_match_escaping_the_formatted_line() {
     ] {
         let mut out = Vec::new();
         write_terminal_line(&mut out, format_args!("{:<12}|{t}|{}", t, 7)).unwrap();
-        let expected = format!("{}\n", terminal_text(&format!("{:<12}|{t}|{}", t, 7)));
+        let line = format!("{:<12}|{t}|{}", t, 7);
+        let mut expected = String::new();
+        for c in line.chars() {
+            if c.is_control() {
+                expected.extend(c.escape_default());
+            } else {
+                expected.push(c);
+            }
+        }
+        expected.push('\n');
         assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
 }

@@ -28,6 +28,15 @@ fn serve_status(status: &'static str, body: impl Into<String>) -> String {
                 "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
+            // Drain any unread request body before closing: closing a socket with unread
+            // input sends RST, which can discard the response before the client reads it.
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            while let Ok(n) = s.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+            }
         }
     });
     format!("http://{addr}")
@@ -330,4 +339,75 @@ fn committed_contract_accepts_escaped_strings_and_requires_a_message_string() {
         let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
         assert!(error.to_string().contains("response body withheld"));
     }
+}
+
+#[test]
+fn server_errors_after_dispatched_mutations_warn_against_blind_retry() {
+    let endpoint = serve_status("502 Bad Gateway", "");
+    let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
+    assert!(format!("{error:#}").contains("502"));
+    assert!(error.to_string().contains("mutation outcome is uncertain"));
+
+    let endpoint = serve_status("504 Gateway Timeout", "");
+    let error = client(&endpoint).create_key(&mint_request()).unwrap_err();
+    assert!(error.to_string().contains("mutation outcome is uncertain"));
+
+    // A definite refusal and a read are not uncertain.
+    let endpoint = serve_status("400 Bad Request", "");
+    let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
+    assert!(!format!("{error:#}").contains("uncertain"));
+    let endpoint = serve_status("503 Service Unavailable", "");
+    let error = client(&endpoint).info().unwrap_err();
+    assert!(!format!("{error:#}").contains("uncertain"));
+}
+
+/// Accept one connection, record its request head, and answer with `response`.
+fn capture_once(response: String) -> (String, std::sync::mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((mut socket, _)) = listener.accept() {
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = sender.send(String::from_utf8_lossy(&head).into_owned());
+            let _ = socket.write_all(response.as_bytes());
+        }
+    });
+    (format!("http://{address}"), receiver)
+}
+
+#[test]
+fn requests_carry_both_token_headers_and_never_follow_redirects() {
+    // The redirect target must never be contacted: it would receive x-admin-token.
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let location = format!("http://{}/api/v1/admin/info", target.local_addr().unwrap());
+    let (endpoint, head) = capture_once(format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    ));
+    let error = client(&endpoint).info().unwrap_err();
+    assert!(format!("{error:#}").contains("307"), "{error:#}");
+    let head = head
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        head.contains("\r\nx-admin-token: admin-token\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nauthorization: bearer admin-token\r\n"),
+        "{head}"
+    );
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

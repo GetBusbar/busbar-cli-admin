@@ -7,8 +7,9 @@
 //! the committed spec by default. Release qualification repeats it against the paired core spec.
 //! Only the fields busbar-admin renders are modelled; unknown fields are ignored (the contract is additive-only), so a newer gateway never
 //! breaks an older CLI. To add an endpoint: add a typed response struct and a method on
-//! [`Client`] that calls [`Client::get`] / [`Client::send`] with the relative path — every method
-//! funnels through those two seams for uniform auth, TLS, and error mapping.
+//! [`Client`] that calls [`Client::get`] / [`Client::send`] (or, for pre-encoded or bodiless
+//! mutations, `send_json_body` / `send_no_content`) with the relative path — every method funnels
+//! through `Client::execute` for uniform auth, TLS, and error mapping.
 
 use std::io::Read as _;
 use std::time::Duration;
@@ -187,7 +188,8 @@ pub struct Client {
 
 impl Client {
     /// Build a client. `endpoint` is the gateway base (e.g. `http://localhost:8081`); `token` is
-    /// the admin token sent as `x-admin-token`. TLS knobs mirror the Terraform provider.
+    /// the admin token sent as `x-admin-token` and `Authorization: Bearer`. TLS knobs mirror the
+    /// Terraform provider.
     pub fn new(endpoint: &str, token: &str, tls: Tls<'_>) -> Result<Self> {
         let parsed = reqwest::Url::parse(endpoint)
             .map_err(|_| anyhow!("endpoint must be a valid HTTP(S) URL"))?;
@@ -288,7 +290,16 @@ impl Client {
                 error
             }
         })?;
-        self.check_status(resp, &method, rel)
+        let status = resp.status();
+        self.check_status(resp, &method, rel).map_err(|error| {
+            // A 5xx (often a proxy's 502/504) can follow a mutation the gateway already
+            // committed; only a 4xx is a definite refusal.
+            if mutation && status.is_server_error() {
+                error.context("mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly")
+            } else {
+                error
+            }
+        })
     }
 
     /// Turn a reqwest transport error into an actionable message (connection refused, DNS, TLS…).
@@ -558,7 +569,7 @@ impl Client {
     }
 
     /// `GET /api/v1/admin/plugins?type=` — the plugin catalog for one plugin type
-    /// (`auth` | `hooks` | `store`).
+    /// (`auth` | `hooks` | `secret` | `store` | `export` | `plane` | `transport`).
     pub fn list_plugins(&self, plugin_type: &str) -> Result<PluginPage> {
         let resp = self.execute(
             self.http
@@ -606,7 +617,7 @@ impl Client {
     }
 }
 
-/// `POST /config/apply` response (`ConfigApplyView`). `applied` is REQUIRED by the 1.5.2 contract
+/// `POST /config/apply` response (`ConfigApplyView`). `applied` is REQUIRED by the contract (since 1.5.2)
 /// and carries the in-band success signal: a 200 with `applied: false` is an ACCEPTED-BUT-NOT-
 /// APPLIED soft failure (the HTTP status alone does not tell the whole story), so a scriptable
 /// caller must branch on it rather than treat any 2xx as success.

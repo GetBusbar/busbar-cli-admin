@@ -5,20 +5,20 @@ fn parse_labels_splits_on_first_equals_only() {
     // A value containing '=' (a URL query string, a base64 pad) must survive intact — the
     // split is on the FIRST '=', not all of them.
     let pairs = ["url=http://x?a=b".into(), "team=platform".into()];
-    let m = parse_labels(&pairs).unwrap();
+    let m = parse_labels(&pairs, &mut std::io::sink()).unwrap();
     assert_eq!(m.get("url").copied(), Some("http://x?a=b"));
     assert_eq!(m.get("team").copied(), Some("platform"));
 }
 
 #[test]
 fn parse_labels_rejects_a_pair_with_no_equals() {
-    assert!(parse_labels(&["novalue".into()]).is_err());
+    assert!(parse_labels(&["novalue".into()], &mut std::io::sink()).is_err());
 }
 
 #[test]
 fn parse_labels_allows_empty_value() {
     let pairs = ["k=".into()];
-    let m = parse_labels(&pairs).unwrap();
+    let m = parse_labels(&pairs, &mut std::io::sink()).unwrap();
     assert_eq!(m.get("k").copied(), Some(""));
 }
 
@@ -628,4 +628,209 @@ fn streamed_json_matches_the_pretty_string_it_replaces() {
         let expected = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
         assert_eq!(out, expected.as_bytes());
     }
+}
+
+// ── round-1 audit regressions ────────────────────────────────────────────────────────────
+
+#[test]
+fn parse_labels_warns_when_a_key_repeats() {
+    let pairs = ["team=a".into(), "team=b".into(), "env=prod".into()];
+    let mut warning: Vec<u8> = Vec::new();
+    let m = parse_labels(&pairs, &mut warning).unwrap();
+    assert_eq!(m.get("team").copied(), Some("b"));
+    let warning = String::from_utf8(warning).unwrap();
+    assert!(
+        warning.contains("--label team given more than once"),
+        "{warning}"
+    );
+    assert!(!warning.contains("env"));
+
+    let mut quiet: Vec<u8> = Vec::new();
+    parse_labels(&["a=1".into(), "b=2".into()], &mut quiet).unwrap();
+    assert!(quiet.is_empty());
+}
+
+#[test]
+fn aws_only_mint_prints_no_empty_token_line() {
+    let value: CreatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"svc","expires_at":7,
+            "aws_access_key_id":"AKIA1","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print"}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    render_created(&value, false, None, &mut out).unwrap();
+    let shown = String::from_utf8(out).unwrap();
+    assert!(!shown.contains("  token: "), "{shown}");
+    assert!(shown.contains(&format!("  aws_secret_access_key: {CANARY}")));
+
+    let value: RotatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"svc","token":"","secret":"bbk_CANARY_9f3c1e_do_not_print"}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    render_rotated(&value, false, None, &mut out).unwrap();
+    let shown = String::from_utf8(out).unwrap();
+    assert!(!shown.contains("  token: "), "{shown}");
+    assert!(shown.contains(&format!("  secret: {CANARY}")));
+}
+
+#[test]
+fn undelivered_credentials_report_the_committed_mutation() {
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    for json in [false, true] {
+        let error = render_created(&created(), json, None, &mut Closed).unwrap_err();
+        assert!(error.to_string().contains("committed"), "{error:#}");
+        assert!(!format!("{error:#}").contains(CANARY));
+        let error = render_rotated(&rotated(), json, None, &mut Closed).unwrap_err();
+        assert!(error.to_string().contains("committed"), "{error:#}");
+        assert!(!format!("{error:#}").contains(CANARY));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_sinks_refuse_symlinks_and_nonregular_paths() {
+    let target = tmp("symlink-target.json");
+    std::fs::write(&target, "old").unwrap();
+    let link = tmp("symlink-sink.json");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let error = SecretSink::open(&link).err().unwrap();
+    assert!(format!("{error:#}").contains("regular file"), "{error:#}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+
+    let directory = tmp("directory-sink");
+    std::fs::create_dir_all(&directory).unwrap();
+    let error = SecretSink::open(&directory).err().unwrap();
+    assert!(format!("{error:#}").contains("regular file"), "{error:#}");
+    std::fs::remove_file(link).unwrap();
+}
+
+#[test]
+fn invalid_secret_destination_prevents_mint_request() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let client = Client::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "token",
+        Tls::default(),
+    )
+    .unwrap();
+    let args = KeyCreateArgs {
+        name: "svc".into(),
+        group: None,
+        parent: None,
+        expires_in: None,
+        expires_at: None,
+        labels: Vec::new(),
+        allowed_pools: Vec::new(),
+        no_pools: false,
+        issue_aws_credential: true,
+    };
+    let missing = tmp("missing-mint-parent").join("secret.json");
+    assert!(cmd_keys_create(&client, &args, true, Some(&missing)).is_err());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn competing_secret_writer_error_names_the_lock_file() {
+    let path = tmp("named-lock-secret.json");
+    let _first = SecretSink::open(&path).unwrap();
+    let error = SecretSink::open(&path).err().unwrap();
+    assert!(
+        format!("{error:#}").contains(".named-lock-secret.json.busbar-lock"),
+        "{error:#}"
+    );
+}
+
+/// Answer one request with a 200 JSON `body`, draining the request before closing.
+fn serve_json_once(body: &'static str) -> String {
+    use std::io::Read as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut socket, _)) = listener.accept() {
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.shutdown(std::net::Shutdown::Write);
+            let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            while let Ok(n) = socket.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    });
+    format!("http://{address}")
+}
+
+#[test]
+fn config_apply_not_applied_is_an_error() {
+    let file = tmp("not-applied.json");
+    std::fs::write(&file, r#"{"config":{},"providers":{}}"#).unwrap();
+    for json in [false, true] {
+        let client = Client::new(
+            &serve_json_once(r#"{"applied":false,"config_version":3,"note":"locked"}"#),
+            "token",
+            Tls::default(),
+        )
+        .unwrap();
+        let error = cmd_config_apply(&client, &file, json).unwrap_err();
+        assert!(error.to_string().contains("did NOT apply"), "{error:#}");
+        assert!(error.to_string().contains("locked"), "{error:#}");
+    }
+}
+
+#[test]
+fn human_duration_renders_each_unit() {
+    assert_eq!(HumanDuration(0).to_string(), "0s");
+    assert_eq!(HumanDuration(59).to_string(), "59s");
+    assert_eq!(HumanDuration(72).to_string(), "1m 12s");
+    assert_eq!(HumanDuration(3600).to_string(), "1h 0s");
+    assert_eq!(HumanDuration(86_400 + 3_661).to_string(), "1d 1h 1m 1s");
+}
+
+#[test]
+fn summary_failure_after_a_saved_credential_names_where_it_went() {
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let path = tmp("saved-then-summary-failed.json");
+    let _ = std::fs::remove_file(&path);
+    let mut sink = SecretSink::open(&path).unwrap();
+    let error = render_created(&created(), false, Some(&mut sink), &mut Closed).unwrap_err();
+    drop(sink);
+    let top = error.to_string();
+    assert!(top.contains("credential was written to"), "{error:#}");
+    assert!(!top.contains("could not be delivered"), "{error:#}");
+    assert!(std::fs::read_to_string(&path).unwrap().contains(CANARY));
+    std::fs::remove_file(path).unwrap();
 }

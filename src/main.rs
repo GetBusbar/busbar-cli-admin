@@ -98,7 +98,7 @@ struct GlobalOpts {
     #[arg(long, global = true, env = "BUSBAR_ENDPOINT")]
     endpoint: Option<String>,
 
-    /// Admin token, sent as `x-admin-token` (or $BUSBAR_ADMIN_TOKEN).
+    /// Admin token, sent as `x-admin-token` and `Authorization: Bearer` (or $BUSBAR_ADMIN_TOKEN).
     #[arg(
         long,
         global = true,
@@ -114,7 +114,7 @@ struct GlobalOpts {
 
     /// Write a minted or rotated credential (keys create / keys rotate) to this file (mode 0600)
     /// instead of stdout, as the full JSON view. `/dev/fd/N` writes to an inherited descriptor.
-    /// Stdout then shows where the credential went in place of its value.
+    /// The human summary then shows where the credential went; `--json` omits the credential fields.
     #[arg(long, global = true, value_name = "PATH")]
     output_secret_to: Option<std::path::PathBuf>,
 
@@ -162,7 +162,7 @@ enum Command {
     #[command(subcommand)]
     Config(ConfigCmd),
 
-    /// Inspect and manage plugins (auth / hooks / store).
+    /// Inspect and manage plugins (auth / hooks / secret / store / export / plane / transport).
     #[command(subcommand)]
     Plugins(PluginsCmd),
 }
@@ -230,7 +230,7 @@ struct KeyCreateArgs {
 enum PluginsCmd {
     /// List the plugin catalog for one plugin type.
     List {
-        /// Plugin type: auth | hooks | store.
+        /// Plugin type: auth | hooks | secret | store | export | plane | transport.
         #[arg(long = "type", value_name = "TYPE", default_value = "store")]
         plugin_type: String,
     },
@@ -514,14 +514,26 @@ fn cmd_keys_list(c: &Client, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn parse_labels(pairs: &[String]) -> Result<BTreeMap<&str, &str>> {
-    pairs
-        .iter()
-        .map(|p| {
-            p.split_once('=')
-                .ok_or_else(|| anyhow::anyhow!("--label must be KEY=VALUE, got {p:?}"))
-        })
-        .collect()
+/// Parse `--label KEY=VALUE` pairs. A repeated KEY keeps its last value, as before, but is
+/// reported on `warn`: labels are fixed at mint time, so a silently dropped value is lost.
+fn parse_labels<'a>(
+    pairs: &'a [String],
+    warn: &mut dyn Write,
+) -> Result<BTreeMap<&'a str, &'a str>> {
+    let mut labels = BTreeMap::new();
+    for p in pairs {
+        let (key, value) = p
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--label must be KEY=VALUE, got {p:?}"))?;
+        if labels.insert(key, value).is_some() {
+            // Advisory only: an unwritable stderr must not block the mint.
+            let _ = write_terminal_line(
+                warn,
+                format_args!("warning: --label {key} given more than once; keeping the last value"),
+            );
+        }
+    }
+    Ok(labels)
 }
 
 /// The POOLS cell: `(all)`, `(none)`, or the comma-joined list cut to 12 characters — streamed
@@ -567,13 +579,19 @@ fn cmd_keys_create(
         parent: a.parent.as_deref(),
         expires_in: a.expires_in.as_deref(),
         expires_at: a.expires_at,
-        labels: parse_labels(&a.labels)?,
+        labels: parse_labels(&a.labels, &mut std::io::stderr().lock())?,
         issue_aws_credential: a.issue_aws_credential,
     };
     let mut sink = secret_to.map(SecretSink::open).transpose()?;
     let created = c.create_key(&req)?;
     render_created(&created, json, sink.as_mut(), &mut std::io::stdout().lock())
 }
+
+/// Context for a failure to deliver a credential the gateway has already minted or rotated:
+/// the mutation is committed, so the error must say so rather than look like a refusal.
+const UNDELIVERED_CREDENTIAL: &str =
+    "the gateway committed the change, but its once-shown credential could not be delivered; \
+inspect gateway state before retrying; do not retry blindly";
 
 /// The JSON object names that carry a once-shown credential in a mint or rotate view.
 const SECRET_FIELDS: [&str; 3] = ["token", "aws_secret_access_key", "secret"];
@@ -724,8 +742,10 @@ impl<'a> SecretSink<'a> {
         }
         let mut lock_file = private_file.open(&lock_path).with_context(|| {
             format!(
-                "locking --output-secret-to {}; another writer or stale lock may exist",
-                path.display()
+                "locking --output-secret-to {} via {}; another writer or stale lock may exist \
+                 (remove the lock only after confirming its recorded PID is not running)",
+                path.display(),
+                lock_path.display()
             )
         })?;
         let lock = SinkLock(lock_path);
@@ -755,12 +775,16 @@ impl<'a> SecretSink<'a> {
     fn write<T: serde::Serialize>(&mut self, view: &T) -> Result<()> {
         let temporary = self.temporary.take();
         let result = (|| -> Result<()> {
-            serde_json::to_writer_pretty(&mut self.file, view)
-                .context("writing credential JSON")?;
-            self.file
-                .write_all(b"\n")
-                .context("writing credential newline")?;
-            self.file.flush().context("flushing credential output")?;
+            {
+                // Buffered (and wiped) like stdout JSON, so the view is not one write per token.
+                let mut buffered = ZeroizingBufWriter::new(&mut self.file);
+                serde_json::to_writer_pretty(&mut buffered, view)
+                    .context("writing credential JSON")?;
+                buffered
+                    .write_all(b"\n")
+                    .context("writing credential newline")?;
+                buffered.flush().context("flushing credential output")?;
+            }
             if let Some(temporary) = &temporary {
                 self.file.sync_all().context("syncing credential output")?;
                 std::fs::rename(temporary, self.path).context("publishing --output-secret-to")?;
@@ -840,22 +864,55 @@ fn write_credential_line(
     }
 }
 
+/// Save `view` to the secret sink, if any. A failure says the change is already committed.
+fn save_credential<'a, T: serde::Serialize>(
+    view: &T,
+    secret_to: Option<&mut SecretSink<'a>>,
+) -> Result<Option<&'a Path>> {
+    match secret_to {
+        Some(sink) => {
+            sink.write(view).context(UNDELIVERED_CREDENTIAL)?;
+            Ok(Some(sink.path))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Context for a failed summary: undelivered unless the credential was already saved.
+fn summary_failure(error: anyhow::Error, saved: Option<&Path>) -> anyhow::Error {
+    match saved {
+        None => error.context(UNDELIVERED_CREDENTIAL),
+        Some(path) => error.context(format!(
+            "the gateway committed the change and the credential was written to {}; only the \
+             summary output failed",
+            path.display()
+        )),
+    }
+}
+
+/// Deliver a minted key's view; a delivery failure says the mint is already committed.
 fn render_created(
     created: &CreatedKeyView,
     json: bool,
-    mut secret_to: Option<&mut SecretSink<'_>>,
+    secret_to: Option<&mut SecretSink<'_>>,
     out: &mut dyn Write,
 ) -> Result<()> {
-    if let Some(p) = secret_to.as_mut() {
-        p.write(created)?;
-    }
+    let saved = save_credential(created, secret_to)?;
+    write_created(created, json, saved, out).map_err(|e| summary_failure(e, saved))
+}
+
+fn write_created(
+    created: &CreatedKeyView,
+    json: bool,
+    secret_path: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<()> {
     if json {
-        return match secret_to.as_ref() {
+        return match secret_path {
             None => write_json(created, out),
             Some(_) => write_json(&json_without_secrets(created)?, out),
         };
     }
-    let secret_path = secret_to.as_ref().map(|sink| sink.path);
     write_terminal_line(
         out,
         format_args!("created key {} ({})", created.id, created.name),
@@ -882,7 +939,10 @@ fn render_created(
         out,
         "  └─────────────────────────────────────────────────────────────┘"
     )?;
-    write_credential_line(out, secret_path, "  token: ", &created.token, "")?;
+    // An AWS-only mint (accepted by `create_key`) has no signed token to show or store.
+    if !created.token.expose().is_empty() {
+        write_credential_line(out, secret_path, "  token: ", &created.token, "")?;
+    }
     if let Some(id) = &created.aws_access_key_id {
         write_terminal_line(out, format_args!("  aws_access_key_id:     {id}"))?;
     }
@@ -927,22 +987,29 @@ fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -
     render_rotated(&rotated, json, sink.as_mut(), &mut std::io::stdout().lock())
 }
 
+/// Deliver a rotated key's view; a delivery failure says the rotation is already committed.
 fn render_rotated(
     rotated: &RotatedKeyView,
     json: bool,
-    mut secret_to: Option<&mut SecretSink<'_>>,
+    secret_to: Option<&mut SecretSink<'_>>,
     out: &mut dyn Write,
 ) -> Result<()> {
-    if let Some(p) = secret_to.as_mut() {
-        p.write(rotated)?;
-    }
+    let saved = save_credential(rotated, secret_to)?;
+    write_rotated(rotated, json, saved, out).map_err(|e| summary_failure(e, saved))
+}
+
+fn write_rotated(
+    rotated: &RotatedKeyView,
+    json: bool,
+    secret_path: Option<&Path>,
+    out: &mut dyn Write,
+) -> Result<()> {
     if json {
-        return match secret_to.as_ref() {
+        return match secret_path {
             None => write_json(rotated, out),
             Some(_) => write_json(&json_without_secrets(rotated)?, out),
         };
     }
-    let secret_path = secret_to.as_ref().map(|sink| sink.path);
     write_terminal_line(
         out,
         format_args!("rotated key {} ({})", rotated.id, rotated.name),
@@ -960,13 +1027,13 @@ fn render_rotated(
         out,
         "  └─────────────────────────────────────────────────────────────────┘"
     )?;
-    if let Some(t) = &rotated.token {
+    if let Some(t) = rotated.token.as_ref().filter(|t| !t.expose().is_empty()) {
         write_credential_line(out, secret_path, "  token: ", t, "")?;
         if let Some(exp) = rotated.expires_at {
             writeln!(out, "  expires_at: {exp} (unix seconds)")?;
         }
     }
-    if let Some(s) = &rotated.secret {
+    if let Some(s) = rotated.secret.as_ref().filter(|s| !s.expose().is_empty()) {
         write_credential_line(out, secret_path, "  secret: ", s, "")?;
     }
     Ok(())
@@ -1125,7 +1192,7 @@ fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {
         return Ok(());
     }
     human_println!(
-        "{:<20} {:<6} {:<8} {:<8} {:<7} TARGET",
+        "{:<20} {:<6} {:<9} {:<8} {:<7} TARGET",
         "NAME",
         "KIND",
         "TRANSPORT",
@@ -1134,7 +1201,7 @@ fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {
     );
     for h in &page.items {
         human_println!(
-            "{:<20} {:<6} {:<8} {:<8} {:<7} {}",
+            "{:<20} {:<6} {:<9} {:<8} {:<7} {}",
             truncate(&h.name, 20),
             h.kind,
             h.transport.kind,
@@ -1191,7 +1258,14 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
     encoded_result.context("encoding the config body")?;
     let resp = c.config_apply(std::mem::take(&mut *encoded))?;
     if json {
-        print_json(&resp)?;
+        print_json(&resp).with_context(|| {
+            if resp.applied {
+                "the gateway applied the config, but its response could not be written; \
+                 inspect gateway state before re-applying"
+            } else {
+                "writing the config apply response"
+            }
+        })?;
     }
     // The server signals ACCEPTED-BUT-NOT-APPLIED in-band via `applied: false` on a 200 — a soft
     // failure the HTTP status alone doesn't convey. A scriptable caller (`... && echo ok`) must

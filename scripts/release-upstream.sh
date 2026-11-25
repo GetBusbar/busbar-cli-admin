@@ -65,4 +65,4 @@ cargo test --locked
 git -C "$ROOT" add openapi.json .busbar-core Cargo.toml Cargo.lock
 git -C "$ROOT" commit -m "release: $next — refresh openapi.json to busbar $CORE_TAG"
 publish_release "$next"
-echo "::notice::pushed $next — release.yml will qualify and build the binaries"
+echo "::notice::pushed $next — the internal release pipeline qualifies and builds the binaries"

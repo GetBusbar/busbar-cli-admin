@@ -53,7 +53,7 @@ for layout in root dist; do
       grep -Fxq "$core_dir: build --release --locked --bin busbar --message-format=json" "$WORK/calls"
     else
       [ "$scenario" != valid ] || { cat "$WORK/output"; exit 1; }
-      ! grep -qx integration "$WORK/calls"
+      if grep -qx integration "$WORK/calls"; then echo "$scenario reached integration" >&2; exit 1; fi
       if [ "$binary" = busbar-admin ]; then builds=1; else builds=2; fi
       [ "$(grep -c ': build ' "$WORK/calls")" = "$builds" ]
     fi

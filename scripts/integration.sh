@@ -55,7 +55,11 @@ EOF
 # 1.5.1: the built-in `keys` verifier requires an explicit signing key — busbar no longer
 # auto-generates one. Mint a real ed25519 secret via the shipping command (secret -> stdout,
 # guidance -> stderr) into a file and reference it as a {file:} secret ref, as an operator would.
-"$BUSBAR_BIN" --generate-signing-key > "$WORK/signing.key" 2>/dev/null
+if ! "$BUSBAR_BIN" --generate-signing-key > "$WORK/signing.key" 2>"$WORK/signing.err"; then
+  echo "--generate-signing-key failed:" >&2
+  cat "$WORK/signing.err" >&2
+  exit 1
+fi
 [ -s "$WORK/signing.key" ] || { echo "--generate-signing-key produced no key" >&2; exit 1; }
 # ── admin-auth config grammar ─────────────────────────────────────────────────────────────────
 # The admin-token provider is defined once under top-level `identity-providers:` and referenced by
@@ -129,14 +133,18 @@ BUSBAR_PID=$!
 ready=0
 for _ in $(seq 1 60); do
   kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited before readiness" >&2; exit 1; }
-  if "$ADM" info >/dev/null 2>&1; then
+  if "$ADM" info >/dev/null 2>"$WORK/ready.err"; then
     kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited during readiness" >&2; exit 1; }
     ready=1
     break
   fi
   sleep 0.5
 done
-[ "$ready" = 1 ] || { echo "busbar admin API never became ready on ${ADMIN_PORT}" >&2; exit 1; }
+[ "$ready" = 1 ] || {
+  echo "busbar admin API never became ready on ${ADMIN_PORT}; last busbar-admin info error:" >&2
+  cat "$WORK/ready.err" >&2
+  exit 1
+}
 
 pass() { echo "  ok: $1"; }
 fail() { echo "  FAIL: $1" >&2; exit 1; }

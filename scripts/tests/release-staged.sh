@@ -60,4 +60,9 @@ git -C "$WORK/client" reset -q -- unrelated
 grep -qx qualified "$WORK/calls"
 grep -qx pushed "$WORK/calls"
 [ "$(git -C "$WORK/client" log -1 --format=%s)" = 'release: v0.2.4 — refresh openapi.json to busbar v1.6.0' ]
-! git -C "$WORK/client" ls-tree --name-only HEAD | grep -qx unrelated
+if git -C "$WORK/client" ls-tree --name-only HEAD | grep -x unrelated >/dev/null; then echo "release committed unrelated work" >&2; exit 1; fi
+# The release commit carries the bumped version and every refreshed file, and the tag names it.
+git -C "$WORK/client" show HEAD:Cargo.toml | grep -x 'version = "0.2.4"' >/dev/null
+[ "$(git -C "$WORK/client" show HEAD:.busbar-core)" = 1.6.0 ]
+git -C "$WORK/client" show HEAD:openapi.json | grep '"1.6.0"' >/dev/null
+[ "$(git -C "$WORK/client" rev-parse 'refs/tags/v0.2.4^{commit}')" = "$(git -C "$WORK/client" rev-parse HEAD)" ]

@@ -58,7 +58,7 @@ busbar-admin info
 ```
 
 ```
-busbar 1.5.2
+busbar 1.6.0
   uptime:           1m 12s
   config version:   0
   config persist:   off (mutations locked)
@@ -99,14 +99,14 @@ audit-only credential). `--no-pools` and `--allowed-pool` are mutually exclusive
 busbar-admin hooks list
 ```
 
-> `hooks create` / `hooks remove` are intentionally not implemented in v0.1: the register
+> `hooks create` / `hooks remove` are intentionally not implemented: the register
 > endpoint (`POST /api/v1/admin/hooks`) takes a full transport/grants definition better
 > expressed in config.yaml or the Terraform provider. `hooks list` covers inspection.
 
 ### `plugins` — signed plugin catalog (1.5.2)
 
 ```sh
-busbar-admin plugins list --type store    # auth | hooks | store (default: store)
+busbar-admin plugins list --type store    # auth | hooks | secret | store | export | plane | transport (default: store)
 busbar-admin plugins install ./my-store-plugin.tar.gz
 busbar-admin plugins inspect ./my-store-plugin.tar.gz   # preview WITHOUT installing
 busbar-admin plugins reload               # re-scan the plugins directory

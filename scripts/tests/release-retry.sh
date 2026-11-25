@@ -24,7 +24,13 @@ printf '%s\n' "$*" >> "$RETRY_WORK/calls"
 case "$1" in
   diff) exit 0 ;;
   log) echo 'release: v0.2.4 — refresh openapi.json to busbar v1.6.0' ;;
-  rev-parse) exit 1 ;;
+  rev-parse)
+    [ "${RETRY_CASE:-}" = mismatch ] || exit 1
+    case "$2" in
+      -q) exit 0 ;;
+      HEAD) echo head-revision ;;
+      *) echo other-revision ;;
+    esac ;;
   tag|push) exit 0 ;;
   *) exit 2 ;;
 esac
@@ -39,3 +45,10 @@ export PATH="$WORK/bin:$PATH"
 grep -qx 'qualified' "$WORK/calls"
 grep -qx 'tag v0.2.4' "$WORK/calls"
 grep -qx 'push --atomic origin HEAD:main refs/tags/v0.2.4' "$WORK/calls"
+# An existing tag at a different revision is refused before anything is pushed.
+: > "$WORK/calls"
+if (cd "$WORK/client" && RETRY_CASE=mismatch bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/mismatch.log" 2>&1; then
+  echo 'retry accepted a tag at a different revision' >&2; exit 1
+fi
+grep 'already points to a different revision' "$WORK/mismatch.log" >/dev/null
+if grep '^push' "$WORK/calls" >/dev/null; then echo 'mismatched retry pushed' >&2; exit 1; fi

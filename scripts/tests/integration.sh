@@ -55,13 +55,21 @@ case "$1 ${2:-}" in
   'keys create')
     case "$3" in
       throwaway) echo '{"id":"key2"}' ;;
-      audit-only) echo '{"id":"audit","allowed_pools":[]}' ;;
-      *) python3 -c 'import json; print(json.dumps({"id": "key" + chr(39) + "1", "token": "fixture-original-credential"}))' ;;
+      audit-only)
+        if [ "$CALLER_CASE" = no-pools-null ]; then echo '{"id":"audit","allowed_pools":null}';
+        else echo '{"id":"audit","allowed_pools":[]}'; fi ;;
+      *) [ "$CALLER_CASE" != no-token ] || { echo '{"id":"key1"}'; exit 0; }
+        python3 -c 'import json; print(json.dumps({"id": "key" + chr(39) + "1", "token": "fixture-original-credential"}))' ;;
     esac ;;
   'keys get')
     if [ -f "$CALLER_STATE.revoked" ]; then echo '{"state":"revoked"}';
     else echo '{"state":"active"}'; fi ;;
-  'keys list') python3 -c 'import json; print(json.dumps({"items": [{"id": "key" + chr(39) + "1"}]}))' ;;
+  'keys list')
+    if [ "$CALLER_CASE" = delete-still-listed ]; then
+      python3 -c 'import json; print(json.dumps({"items": [{"id": "key" + chr(39) + "1"}, {"id": "key2"}]}))'
+    else
+      python3 -c 'import json; print(json.dumps({"items": [{"id": "key" + chr(39) + "1"}]}))'
+    fi ;;
   'keys rotate')
     if [ "$CALLER_CASE" = no-credential ]; then echo '{"token":"","secret":null}';
     elif [ "$CALLER_CASE" = unchanged-credential ]; then echo '{"token":"fixture-original-credential"}';
@@ -137,7 +145,7 @@ except subprocess.TimeoutExpired:
 sys.exit(result)
 PYTHON
 }
-for scenario in refuse false-ack stale no-effect no-credential unchanged-credential revoke-no-effect exited success stubborn; do
+for scenario in refuse false-ack stale no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null delete-still-listed exited success stubborn; do
   export CALLER_CASE=$scenario CALLER_STATE="$WORK/$scenario.applied"
   if run_driver >"$WORK/$scenario.log" 2>&1; then
     [[ "$scenario" = success || "$scenario" = stubborn ]] || { cat "$WORK/$scenario.log"; echo "$scenario passed unexpectedly" >&2; exit 1; }
@@ -156,8 +164,14 @@ for scenario in refuse false-ack stale no-effect no-credential unchanged-credent
       [ ! -f "$CALLER_STATE.revoked" ] || { echo 'rotation failure reached revoke' >&2; exit 1; } ;;
     revoke-no-effect)
       grep -q 'FAIL: keys revoke: key is not revoked' "$WORK/$scenario.log" ;;
+    no-token)
+      grep -q 'keys create returned no signed token' "$WORK/$scenario.log" ;;
+    no-pools-null)
+      grep -q 'FAIL: keys create --no-pools produced allowed_pools=null' "$WORK/$scenario.log" ;;
+    delete-still-listed)
+      grep -q 'FAIL: deleted key still appears in the list' "$WORK/$scenario.log" ;;
   esac
-  if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != exited ]]; then
+  if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != no-token && "$scenario" != no-pools-null && "$scenario" != delete-still-listed && "$scenario" != exited ]]; then
     [ -f "$CALLER_STATE.invoked" ] || { cat "$WORK/$scenario.log"; echo 'apply was never exercised' >&2; exit 1; }
   else
     [ ! -f "$CALLER_STATE.invoked" ] || { echo "$scenario unexpectedly reached apply" >&2; exit 1; }

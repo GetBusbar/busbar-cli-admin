@@ -148,8 +148,8 @@ fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json
 }
 
 /// Exercise every advertised JSON type (including nullable alternatives) against the real
-/// response deserializer. Each object probe varies one field at a time to avoid a Cartesian product.
-fn schema_probes(
+/// response deserializer. Each object probe varies or omits one field at a time to avoid a Cartesian product.
+pub(super) fn schema_probes(
     spec: &serde_json::Value,
     schema: &serde_json::Value,
     depth: usize,
@@ -237,7 +237,19 @@ fn schema_probes(
                 })
                 .collect();
             let mut values = vec![Value::Object(base.clone())];
+            let required: BTreeSet<_> = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
             for (name, probes) in fields {
+                if !required.contains(name.as_str()) {
+                    let mut object = base.clone();
+                    object.remove(name);
+                    values.push(Value::Object(object));
+                }
                 for probe in probes {
                     let mut object = base.clone();
                     object.insert(name.clone(), probe);
@@ -345,6 +357,23 @@ fn info_shapes_match_the_spec() {
     );
 }
 
+pub(super) fn assert_create_key_request_matches(spec: &serde_json::Value) {
+    assert_request_matches(
+        spec,
+        "CreateKeyReq",
+        &CreateKeyReq {
+            name: "svc",
+            allowed_pools: Some(&["pool-a".to_string()]),
+            group: Some("g"),
+            parent: Some("p"),
+            expires_in: Some("7d"),
+            expires_at: Some(0),
+            labels: [("k", "v")].into_iter().collect(),
+            issue_aws_credential: true,
+        },
+    );
+}
+
 #[test]
 fn key_shapes_match_the_spec() {
     let spec = spec();
@@ -357,20 +386,7 @@ fn key_shapes_match_the_spec() {
             next_cursor: None,
         },
     );
-    assert_request_matches(
-        spec,
-        "CreateKeyReq",
-        &CreateKeyReq {
-            name: "svc",
-            allowed_pools: Some(&[]),
-            group: Some("g"),
-            parent: Some("p"),
-            expires_in: Some("7d"),
-            expires_at: Some(0),
-            labels: [("k", "v")].into_iter().collect(),
-            issue_aws_credential: true,
-        },
-    );
+    assert_create_key_request_matches(spec);
     assert_matches(
         spec,
         "CreatedKeyView",

@@ -192,3 +192,57 @@ fn plugin_readback_preserves_archive_identity_without_inventing_it() {
     assert_eq!(wire["archive_sha256"], digest);
     assert_eq!(wire["schema_state"], "absent");
 }
+
+#[test]
+fn response_probes_omit_each_optional_property_individually() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "required": {"type": "string"},
+            "first": {"type": "string"},
+            "second": {"type": "string"}
+        },
+        "required": ["required"]
+    });
+    let probes = super::spec_contract_tests::schema_probes(&serde_json::json!({}), &schema, 0);
+    assert!(probes.iter().any(|v| v.get("first").is_none()));
+    assert!(probes.iter().any(|v| v.get("second").is_none()));
+    assert!(probes.iter().all(|v| v.get("required").is_some()));
+    assert!(probes.iter().all(|v| v.as_object().unwrap().len() >= 2));
+    // One base, one value per property, and one omission per optional property.
+    assert_eq!(probes.len(), 6);
+
+    #[derive(serde::Deserialize)]
+    struct RequiredClientField {
+        #[serde(rename = "first")]
+        _first: String,
+    }
+    assert!(probes
+        .into_iter()
+        .any(|v| serde_json::from_value::<RequiredClientField>(v).is_err()));
+}
+
+#[test]
+fn create_request_contract_checks_allowed_pool_item_types() {
+    let mut document = serde_json::json!({"components": {"schemas": {"CreateKeyReq": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "allowed_pools": {"type": "array", "items": {"type": "string"}},
+            "group": {"type": "string"},
+            "parent": {"type": "string"},
+            "expires_in": {"type": "string"},
+            "expires_at": {"type": "integer"},
+            "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+            "issue_aws_credential": {"type": "boolean"}
+        },
+        "required": ["name"]
+    }}}});
+    super::spec_contract_tests::assert_create_key_request_matches(&document);
+    document["components"]["schemas"]["CreateKeyReq"]["properties"]["allowed_pools"]["items"] =
+        serde_json::json!({"type": "integer"});
+    assert!(std::panic::catch_unwind(|| {
+        super::spec_contract_tests::assert_create_key_request_matches(&document);
+    })
+    .is_err());
+}

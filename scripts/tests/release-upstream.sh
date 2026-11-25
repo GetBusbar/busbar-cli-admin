@@ -31,7 +31,7 @@ set -euo pipefail
 [ "$1" != -C ] || shift 2
 printf 'git %s\n' "$*" >> "$RELEASE_CALLS"
 case "$1" in
-  diff) exit 1 ;;
+  diff) [ "${2:-}" = --cached ] && exit 0; exit 1 ;;
   tag) echo v0.2.3 ;;
 esac
 SH
@@ -41,6 +41,10 @@ set -euo pipefail
 printf 'cargo %s\n' "$*" >> "$RELEASE_CALLS"
 case "$*" in
   'test --locked spec_contract -- --nocapture') exec "$REAL_CARGO" "$@" ;;
+  'build --release --locked --bin '* )
+    [ "$RELEASE_CASE" = integration-refusal ] || exit 28
+    printf '{"reason":"compiler-artifact","target":{"name":"%s","kind":["bin"]},"executable":"/fixture/%s"}\n' "$5" "$5"
+    ;;
   *) [ "$RELEASE_CASE" = integration-refusal ] || exit 28 ;;
 esac
 SH

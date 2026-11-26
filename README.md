@@ -24,11 +24,14 @@ cargo install --path .
 Prebuilt binaries and Homebrew updates are published through the internal release pipeline.
 GitHub is a public source mirror; it runs no release workflow.
 
-Run `scripts/release-upstream.sh` in an exclusively owned release checkout. Throughout the
-run, keep its qualification inputs (including the paired core), index, HEAD/branch, and release
-tags unchanged by other writers, including other worktrees and Git hooks. The script checks for
-unrelated staged changes and preexisting manifest/lockfile edits, but those checks do not lock
-out other Git commands. Publication uses fixed commit and tag object IDs.
+Run `scripts/release-upstream.sh` in a dedicated, clean, exclusively owned release checkout.
+Only the refreshed `openapi.json` and `.busbar-core` may have tracked changes; untracked files
+must be absent outside the root `target/` build-output directory, which remains ignored.
+Throughout the run, keep its qualification inputs (including the paired core), index,
+HEAD/branch, and release tags unchanged by other writers, including other worktrees and Git
+hooks. The script checks for unrelated staged changes, other tracked edits, and untracked
+inputs outside `target/`, but those checks do not lock out other Git commands. Publication uses
+fixed commit and tag object IDs.
 
 ## Configuration
 

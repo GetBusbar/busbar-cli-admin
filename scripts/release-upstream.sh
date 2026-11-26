@@ -18,8 +18,12 @@ ROOT=$(pwd)
 git -C "$ROOT" diff --cached --quiet -- . ':!openapi.json' ':!.busbar-core' || {
   echo "unrelated staged changes must be unstaged before releasing" >&2; exit 1;
 }
-git -C "$ROOT" diff --quiet -- Cargo.toml Cargo.lock || {
-  echo "manifest/lockfile changes must be committed or otherwise preserved before releasing" >&2; exit 1;
+git -C "$ROOT" diff --quiet -- . ':!openapi.json' ':!.busbar-core' || {
+  echo "tracked changes must be committed or otherwise preserved before releasing" >&2; exit 1;
+}
+untracked_inputs=$(git -C "$ROOT" ls-files --others --exclude=/target/)
+[ -z "$untracked_inputs" ] || {
+  echo "untracked inputs outside /target/ must be preserved outside the release checkout before releasing" >&2; exit 1;
 }
 candidate_commit=$(git -C "$ROOT" rev-parse HEAD)
 fresh_dir=$(mktemp -d)

@@ -22,7 +22,7 @@ cat > "$WORK/bin/git" <<'EOF'
 [ "$1" != -C ] || shift 2
 printf '%s\n' "$*" >> "$RETRY_WORK/calls"
 case "$1" in
-  diff) exit 0 ;;
+  diff|ls-files) exit 0 ;;
   log) echo 'release: v0.2.4 — refresh openapi.json to busbar v1.6.0' ;;
   rev-parse)
     case "$2" in

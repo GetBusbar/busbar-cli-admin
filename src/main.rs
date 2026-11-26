@@ -1006,7 +1006,7 @@ impl<'a> SecretSink<'a> {
         lock_name.push(name);
         lock_name.push(".busbar-lock");
         let (mut lock_file, lock) = directory.create(Path::new(&lock_name)).with_context(|| format!(
-            "locking --output-secret-to {} via {}; another writer or stale lock may exist (remove the lock only after confirming its recorded PID is not running)",
+            "locking --output-secret-to {} via {}; another writer or stale lock may exist (stop all writers and prevent restarts before removing a stale lock; the recorded PID is only a clue)",
             path.display(), directory.path.join(&lock_name).display()))?;
         let pid = std::process::id();
         writeln!(lock_file, "{pid}").context("recording credential writer")?;
@@ -1345,23 +1345,33 @@ fn write_rotated(
 
 fn cmd_keys_revoke(c: &Client, id: &str, json: bool) -> Result<()> {
     let v = c.revoke_key(id)?;
-    if json {
-        return print_json(&v);
-    }
-    human_println!(
-        "revoked key {} (denylisted; the record remains for audit)",
-        v.revoked
-    );
-    Ok(())
+    let output = (|| -> Result<()> {
+        if json {
+            return print_json(&v);
+        }
+        human_println!(
+            "revoked key {} (denylisted; the record remains for audit)",
+            v.revoked
+        );
+        Ok(())
+    })();
+    output.context(
+        "the gateway acknowledged key revocation, but summary output failed; inspect gateway state before retrying",
+    )
 }
 
 fn cmd_keys_delete(c: &Client, id: &str, json: bool) -> Result<()> {
     c.delete_key(id)?;
-    if json {
-        return print_json(&serde_json::json!({"deleted": id}));
-    }
-    human_println!("deleted key {id} (revoked and tombstoned)");
-    Ok(())
+    let output = (|| -> Result<()> {
+        if json {
+            return print_json(&serde_json::json!({"deleted": id}));
+        }
+        human_println!("deleted key {id} (revoked and tombstoned)");
+        Ok(())
+    })();
+    output.context(
+        "the gateway acknowledged key deletion, but summary output failed; inspect gateway state before retrying",
+    )
 }
 
 fn cmd_plugins_list(c: &Client, plugin_type: &str, json: bool) -> Result<()> {
@@ -1418,20 +1428,25 @@ fn cmd_plugins_install(
     json: bool,
 ) -> Result<()> {
     let installed = c.install_plugin(plugin_body(tarball, file)?)?;
-    if json {
-        return print_json(&installed);
-    }
-    human_println!(
-        "installed {} (plugin {} v{}, trust: {})",
-        installed.file,
-        installed.name,
-        installed.version.as_deref().unwrap_or("?"),
-        installed.trust,
-    );
-    if !installed.note.is_empty() {
-        human_println!("note: {}", installed.note);
-    }
-    Ok(())
+    let output = (|| -> Result<()> {
+        if json {
+            return print_json(&installed);
+        }
+        human_println!(
+            "installed {} (plugin {} v{}, trust: {})",
+            installed.file,
+            installed.name,
+            installed.version.as_deref().unwrap_or("?"),
+            installed.trust,
+        );
+        if !installed.note.is_empty() {
+            human_println!("note: {}", installed.note);
+        }
+        Ok(())
+    })();
+    output.context(
+        "the gateway acknowledged plugin installation, but summary output failed; inspect gateway state before retrying",
+    )
 }
 
 fn cmd_plugins_inspect(
@@ -1472,18 +1487,23 @@ fn cmd_plugins_inspect(
 
 fn cmd_plugins_reload(c: &Client, json: bool) -> Result<()> {
     let v = c.reload_plugins()?;
-    if json {
-        return print_json(&v);
-    }
-    if v.plugins.is_empty() {
-        human_println!("no dynamic-library plugins in the plugins directory");
-    } else {
-        print_plugin_rows(&v.plugins)?;
-    }
-    if !v.note.is_empty() {
-        human_println!("note: {}", v.note);
-    }
-    Ok(())
+    let output = (|| -> Result<()> {
+        if json {
+            return print_json(&v);
+        }
+        if v.plugins.is_empty() {
+            human_println!("no dynamic-library plugins in the plugins directory");
+        } else {
+            print_plugin_rows(&v.plugins)?;
+        }
+        if !v.note.is_empty() {
+            human_println!("note: {}", v.note);
+        }
+        Ok(())
+    })();
+    output.context(
+        "the gateway acknowledged plugin reload, but summary output failed; inspect gateway state before retrying",
+    )
 }
 
 fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {

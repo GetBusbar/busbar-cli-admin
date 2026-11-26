@@ -33,8 +33,9 @@ printf 'git %s\n' "$*" >> "$RELEASE_CALLS"
 case "$1" in
   diff)
     [ "${2:-}" = --cached ] && exit 0
-    [ "$*" = 'diff --quiet -- Cargo.toml Cargo.lock' ] && exit 0
+    [ "$*" = 'diff --quiet -- . :!openapi.json :!.busbar-core' ] && exit 0
     exit 1 ;;
+  ls-files) exit 0 ;;
   rev-parse) [ "${2:-}" != HEAD ] || echo 1111111111111111111111111111111111111111 ;;
   tag) echo v0.2.3 ;;
 esac

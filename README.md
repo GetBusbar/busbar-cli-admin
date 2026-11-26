@@ -24,6 +24,12 @@ cargo install --path .
 Prebuilt binaries and Homebrew updates are published through the internal release pipeline.
 GitHub is a public source mirror; it runs no release workflow.
 
+Run `scripts/release-upstream.sh` in an exclusively owned release checkout. Throughout the
+run, keep its qualification inputs (including the paired core), index, HEAD/branch, and release
+tags unchanged by other writers, including other worktrees and Git hooks. The script checks for
+unrelated staged changes and preexisting manifest/lockfile edits, but those checks do not lock
+out other Git commands. Publication uses fixed commit and tag object IDs.
+
 ## Configuration
 
 The endpoint and token have environment-variable fallbacks. An explicit flag takes precedence
@@ -34,7 +40,7 @@ over the corresponding environment variable.
 | `--endpoint`    | `BUSBAR_ENDPOINT`     | Gateway base URL, e.g. `http://localhost:8081`                 |
 | `--token`       | `BUSBAR_ADMIN_TOKEN`  | Admin token (sent as `x-admin-token` and `Authorization: Bearer`) |
 | `--token-file` | —                     | Read the admin token from a file (keeps it out of `ps` and shell history; `--token` on argv prints a warning) |
-| `--output-secret-to` | —               | `keys create` / `keys rotate`: write the minted credential (full JSON view, mode 0600) to this file or `/dev/fd/N` instead of stdout |
+| `--output-secret-to` | —               | `keys create` / `keys rotate`: write the minted credential (full JSON view, mode 0600 on Unix) to this file or `/dev/fd/N` instead of stdout |
 | `--insecure`    | —                     | Skip TLS certificate verification (**dev only**)               |
 | `--ca-cert`     | —                     | Trust a private admin CA (PEM file)                            |
 | `--client-cert` | —                     | Client certificate (PEM) for mTLS (with `--client-key`)        |
@@ -155,13 +161,29 @@ busbar-admin turns the common failure modes into actionable messages:
 ## Credential handling and limits
 
 `--output-secret-to` is prepared before minting or rotating a key. Regular files are
-replaced atomically with a new private file, so existing readers cannot see the new
-credential. Symlinks and nonregular paths are refused; inherited `/dev/fd/N` sinks
-remain supported. A sibling `.NAME.busbar-lock` prevents simultaneous writers. If a
-process is killed, remove that lock only after confirming its recorded PID is no
-longer writing. A crash can also leave a private `.busbar-secret-PID-N` staging file.
-Output errors retain that private recovery file and report its location; failed writes
-can leave it incomplete, so verify it before using the credential.
+replaced atomically, so readers holding the previous file open retain its old contents.
+On Unix, the CLI requests mode `0600` for the replacement file and lock. Other platforms
+inherit host access controls: use a directory restricted to the intended credential readers.
+Symlinks and nonregular final paths are refused; inherited `/dev/fd/N` sinks remain supported
+with their existing access settings. If an inherited sink shares stdout, the CLI omits the
+separate summary. If it shares stderr, optional warnings are suppressed so successful output
+remains one credential JSON document. Identity comparison uses device/inode pairs; distinct
+device nodes feeding the same terminal cannot always be recognized as shared.
+
+Unix file operations are relative to the directory opened before the gateway request, so
+retargeting a parent symlink or renaming the directory does not redirect publication or cleanup.
+Search-only directory handles are used where available; other platforms and older kernels may
+also require directory read permission. On non-Unix platforms, the parent is resolved once and
+the resolved directory and its ancestors must stay in place throughout the command.
+
+A sibling `.NAME.busbar-lock` prevents simultaneous writers. Filenames beginning with
+`.busbar-secret-`, or beginning with `.` and ending in `.busbar-lock`, are reserved, including
+ASCII case variants. Windows final names must also avoid trailing dots/spaces, colons, separators
+and reserved DOS device names. To remove a leftover lock, stop all writers that could use it and
+prevent them from restarting until removal is complete; a recorded PID is only a clue.
+A crash can leave a `.busbar-secret-PID-N` staging file. Output errors retain the recovery file
+and report its location, or its original directory identity if that directory moved. Failed
+writes can leave it incomplete, so verify it before using the credential.
 
 Responses and config inputs are limited to 32 MiB, plugin tarballs to 128 MiB,
 PEM inputs to 1 MiB each, and token files to 64 KiB. Endpoints must be HTTP(S)
@@ -175,8 +197,8 @@ and TLS library internals manage their own copies.
 The key mint/rotate and admin response surfaces existed in core 1.5.5. The CLI now
 bounds hostile or mistaken inputs, treats key IDs as literal URL segments, withholds
 error bodies that might echo credentials, and escapes terminal controls. Credential
-files are prepared before a mutation and replaced privately, preventing the old
-open-after-rotation failure and disclosure through an existing public file. Valid
+files are prepared before a mutation and replaced atomically with Unix mode `0600`, preventing
+the old open-after-rotation failure. Other platforms require restrictive host permissions. Valid
 credential values and successful command behavior are preserved.
 
 `config apply` also reports the newer `reload_to_apply` plane list when supplied by

@@ -112,9 +112,10 @@ struct GlobalOpts {
     #[arg(long, global = true, value_name = "PATH")]
     token_file: Option<std::path::PathBuf>,
 
-    /// Write a minted or rotated credential (keys create / keys rotate) to this file (mode 0600)
+    /// Write a minted or rotated credential (keys create / keys rotate) to this file (mode 0600 on Unix)
     /// instead of stdout, as the full JSON view. `/dev/fd/N` writes to an inherited descriptor.
-    /// The human summary then shows where the credential went; `--json` omits the credential fields.
+    /// The summary shows its location; `--json` omits credentials. Shared inherited stdout suppresses
+    /// the summary, and shared inherited stderr suppresses optional success warnings.
     #[arg(long, global = true, value_name = "PATH")]
     output_secret_to: Option<std::path::PathBuf>,
 
@@ -329,18 +330,27 @@ fn run() -> Result<()> {
     // Check credential output handles before token files or the HTTP client can
     // allocate a descriptor whose inherited number was closed.
     #[cfg(unix)]
-    if let (Command::Keys(KeysCmd::Create(_) | KeysCmd::Rotate { .. }), Some(path)) =
-        (&cli.command, cli.global.output_secret_to.as_deref())
-    {
-        inherited_secret_fd(path)?;
-    }
+    let captured_inherited = match (&cli.command, cli.global.output_secret_to.as_deref()) {
+        (Command::Keys(KeysCmd::Create(_) | KeysCmd::Rotate { .. }), Some(path))
+            if inherited_secret_fd(path)?.is_some() =>
+        {
+            Some(duplicate_secret_fd(path)?)
+        }
+        _ => None,
+    };
+    #[cfg(unix)]
+    let suppress_token_warning = captured_inherited
+        .as_ref()
+        .is_some_and(|f| shares_standard_fd(f, 2));
+    #[cfg(not(unix))]
+    let suppress_token_warning = false;
     let g = &mut cli.global;
 
     let endpoint = g.endpoint.as_deref().context(
         "no endpoint: pass --endpoint or set BUSBAR_ENDPOINT (e.g. http://localhost:8081)",
     )?;
     let (token, from_argv) = resolve_token(g.token.take(), token_source, g.token_file.as_deref())?;
-    if from_argv {
+    if from_argv && !suppress_token_warning {
         writeln!(&mut std::io::stderr().lock(), "{ARGV_TOKEN_WARNING}")?;
     }
     let secret_to = g.output_secret_to.as_deref();
@@ -572,6 +582,14 @@ fn cmd_keys_create(
     json: bool,
     secret_to: Option<&Path>,
 ) -> Result<()> {
+    let mut sink = secret_to.map(SecretSink::open).transpose()?;
+    let mut discard = std::io::sink();
+    let mut stderr = std::io::stderr().lock();
+    let warnings: &mut dyn Write = if sink.as_ref().is_some_and(|s| s.shares_stderr) {
+        &mut discard
+    } else {
+        &mut stderr
+    };
     let req = CreateKeyReq {
         name: &a.name,
         allowed_pools: resolve_allowed_pools(a.no_pools, &a.allowed_pools),
@@ -579,10 +597,9 @@ fn cmd_keys_create(
         parent: a.parent.as_deref(),
         expires_in: a.expires_in.as_deref(),
         expires_at: a.expires_at,
-        labels: parse_labels(&a.labels, &mut std::io::stderr().lock())?,
+        labels: parse_labels(&a.labels, warnings)?,
         issue_aws_credential: a.issue_aws_credential,
     };
-    let mut sink = secret_to.map(SecretSink::open).transpose()?;
     let created = c.create_key(&req)?;
     render_created(&created, json, sink.as_mut(), &mut std::io::stdout().lock())
 }
@@ -597,11 +614,156 @@ inspect gateway state before retrying; do not retry blindly";
 const SECRET_FIELDS: [&str; 3] = ["token", "aws_secret_access_key", "secret"];
 
 /// A private destination prepared before a once-only credential is minted.
-struct SinkLock(std::path::PathBuf);
+#[derive(Clone)]
+struct SinkDirectory {
+    #[cfg(unix)]
+    file: std::sync::Arc<std::fs::File>,
+    path: std::path::PathBuf,
+}
 
+impl SinkDirectory {
+    fn open(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use nix::fcntl::OFlag;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let flags = OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let search = OFlag::O_PATH.bits();
+            #[cfg(any(
+                target_vendor = "apple",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "illumos",
+                target_os = "solaris",
+                target_os = "fuchsia",
+                target_os = "emscripten",
+                target_os = "aix"
+            ))]
+            let search = OFlag::O_SEARCH.bits();
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_vendor = "apple",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "illumos",
+                target_os = "solaris",
+                target_os = "fuchsia",
+                target_os = "emscripten",
+                target_os = "aix"
+            )))]
+            let search = 0;
+            let open = |extra| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(flags.bits() | extra)
+                    .open(path)
+            };
+            let file = match open(search) {
+                Err(e) if search != 0 && e.raw_os_error() == Some(nix::libc::EINVAL) => open(0)?,
+                result => result?,
+            };
+            Ok(Self {
+                file: std::sync::Arc::new(file),
+                path: path.to_path_buf(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                path: path.canonicalize()?,
+            })
+        }
+    }
+
+    fn remove(&self, name: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd as _;
+            let _ = nix::unistd::unlinkat(
+                Some(self.file.as_raw_fd()),
+                name,
+                nix::unistd::UnlinkatFlags::NoRemoveDir,
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(self.path.join(name));
+        }
+    }
+
+    fn create(&self, name: &Path) -> Result<(std::fs::File, SinkLock)> {
+        #[cfg(unix)]
+        {
+            use nix::fcntl::{openat, OFlag};
+            use std::os::fd::AsRawFd as _;
+            // Allocate the owned destination before the raw source; no unsafe ownership conversion.
+            let target = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+            let raw = RawSecretFd(openat(
+                Some(self.file.as_raw_fd()),
+                name,
+                OFlag::O_WRONLY
+                    | OFlag::O_CREAT
+                    | OFlag::O_EXCL
+                    | OFlag::O_CLOEXEC
+                    | OFlag::O_NOFOLLOW,
+                nix::sys::stat::Mode::from_bits_truncate(0o600),
+            )?);
+            let entry = SinkLock {
+                directory: self.clone(),
+                name: Some(name.to_path_buf()),
+            };
+            duplicate_onto(raw.0, &target)?;
+            Ok((target, entry))
+        }
+        #[cfg(not(unix))]
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.path.join(name))?;
+            Ok((
+                file,
+                SinkLock {
+                    directory: self.clone(),
+                    name: Some(name.to_path_buf()),
+                },
+            ))
+        }
+    }
+}
+
+struct SinkLock {
+    directory: SinkDirectory,
+    name: Option<std::path::PathBuf>,
+}
 impl Drop for SinkLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Some(name) = &self.name {
+            self.directory.remove(name);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct RawSecretFd(std::os::fd::RawFd);
+#[cfg(unix)]
+impl Drop for RawSecretFd {
+    fn drop(&mut self) {
+        let _ = nix::unistd::close(self.0);
+    }
+}
+
+#[cfg(unix)]
+fn shares_standard_fd(file: &std::fs::File, standard: std::os::fd::RawFd) -> bool {
+    use std::os::fd::AsRawFd as _;
+    match (
+        nix::sys::stat::fstat(file.as_raw_fd()),
+        nix::sys::stat::fstat(standard),
+    ) {
+        (Ok(a), Ok(b)) => a.st_dev == b.st_dev && a.st_ino == b.st_ino,
+        _ => true,
     }
 }
 
@@ -630,11 +792,17 @@ fn inherited_secret_fd(path: &Path) -> Result<Option<std::os::fd::RawFd>> {
 
 #[cfg(unix)]
 fn duplicate_secret_fd(path: &Path) -> Result<std::fs::File> {
-    use std::os::fd::AsRawFd as _;
     // Validate before allocating the owned target, so a closed source cannot
     // accidentally become the /dev/null handle we just allocated.
     let source = inherited_secret_fd(path)?.context("invalid inherited secret descriptor")?;
     let file = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+    duplicate_onto(source, &file)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn duplicate_onto(source: std::os::fd::RawFd, file: &std::fs::File) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
     let target = file.as_raw_fd();
     anyhow::ensure!(source != target, "inherited secret descriptor is closed");
     // Replace a valid, exclusively owned descriptor. File continues to own the
@@ -669,7 +837,69 @@ fn duplicate_secret_fd(path: &Path) -> Result<std::fs::File> {
         )
         .context("protecting inherited secret descriptor")?;
     }
-    Ok(file)
+    Ok(())
+}
+
+fn secret_entry_exists(error: &anyhow::Error) -> bool {
+    #[cfg(unix)]
+    if error.downcast_ref::<nix::errno::Errno>() == Some(&nix::errno::Errno::EEXIST) {
+        return true;
+    }
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+}
+
+#[cfg(windows)]
+fn validate_windows_secret_name(name: &std::ffi::OsStr) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let units: Vec<u16> = name.encode_wide().collect();
+    anyhow::ensure!(
+        !units
+            .last()
+            .is_some_and(|u| *u == b'.' as u16 || *u == b' ' as u16)
+            && !units
+                .iter()
+                .any(|u| [b':' as u16, b'/' as u16, b'\\' as u16].contains(u)),
+        "--output-secret-to filename has an ambiguous Windows spelling"
+    );
+    let stem = units
+        .split(|u| *u == b'.' as u16)
+        .next()
+        .unwrap_or_default();
+    let ascii_eq = |text: &[u8]| {
+        stem.len() == text.len()
+            && stem
+                .iter()
+                .zip(text)
+                .all(|(a, b)| *a <= 127 && (*a as u8).eq_ignore_ascii_case(b))
+    };
+    let device = [
+        b"CON".as_slice(),
+        b"PRN",
+        b"AUX",
+        b"NUL",
+        b"CONIN$",
+        b"CONOUT$",
+    ]
+    .iter()
+    .any(|n| ascii_eq(n))
+        || (stem.len() == 4
+            && (stem[..3]
+                .iter()
+                .zip(b"COM")
+                .all(|(a, b)| *a <= 127 && (*a as u8).eq_ignore_ascii_case(b))
+                || stem[..3]
+                    .iter()
+                    .zip(b"LPT")
+                    .all(|(a, b)| *a <= 127 && (*a as u8).eq_ignore_ascii_case(b)))
+            && ((b'1' as u16..=b'9' as u16).contains(&stem[3])
+                || [0x00b9, 0x00b2, 0x00b3].contains(&stem[3])));
+    anyhow::ensure!(
+        !device,
+        "--output-secret-to filename is a reserved Windows device"
+    );
+    Ok(())
 }
 
 struct SecretSink<'a> {
@@ -677,6 +907,9 @@ struct SecretSink<'a> {
     file: std::fs::File,
     temporary: Option<std::path::PathBuf>,
     _lock: Option<SinkLock>,
+    directory: Option<SinkDirectory>,
+    shares_stdout: bool,
+    shares_stderr: bool,
 }
 
 impl<'a> SecretSink<'a> {
@@ -707,20 +940,20 @@ impl<'a> SecretSink<'a> {
                 .write(true)
                 .open(path)
                 .with_context(|| format!("opening --output-secret-to {}", path.display()))?;
+            #[cfg(unix)]
+            let (shares_stdout, shares_stderr) =
+                (shares_standard_fd(&file, 1), shares_standard_fd(&file, 2));
+            #[cfg(not(unix))]
+            let (shares_stdout, shares_stderr) = (false, false);
             return Ok(Self {
                 path,
                 file,
+                directory: None,
+                shares_stdout,
+                shares_stderr,
                 temporary: None,
                 _lock: None,
             });
-        }
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) => anyhow::ensure!(
-                metadata.is_file(),
-                "--output-secret-to must be a regular file or /dev/fd/N"
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).context("checking --output-secret-to"),
         }
         let parent = path
             .parent()
@@ -729,43 +962,76 @@ impl<'a> SecretSink<'a> {
         let name = path
             .file_name()
             .context("--output-secret-to requires a filename")?;
+        let bytes = name.as_encoded_bytes();
+        anyhow::ensure!(
+            !bytes
+                .get(..15)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b".busbar-secret-"))
+                && !(bytes.starts_with(b".")
+                    && bytes.len() >= 12
+                    && bytes[bytes.len() - 12..].eq_ignore_ascii_case(b".busbar-lock")),
+            "--output-secret-to filename uses a reserved internal namespace"
+        );
+        #[cfg(windows)]
+        validate_windows_secret_name(name)?;
+        let directory =
+            SinkDirectory::open(parent).context("opening credential output directory")?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd as _;
+            match nix::sys::stat::fstatat(
+                Some(directory.file.as_raw_fd()),
+                Path::new(name),
+                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+            ) {
+                Ok(stat) => anyhow::ensure!(
+                    (stat.st_mode & nix::sys::stat::SFlag::S_IFMT.bits())
+                        == nix::sys::stat::SFlag::S_IFREG.bits(),
+                    "--output-secret-to must be a regular file or /dev/fd/N"
+                ),
+                Err(nix::errno::Errno::ENOENT) => {}
+                Err(e) => return Err(e).context("checking --output-secret-to"),
+            }
+        }
+        #[cfg(not(unix))]
+        match std::fs::symlink_metadata(directory.path.join(name)) {
+            Ok(m) => anyhow::ensure!(
+                m.is_file(),
+                "--output-secret-to must be a regular file or /dev/fd/N"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("checking --output-secret-to"),
+        }
         let mut lock_name = std::ffi::OsString::from(".");
         lock_name.push(name);
         lock_name.push(".busbar-lock");
-        let lock_path = parent.join(lock_name);
-        let mut private_file = std::fs::OpenOptions::new();
-        private_file.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            private_file.mode(0o600);
-        }
-        let mut lock_file = private_file.open(&lock_path).with_context(|| {
-            format!(
-                "locking --output-secret-to {} via {}; another writer or stale lock may exist \
-                 (remove the lock only after confirming its recorded PID is not running)",
-                path.display(),
-                lock_path.display()
-            )
-        })?;
-        let lock = SinkLock(lock_path);
+        let (mut lock_file, lock) = directory.create(Path::new(&lock_name)).with_context(|| format!(
+            "locking --output-secret-to {} via {}; another writer or stale lock may exist (remove the lock only after confirming its recorded PID is not running)",
+            path.display(), directory.path.join(&lock_name).display()))?;
         let pid = std::process::id();
         writeln!(lock_file, "{pid}").context("recording credential writer")?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         const TEMP_FILE_ATTEMPTS: usize = 128;
         for _ in 0..TEMP_FILE_ATTEMPTS {
             let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let temporary = parent.join(format!(".busbar-secret-{pid}-{serial}"));
-            match private_file.open(&temporary) {
-                Ok(file) => {
-                    return Ok(Self {
+            let temporary = directory
+                .path
+                .join(format!(".busbar-secret-{pid}-{serial}"));
+            match directory.create(Path::new(temporary.file_name().expect("staging basename"))) {
+                Ok((file, mut entry)) => {
+                    let sink = Self {
                         path,
                         file,
                         temporary: Some(temporary),
                         _lock: Some(lock),
-                    })
+                        directory: Some(directory),
+                        shares_stdout: false,
+                        shares_stderr: false,
+                    };
+                    entry.name.take();
+                    return Ok(sink);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if secret_entry_exists(&e) => continue,
                 Err(e) => return Err(e).context("preparing --output-secret-to"),
             }
         }
@@ -787,32 +1053,60 @@ impl<'a> SecretSink<'a> {
             }
             if let Some(temporary) = &temporary {
                 self.file.sync_all().context("syncing credential output")?;
-                std::fs::rename(temporary, self.path).context("publishing --output-secret-to")?;
+                let directory = self.directory.as_ref().expect("regular sink directory");
                 #[cfg(unix)]
                 {
-                    let parent = self
-                        .path
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(Path::new("."));
-                    // Renaming publishes the credential. Sync its directory entry too,
-                    // where supported. A write/execute-only directory still permits
-                    // publication even when it cannot be opened for this durability step.
-                    if let Err(error) = std::fs::File::open(parent).and_then(|f| f.sync_all()) {
-                        let _ = write_terminal_line(
-                            &mut std::io::stderr().lock(),
-                            format_args!(
-                                "warning: credential published at {}. Could not sync the directory entry to disk: {error}",
-                                self.path.display()
-                            ),
-                        );
+                    use std::os::fd::AsRawFd as _;
+                    let fd = directory.file.as_raw_fd();
+                    nix::fcntl::renameat(
+                        Some(fd),
+                        Path::new(temporary.file_name().expect("staging basename")),
+                        Some(fd),
+                        Path::new(self.path.file_name().expect("output basename")),
+                    )
+                    .context("publishing --output-secret-to")?;
+                    let sync = (|| -> Result<()> {
+                        let target = std::fs::OpenOptions::new().read(true).open("/dev/null")?;
+                        let raw = RawSecretFd(nix::fcntl::openat(
+                            Some(fd),
+                            ".",
+                            nix::fcntl::OFlag::O_RDONLY
+                                | nix::fcntl::OFlag::O_DIRECTORY
+                                | nix::fcntl::OFlag::O_CLOEXEC,
+                            nix::sys::stat::Mode::empty(),
+                        )?);
+                        duplicate_onto(raw.0, &target)?;
+                        target.sync_all()?;
+                        Ok(())
+                    })();
+                    if let Err(error) = sync {
+                        if !self.shares_stderr {
+                            let _ = write_terminal_line(&mut std::io::stderr().lock(), format_args!("warning: credential published at {}. Could not sync the directory entry to disk: {error}", self.path.display()));
+                        }
                     }
                 }
+                #[cfg(not(unix))]
+                std::fs::rename(
+                    temporary,
+                    directory
+                        .path
+                        .join(self.path.file_name().expect("output basename")),
+                )
+                .context("publishing --output-secret-to")?;
             }
             Ok(())
         })();
         match temporary {
-            Some(path) => result.with_context(|| format!("credential output failed; private recovery file retained at {} (it may be incomplete)", path.display())),
+            Some(path) => result.with_context(|| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let identity = self.directory.as_ref().and_then(|d| d.file.metadata().ok()).map(|m| format!("device {}, inode {}", m.dev(), m.ino())).unwrap_or_else(|| "identity unavailable".into());
+                    format!("credential output failed; private recovery file retained as {:?} in the directory opened for {} ({identity}; its current pathname may differ if moved; it may be incomplete)", path.file_name().unwrap_or_default(), self.path.display())
+                }
+                #[cfg(not(unix))]
+                { format!("credential output failed; private recovery file retained at {} (it may be incomplete)", path.display()) }
+            }),
             None => result,
         }
     }
@@ -821,7 +1115,9 @@ impl<'a> SecretSink<'a> {
 impl Drop for SecretSink<'_> {
     fn drop(&mut self) {
         if let Some(temporary) = &self.temporary {
-            let _ = std::fs::remove_file(temporary);
+            if let Some(directory) = &self.directory {
+                directory.remove(Path::new(temporary.file_name().expect("staging basename")));
+            }
         }
     }
 }
@@ -897,7 +1193,11 @@ fn render_created(
     secret_to: Option<&mut SecretSink<'_>>,
     out: &mut dyn Write,
 ) -> Result<()> {
+    let shared = secret_to.as_ref().is_some_and(|s| s.shares_stdout);
     let saved = save_credential(created, secret_to)?;
+    if shared {
+        return Ok(());
+    }
     write_created(created, json, saved, out).map_err(|e| summary_failure(e, saved))
 }
 
@@ -994,7 +1294,11 @@ fn render_rotated(
     secret_to: Option<&mut SecretSink<'_>>,
     out: &mut dyn Write,
 ) -> Result<()> {
+    let shared = secret_to.as_ref().is_some_and(|s| s.shares_stdout);
     let saved = save_credential(rotated, secret_to)?;
+    if shared {
+        return Ok(());
+    }
     write_rotated(rotated, json, saved, out).map_err(|e| summary_failure(e, saved))
 }
 
@@ -1281,16 +1585,23 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
         );
     }
     if !json {
-        human_println!("config applied — now at version {}", resp.config_version);
-        if !resp.reload_to_apply.is_empty() {
-            human_println!(
-                "restart required to apply: {}",
-                CommaList(&resp.reload_to_apply)
-            );
-        }
-        if !resp.note.is_empty() {
-            human_println!("note: {}", resp.note);
-        }
+        let output = (|| -> Result<()> {
+            human_println!("config applied — now at version {}", resp.config_version);
+            if !resp.reload_to_apply.is_empty() {
+                human_println!(
+                    "restart required to apply: {}",
+                    CommaList(&resp.reload_to_apply)
+                );
+            }
+            if !resp.note.is_empty() {
+                human_println!("note: {}", resp.note);
+            }
+            Ok(())
+        })();
+        output.context(
+            "the gateway applied the config, but its response could not be written; \
+             inspect gateway state before re-applying",
+        )?;
     }
     Ok(())
 }

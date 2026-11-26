@@ -29,19 +29,47 @@ pub(crate) fn read_local(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let file =
         std::fs::File::open(path).with_context(|| format!("opening {label} {}", path.display()))?;
-    // Size the buffer from the file's length up front: `Take` hides the size hint `File` would
-    // give `read_to_end`, so without this the Vec doubles its way up, copying the contents on each
-    // growth and leaving the pre-growth copies (a token file, a client key) un-zeroized in freed
-    // heap. Capped at `limit + 1` (the most `take` can yield); a length-less file (a pipe,
-    // `/dev/fd/N`) just falls back to growth.
-    let mut bytes = Zeroizing::new(Vec::with_capacity(size_hint(&file, limit + 1)));
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {label}"))?;
+    let hint = size_hint(&file, limit + 1);
+    let bytes = read_bounded(file, limit + 1, hint).with_context(|| format!("reading {label}"))?;
     anyhow::ensure!(
         bytes.len() as u64 <= limit,
         "{label} exceeds its {limit}-byte limit"
     );
+    Ok(bytes)
+}
+
+/// Read at most `cap` bytes, wiping each old allocation before freeing it on growth.
+fn read_bounded(
+    reader: impl std::io::Read,
+    cap: u64,
+    hint: usize,
+) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let mut reader = reader.take(cap);
+    let cap = usize::try_from(cap).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "read limit exceeds address space",
+        )
+    })?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(hint.min(cap)));
+    let mut chunk = Zeroizing::new([0u8; 8192]);
+    loop {
+        let n = match reader.read(&mut chunk[..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let required = bytes.len() + n;
+        if required > bytes.capacity() {
+            let capacity = bytes.capacity().saturating_mul(2).min(cap).max(required);
+            let mut replacement = Zeroizing::new(Vec::with_capacity(capacity));
+            replacement.extend_from_slice(&bytes);
+            // Both copies are guarded; assignment wipes and frees the old allocation.
+            bytes = replacement;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
     Ok(bytes)
 }
 
@@ -329,7 +357,7 @@ impl Client {
             if let Some(message) = Self::committed_mutation(resp, method, rel) {
                 return Err(anyhow!(message));
             }
-            return Err(anyhow!("gateway returned {status}; response body withheld because it may contain credentials"));
+            return Err(anyhow!("gateway returned {status}; response body withheld because it may contain credentials; mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly"));
         }
         let msg = match status {
             StatusCode::UNAUTHORIZED => format!("admin token rejected ({status})"),
@@ -480,13 +508,8 @@ impl Client {
         const LIMIT: u64 = 32 * 1024 * 1024;
         let length = resp.content_length().unwrap_or(0);
         anyhow::ensure!(length <= LIMIT, "gateway response exceeds the 32 MiB limit");
-        // Reserve the advertised length (already capped at LIMIT above) so an honest response
-        // lands in one allocation: no doubling copies, and no un-zeroized pre-growth copies of a
-        // credential-bearing body left in freed heap. A chunked response falls back to growth.
-        let hint = length.try_into().unwrap_or(0);
-        let mut body = Zeroizing::new(Vec::with_capacity(hint));
-        resp.take(LIMIT + 1)
-            .read_to_end(&mut body)
+        let hint = usize::try_from(length).unwrap_or(0);
+        let body = read_bounded(resp, LIMIT + 1, hint)
             .map_err(|e| anyhow!("reading the gateway response body failed ({})", e.kind()))?;
         anyhow::ensure!(
             body.len() as u64 <= LIMIT,

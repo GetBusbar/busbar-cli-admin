@@ -15,6 +15,8 @@ variables:
   GIT_DEPTH: "1"
 
 rust-check:
+  variables:
+    BUSBAR_JOB_SIZE: M # native compile job: honest host RAM admission charge
   before_script:
     # The host rustup installs rust-toolchain.toml's pin; the registry stays in the build dir (removed after the job).
     - export CARGO_HOME=$CI_PROJECT_DIR/.cargo-home

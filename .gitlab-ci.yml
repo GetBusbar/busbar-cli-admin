@@ -7,18 +7,18 @@ workflow:
 stages: [check]
 
 default:
-  tags: [arm]
+  tags: [native] # ordinary fmt, build, lint, tests: class native (Mac host), run once
   interruptible: true
   retry: { max: 2, when: [runner_system_failure, stuck_or_timeout_failure, scheduler_failure] }
 
 variables:
   GIT_DEPTH: "1"
-  BUSBAR_JOB_SIZE: L
 
 rust-check:
   before_script:
-    # /opt/rustup is read-only on the runner VMs: keep toolchain and registry in the workspace.
-    - export RUSTUP_HOME=$CI_PROJECT_DIR/.rustup CARGO_HOME=$CI_PROJECT_DIR/.cargo-home
+    # The host rustup installs rust-toolchain.toml's pin; the registry stays in the build dir (removed after the job).
+    - export CARGO_HOME=$CI_PROJECT_DIR/.cargo-home
+    - rustup toolchain install --profile minimal --component clippy --component rustfmt
   stage: check
   script:
     - rustc --version

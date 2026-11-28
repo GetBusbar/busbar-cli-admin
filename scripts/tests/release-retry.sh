@@ -22,14 +22,14 @@ cat > "$WORK/bin/git" <<'EOF'
 [ "$1" != -C ] || shift 2
 printf '%s\n' "$*" >> "$RETRY_WORK/calls"
 case "$1" in
-  diff) exit 0 ;;
+  diff|ls-files) exit 0 ;;
   log) echo 'release: v0.2.4 — refresh openapi.json to busbar v1.6.0' ;;
   rev-parse)
-    [ "${RETRY_CASE:-}" = mismatch ] || exit 1
     case "$2" in
-      -q) exit 0 ;;
-      HEAD) echo head-revision ;;
-      *) echo other-revision ;;
+      -q) [ "${RETRY_CASE:-}" = mismatch ] ;;
+      HEAD|refs/tags/v0.2.4) echo 1111111111111111111111111111111111111111 ;;
+      'refs/tags/v0.2.4^{commit}') echo 2222222222222222222222222222222222222222 ;;
+      *) exit 2 ;;
     esac ;;
   tag|push) exit 0 ;;
   *) exit 2 ;;
@@ -43,8 +43,8 @@ chmod +x "$WORK/bin/gh" "$WORK/bin/git"
 export PATH="$WORK/bin:$PATH"
 (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core")
 grep -qx 'qualified' "$WORK/calls"
-grep -qx 'tag v0.2.4' "$WORK/calls"
-grep -qx 'push --atomic origin HEAD:main refs/tags/v0.2.4' "$WORK/calls"
+grep -qx 'tag v0.2.4 1111111111111111111111111111111111111111' "$WORK/calls"
+grep -qx 'push --atomic origin 1111111111111111111111111111111111111111:refs/heads/main 1111111111111111111111111111111111111111:refs/tags/v0.2.4' "$WORK/calls"
 # An existing tag at a different revision is refused before anything is pushed.
 : > "$WORK/calls"
 if (cd "$WORK/client" && RETRY_CASE=mismatch bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/mismatch.log" 2>&1; then

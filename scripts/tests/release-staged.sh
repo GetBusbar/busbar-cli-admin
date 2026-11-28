@@ -56,6 +56,7 @@ fi
 grep -q 'unrelated staged changes' "$WORK/refusal.log"
 [ ! -e "$WORK/calls" ]
 git -C "$WORK/client" reset -q -- unrelated
+mv "$WORK/client/unrelated" "$WORK/unrelated"
 (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core")
 grep -qx qualified "$WORK/calls"
 grep -qx pushed "$WORK/calls"

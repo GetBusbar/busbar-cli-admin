@@ -849,16 +849,17 @@ fn sink_directory_refuses_names_that_leave_the_directory() {
         "sub/escape.json",
         "/abs-escape.json",
         "..",
+        ".",
+        "",
     ] {
-        assert!(
-            directory.create(Path::new(name)).is_err(),
-            "{name} must be refused"
-        );
+        assert!(EntryName::new(name).is_err(), "{name} must be refused");
     }
     assert!(!base.join("escape.json").exists());
-    directory.remove(Path::new("../victim.json"));
+    assert!(EntryName::new("../victim.json").is_err());
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
-    let (_file, lock) = directory.create(Path::new("inside.json")).unwrap();
+    let entry = EntryName::new("inside.json").unwrap();
+    assert_eq!(entry.as_path(), Path::new("inside.json"));
+    let (_file, lock) = directory.create(&entry).unwrap();
     assert!(inner.join("inside.json").exists());
     drop(lock);
     std::fs::remove_dir_all(&base).unwrap();

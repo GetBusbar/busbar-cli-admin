@@ -613,16 +613,29 @@ inspect gateway state before retrying; do not retry blindly";
 /// The JSON object names that carry a once-shown credential in a mint or rotate view.
 const SECRET_FIELDS: [&str; 3] = ["token", "aws_secret_access_key", "secret"];
 
-/// Names handed to `SinkDirectory` must be a single plain path component: no separators,
-/// no `..`, no root, so every entry stays inside the directory the sink was opened on.
-fn single_component(name: &Path) -> Result<&Path> {
-    let mut parts = name.components();
-    match (parts.next(), parts.next()) {
-        (Some(std::path::Component::Normal(only)), None) if Path::new(only) == name => Ok(name),
-        _ => anyhow::bail!(
+/// One entry of a `SinkDirectory`: a single plain path component (no separators, no `..`, no
+/// root). It is the only name form `SinkDirectory` accepts, so every entry it creates, renames
+/// or removes stays inside the directory the sink was opened on.
+#[derive(Clone, Debug, PartialEq)]
+struct EntryName(std::ffi::OsString);
+
+impl EntryName {
+    fn new(name: impl AsRef<std::ffi::OsStr>) -> Result<Self> {
+        let name = name.as_ref();
+        // Checked on the raw bytes, before the name is ever treated as a path: a separator
+        // (or, on Windows, a drive or stream colon), `.`, `..` or an empty name is refused.
+        let bytes = name.as_encoded_bytes();
+        let separator = |b: &u8| *b == b'/' || (cfg!(windows) && (*b == b'\\' || *b == b':'));
+        anyhow::ensure!(
+            !bytes.is_empty() && bytes != b"." && bytes != b".." && !bytes.iter().any(separator),
             "refusing {}: not a plain file name inside the credential output directory",
-            name.display()
-        ),
+            name.to_string_lossy()
+        );
+        Ok(Self(name.to_os_string()))
+    }
+
+    fn as_path(&self) -> &Path {
+        self.0.as_ref()
     }
 }
 
@@ -690,10 +703,8 @@ impl SinkDirectory {
         }
     }
 
-    fn remove(&self, name: &Path) {
-        let Ok(name) = single_component(name) else {
-            return;
-        };
+    fn remove(&self, name: &EntryName) {
+        let name = name.as_path();
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd as _;
@@ -709,8 +720,8 @@ impl SinkDirectory {
         }
     }
 
-    fn create(&self, name: &Path) -> Result<(std::fs::File, SinkLock)> {
-        let name = single_component(name)?;
+    fn create(&self, entry: &EntryName) -> Result<(std::fs::File, SinkLock)> {
+        let name = entry.as_path();
         #[cfg(unix)]
         {
             use nix::fcntl::{openat, OFlag};
@@ -729,7 +740,7 @@ impl SinkDirectory {
             )?);
             let entry = SinkLock {
                 directory: self.clone(),
-                name: Some(name.to_path_buf()),
+                name: Some(entry.clone()),
             };
             duplicate_onto(raw.0, &target)?;
             Ok((target, entry))
@@ -744,7 +755,7 @@ impl SinkDirectory {
                 file,
                 SinkLock {
                     directory: self.clone(),
-                    name: Some(name.to_path_buf()),
+                    name: Some(entry.clone()),
                 },
             ))
         }
@@ -753,7 +764,7 @@ impl SinkDirectory {
 
 struct SinkLock {
     directory: SinkDirectory,
-    name: Option<std::path::PathBuf>,
+    name: Option<EntryName>,
 }
 impl Drop for SinkLock {
     fn drop(&mut self) {
@@ -923,6 +934,9 @@ struct SecretSink<'a> {
     path: &'a Path,
     file: std::fs::File,
     temporary: Option<std::path::PathBuf>,
+    /// The staging entry and the published entry, inside `directory`.
+    staging: Option<EntryName>,
+    target: Option<EntryName>,
     _lock: Option<SinkLock>,
     directory: Option<SinkDirectory>,
     shares_stdout: bool,
@@ -969,6 +983,8 @@ impl<'a> SecretSink<'a> {
                 shares_stdout,
                 shares_stderr,
                 temporary: None,
+                staging: None,
+                target: None,
                 _lock: None,
             });
         }
@@ -991,6 +1007,7 @@ impl<'a> SecretSink<'a> {
         );
         #[cfg(windows)]
         validate_windows_secret_name(name)?;
+        let target = EntryName::new(name)?;
         let directory =
             SinkDirectory::open(parent).context("opening credential output directory")?;
         #[cfg(unix)]
@@ -998,7 +1015,7 @@ impl<'a> SecretSink<'a> {
             use std::os::fd::AsRawFd as _;
             match nix::sys::stat::fstatat(
                 Some(directory.file.as_raw_fd()),
-                Path::new(name),
+                target.as_path(),
                 nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
             ) {
                 Ok(stat) => anyhow::ensure!(
@@ -1011,7 +1028,7 @@ impl<'a> SecretSink<'a> {
             }
         }
         #[cfg(not(unix))]
-        match std::fs::symlink_metadata(directory.path.join(name)) {
+        match std::fs::symlink_metadata(directory.path.join(target.as_path())) {
             Ok(m) => anyhow::ensure!(
                 m.is_file(),
                 "--output-secret-to must be a regular file or /dev/fd/N"
@@ -1022,7 +1039,8 @@ impl<'a> SecretSink<'a> {
         let mut lock_name = std::ffi::OsString::from(".");
         lock_name.push(name);
         lock_name.push(".busbar-lock");
-        let (mut lock_file, lock) = directory.create(Path::new(&lock_name)).with_context(|| format!(
+        let lock_entry = EntryName::new(&lock_name)?;
+        let (mut lock_file, lock) = directory.create(&lock_entry).with_context(|| format!(
             "locking --output-secret-to {} via {}; another writer or stale lock may exist (stop all writers and prevent restarts before removing a stale lock; the recorded PID is only a clue)",
             path.display(), directory.path.join(&lock_name).display()))?;
         let pid = std::process::id();
@@ -1031,15 +1049,16 @@ impl<'a> SecretSink<'a> {
         const TEMP_FILE_ATTEMPTS: usize = 128;
         for _ in 0..TEMP_FILE_ATTEMPTS {
             let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let temporary = directory
-                .path
-                .join(format!(".busbar-secret-{pid}-{serial}"));
-            match directory.create(Path::new(temporary.file_name().expect("staging basename"))) {
+            let staging = EntryName::new(format!(".busbar-secret-{pid}-{serial}"))?;
+            let temporary = directory.path.join(staging.as_path());
+            match directory.create(&staging) {
                 Ok((file, mut entry)) => {
                     let sink = Self {
                         path,
                         file,
                         temporary: Some(temporary),
+                        staging: Some(staging),
+                        target: Some(target.clone()),
                         _lock: Some(lock),
                         directory: Some(directory),
                         shares_stdout: false,
@@ -1057,6 +1076,7 @@ impl<'a> SecretSink<'a> {
 
     fn write<T: serde::Serialize>(&mut self, view: &T) -> Result<()> {
         let temporary = self.temporary.take();
+        let staging = self.staging.take();
         let result = (|| -> Result<()> {
             {
                 // Buffered (and wiped) like stdout JSON, so the view is not one write per token.
@@ -1068,7 +1088,7 @@ impl<'a> SecretSink<'a> {
                     .context("writing credential newline")?;
                 buffered.flush().context("flushing credential output")?;
             }
-            if let Some(temporary) = &temporary {
+            if let Some(staging) = &staging {
                 self.file.sync_all().context("syncing credential output")?;
                 let directory = self.directory.as_ref().expect("regular sink directory");
                 #[cfg(unix)]
@@ -1077,9 +1097,9 @@ impl<'a> SecretSink<'a> {
                     let fd = directory.file.as_raw_fd();
                     nix::fcntl::renameat(
                         Some(fd),
-                        Path::new(temporary.file_name().expect("staging basename")),
+                        staging.as_path(),
                         Some(fd),
-                        Path::new(self.path.file_name().expect("output basename")),
+                        self.target.as_ref().expect("output entry").as_path(),
                     )
                     .context("publishing --output-secret-to")?;
                     let sync = (|| -> Result<()> {
@@ -1104,10 +1124,10 @@ impl<'a> SecretSink<'a> {
                 }
                 #[cfg(not(unix))]
                 std::fs::rename(
-                    temporary,
+                    directory.path.join(staging.as_path()),
                     directory
                         .path
-                        .join(self.path.file_name().expect("output basename")),
+                        .join(self.target.as_ref().expect("output entry").as_path()),
                 )
                 .context("publishing --output-secret-to")?;
             }
@@ -1131,10 +1151,8 @@ impl<'a> SecretSink<'a> {
 
 impl Drop for SecretSink<'_> {
     fn drop(&mut self) {
-        if let Some(temporary) = &self.temporary {
-            if let Some(directory) = &self.directory {
-                directory.remove(Path::new(temporary.file_name().expect("staging basename")));
-            }
+        if let (Some(staging), Some(directory)) = (&self.staging, &self.directory) {
+            directory.remove(staging);
         }
     }
 }

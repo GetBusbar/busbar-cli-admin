@@ -9,10 +9,23 @@ CORE=${2:?path to the paired core checkout}
 }
 CORE_VER=${CORE_TAG#v}
 ROOT=$(pwd)
+# The caller must provide exclusive write access for this entire run, from
+# before these checks through completion or failure: release/qualification
+# inputs (including paired-core inputs), this index, HEAD/branch and release
+# tags, including other worktrees sharing refs. Git hooks must respect this
+# precondition too. These checks do not enforce exclusivity or snapshot inputs.
 # A release commit must never include unrelated work already in the index.
 git -C "$ROOT" diff --cached --quiet -- . ':!openapi.json' ':!.busbar-core' || {
   echo "unrelated staged changes must be unstaged before releasing" >&2; exit 1;
 }
+git -C "$ROOT" diff --quiet -- . ':!openapi.json' ':!.busbar-core' || {
+  echo "tracked changes must be committed or otherwise preserved before releasing" >&2; exit 1;
+}
+untracked_inputs=$(git -C "$ROOT" ls-files --others --exclude=/target/)
+[ -z "$untracked_inputs" ] || {
+  echo "untracked inputs outside /target/ must be preserved outside the release checkout before releasing" >&2; exit 1;
+}
+candidate_commit=$(git -C "$ROOT" rev-parse HEAD)
 fresh_dir=$(mktemp -d)
 fresh="$fresh_dir/openapi.json"
 trap 'rm -f "$fresh"; rmdir "$fresh_dir"' EXIT
@@ -25,20 +38,28 @@ mv "$fresh" openapi.json
 printf '%s\n' "$CORE_VER" > .busbar-core
 publish_release() {
   local release=$1
+  local release_commit=$2
+  local release_tag_object
   if git -C "$ROOT" rev-parse -q --verify "refs/tags/$release" >/dev/null; then
-    [ "$(git -C "$ROOT" rev-parse "refs/tags/$release^{commit}")" = "$(git -C "$ROOT" rev-parse HEAD)" ] || {
+    [ "$(git -C "$ROOT" rev-parse "refs/tags/$release^{commit}")" = "$release_commit" ] || {
       echo "$release already points to a different revision" >&2; exit 1;
     }
   else
-    git -C "$ROOT" tag "$release"
+    git -C "$ROOT" tag "$release" "$release_commit"
   fi
-  git -C "$ROOT" push --atomic origin HEAD:main "refs/tags/$release"
+  release_tag_object=$(git -C "$ROOT" rev-parse "refs/tags/$release")
+  git -C "$ROOT" push --atomic origin \
+    "$release_commit:refs/heads/main" \
+    "$release_tag_object:refs/tags/$release"
 }
 if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   current=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"/v\1/p' Cargo.toml | head -n1)
   if [ -n "$current" ] && [ "$(git -C "$ROOT" log -1 --format=%s)" = "release: $current — refresh openapi.json to busbar $CORE_TAG" ]; then
     bash scripts/qualify-release.sh "$CORE"
-    publish_release "$current"
+    [ "$(git -C "$ROOT" rev-parse HEAD)" = "$candidate_commit" ] || {
+      echo "HEAD moved during release qualification" >&2; exit 1;
+    }
+    publish_release "$current" "$candidate_commit"
     echo "::notice::ensured publication of $current"
   else
     echo "::notice::spec and core pin already current -> idempotent no-op"
@@ -62,7 +83,14 @@ sed -i -E "s/^version = \"[^\"]*\"/version = \"${nver}\"/" Cargo.toml
 # Re-sync the root package entry in Cargo.lock after the version-only change.
 cargo build
 cargo test --locked
+[ "$(git -C "$ROOT" rev-parse HEAD)" = "$candidate_commit" ] || {
+  echo "HEAD moved during release qualification" >&2; exit 1;
+}
+git -C "$ROOT" diff --cached --quiet -- . ':!openapi.json' ':!.busbar-core' || {
+  echo "unrelated staged changes must be unstaged before releasing" >&2; exit 1;
+}
 git -C "$ROOT" add openapi.json .busbar-core Cargo.toml Cargo.lock
 git -C "$ROOT" commit -m "release: $next — refresh openapi.json to busbar $CORE_TAG"
-publish_release "$next"
+release_commit=$(git -C "$ROOT" rev-parse HEAD)
+publish_release "$next" "$release_commit"
 echo "::notice::pushed $next — the internal release pipeline qualifies and builds the binaries"

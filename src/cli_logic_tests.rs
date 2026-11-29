@@ -834,3 +834,33 @@ fn summary_failure_after_a_saved_credential_names_where_it_went() {
     assert!(std::fs::read_to_string(&path).unwrap().contains(CANARY));
     std::fs::remove_file(path).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn sink_directory_refuses_names_that_leave_the_directory() {
+    let base = tmp("sink-confine");
+    let inner = base.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    let directory = SinkDirectory::open(&inner).unwrap();
+    let victim = base.join("victim.json");
+    std::fs::write(&victim, "keep").unwrap();
+    for name in [
+        "../escape.json",
+        "sub/escape.json",
+        "/abs-escape.json",
+        "..",
+        ".",
+        "",
+    ] {
+        assert!(EntryName::new(name).is_err(), "{name} must be refused");
+    }
+    assert!(!base.join("escape.json").exists());
+    assert!(EntryName::new("../victim.json").is_err());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    let entry = EntryName::new("inside.json").unwrap();
+    assert_eq!(entry.as_path(), Path::new("inside.json"));
+    let (_file, lock) = directory.create(&entry).unwrap();
+    assert!(inner.join("inside.json").exists());
+    drop(lock);
+    std::fs::remove_dir_all(&base).unwrap();
+}

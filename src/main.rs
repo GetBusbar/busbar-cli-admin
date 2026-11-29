@@ -613,6 +613,19 @@ inspect gateway state before retrying; do not retry blindly";
 /// The JSON object names that carry a once-shown credential in a mint or rotate view.
 const SECRET_FIELDS: [&str; 3] = ["token", "aws_secret_access_key", "secret"];
 
+/// Names handed to `SinkDirectory` must be a single plain path component: no separators,
+/// no `..`, no root, so every entry stays inside the directory the sink was opened on.
+fn single_component(name: &Path) -> Result<&Path> {
+    let mut parts = name.components();
+    match (parts.next(), parts.next()) {
+        (Some(std::path::Component::Normal(only)), None) if Path::new(only) == name => Ok(name),
+        _ => anyhow::bail!(
+            "refusing {}: not a plain file name inside the credential output directory",
+            name.display()
+        ),
+    }
+}
+
 /// A private destination prepared before a once-only credential is minted.
 #[derive(Clone)]
 struct SinkDirectory {
@@ -678,6 +691,9 @@ impl SinkDirectory {
     }
 
     fn remove(&self, name: &Path) {
+        let Ok(name) = single_component(name) else {
+            return;
+        };
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd as _;
@@ -694,6 +710,7 @@ impl SinkDirectory {
     }
 
     fn create(&self, name: &Path) -> Result<(std::fs::File, SinkLock)> {
+        let name = single_component(name)?;
         #[cfg(unix)]
         {
             use nix::fcntl::{openat, OFlag};

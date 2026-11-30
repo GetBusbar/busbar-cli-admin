@@ -18,7 +18,7 @@ grep -q 'rustup toolchain install' "$CI" && refuse "toolchain setup is inline in
 [ -f "$ROOT/scripts/ci/rust-setup.sh" ] || refuse "scripts/ci/rust-setup.sh is missing"
 
 # The registry and git downloads under CARGO_HOME are cached, keyed on Cargo.lock.
-grep -q '^    cache:' "$CI" || refuse "rust-check has no cache: every run downloads the whole registry again"
+grep -q '^  cache:' "$CI" || refuse "rust-check has no cache: every run downloads the whole registry again"
 grep -q 'files: \[Cargo.lock\]' "$CI" || refuse "the cargo cache is not keyed on Cargo.lock"
 
 # clippy --all-targets and cargo test already compile every target: a separate build compiles them twice.

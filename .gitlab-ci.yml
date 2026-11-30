@@ -23,6 +23,7 @@ rust-check:
     - rustup toolchain install --profile minimal --component clippy --component rustfmt
   stage: check
   script:
+    - bash scripts/tests/ci-config.sh
     - rustc --version
     - cargo fmt --check
     - cargo build --locked --all-targets

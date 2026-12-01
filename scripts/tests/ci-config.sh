@@ -31,4 +31,9 @@ grep -E '^  retry:' "$CI" | grep -q 'stuck_or_timeout_failure' && refuse "defaul
 grep -q '"qa"' "$CI" && grep -q '"main"' "$CI" || refuse "no pipeline for pushes to qa/main"
 grep -q 'CI_COMMIT_TAG' "$CI" || refuse "no pipeline for tags"
 
+# Owner directive #50: CI runs only when expected. Never-guards: only v* release tags, and branch pushes only on
+# dev, qa, main and the merge train (archive/* tags and feature-branch pushes get no pipeline).
+grep -Fq -- "- if: '\$CI_COMMIT_TAG && \$CI_COMMIT_TAG !~ /^v[0-9]/'" "$CI" || refuse "workflow lacks the never-guard for non-release tags"
+grep -Fq -- "- if: '\$CI_PIPELINE_SOURCE == \"push\" && \$CI_COMMIT_BRANCH && \$CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\\/.+)\$/'" "$CI" || refuse "workflow lacks the never-guard for pushes to other branches"
+
 exit "$fail"

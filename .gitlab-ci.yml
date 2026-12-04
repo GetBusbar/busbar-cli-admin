@@ -23,7 +23,6 @@ variables:
 
 rust-check:
   variables:
-    DISPATCH_REUSE: "off" # Uploads the Cargo registry and Git cache after the check (default pull-push policy).
     DISPATCH_JOB_SIZE: M # native compile job: honest host RAM admission charge
   cache:
     key:

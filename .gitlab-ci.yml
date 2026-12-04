@@ -28,7 +28,7 @@ variables:
 
 rust-check:
   variables:
-    BUSBAR_JOB_SIZE: M # native compile job: honest host RAM admission charge
+    DISPATCH_JOB_SIZE: M # native compile job: honest host RAM admission charge
   cache:
     key:
       prefix: cargo

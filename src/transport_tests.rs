@@ -335,10 +335,14 @@ fn captured_client_hello() -> Vec<u8> {
 /// Owner ruling (4 Dec 2026): the CLI uses Engine's crypto provider and policy (AWS-LC), so it
 /// offers Engine's hybrid post-quantum key exchange first: X25519MLKEM768, SecP256r1MLKEM768,
 /// SecP384r1MLKEM1024, then the classical X25519, P-256, P-384 and P-521. Its first key share is
-/// X25519MLKEM768, so a PQ-capable gateway or proxy negotiates ML-KEM with no extra round trip.
+/// X25519MLKEM768, so a PQ-capable gateway or proxy negotiates ML-KEM with no extra round trip. A
+/// `fips` build offers SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519MLKEM768, P-384 and P-256.
 #[test]
 fn the_client_hello_offers_hybrid_post_quantum_key_exchange_first() {
+    #[cfg(not(feature = "fips"))]
     let expected: &[u16] = &[0x11ec, 0x11eb, 0x11ed, 0x001d, 0x0017, 0x0018, 0x0019];
+    #[cfg(feature = "fips")]
+    let expected: &[u16] = &[0x11eb, 0x11ed, 0x11ec, 0x0018, 0x0017];
     let (groups, first_share) = client_hello_groups(&captured_client_hello());
     assert_eq!(groups, expected, "supported_groups, in order");
     assert_eq!(first_share, Some(expected[0]), "the first key share");

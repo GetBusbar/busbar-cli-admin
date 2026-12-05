@@ -9,13 +9,21 @@ readme = "README.md"
 keywords = ["busbar", "llm", "gateway", "admin", "cli"]
 categories = ["command-line-utilities"]
 
+[features]
+# AWS-LC FIPS in FIPS mode: approved suites and groups only, in Engine's FIPS key exchange order (src/tls.rs).
+fips = ["rustls/fips", "aws-lc-rs/fips"]
+
 [[bin]]
 name = "busbar-admin"
 path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+# TLS is rustls on AWS-LC, Engine's provider and policy (src/tls.rs); reqwest brings no provider of its own,
+# so ring is in no build.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots-no-provider"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+aws-lc-rs = { version = "1.19", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 anyhow = "1"

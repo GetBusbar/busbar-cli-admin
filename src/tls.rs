@@ -260,7 +260,7 @@ impl ActiveKeyExchange for P521Exchange {
             return Err(PeerMisbehaved::InvalidKeyShare.into());
         }
         let peer_key = UnparsedPublicKey::new(&ECDH_P521, peer);
-        agree_ephemeral(self.priv_key, &peer_key, (), |secret| {
+        agree_ephemeral(self.priv_key, peer_key, (), |secret| {
             Ok(SharedSecret::from(secret))
         })
         .map_err(|()| PeerMisbehaved::InvalidKeyShare.into())

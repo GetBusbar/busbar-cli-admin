@@ -48,6 +48,7 @@ fn write_terminal_line(out: &mut dyn Write, args: std::fmt::Arguments<'_>) -> st
 }
 
 mod client;
+mod tls;
 
 use std::collections::BTreeMap;
 use std::io::Write;

@@ -247,6 +247,8 @@ impl Client {
         bearer.set_sensitive(true);
         headers.insert(AUTHORIZATION, bearer);
 
+        // reqwest builds its TLS config from the process provider: Engine's (src/tls.rs).
+        crate::tls::install()?;
         let mut builder = HttpClient::builder()
             .default_headers(headers)
             .timeout(Duration::from_secs(30))

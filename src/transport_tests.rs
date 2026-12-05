@@ -276,3 +276,107 @@ fn collection_envelopes_require_the_collection_but_allow_empty_arrays() {
             .is_empty()
     );
 }
+
+/// The key exchange groups a ClientHello offers (`supported_groups`, in order) and the group of
+/// its first key share. `hello` is the handshake message: type, 3-byte length, then the body.
+fn client_hello_groups(hello: &[u8]) -> (Vec<u16>, Option<u16>) {
+    let u16_at = |b: &[u8], i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
+    assert_eq!(hello[0], 1, "a ClientHello");
+    // Handshake header, legacy_version, random.
+    let mut i = 4 + 2 + 32;
+    i += 1 + usize::from(hello[i]); // legacy_session_id
+    i += 2 + usize::from(u16_at(hello, i)); // cipher_suites
+    i += 1 + usize::from(hello[i]); // legacy_compression_methods
+    let end = i + 2 + usize::from(u16_at(hello, i));
+    i += 2;
+    let (mut groups, mut first_share) = (Vec::new(), None);
+    while i < end {
+        let (kind, len) = (u16_at(hello, i), usize::from(u16_at(hello, i + 2)));
+        let data = &hello[i + 4..i + 4 + len];
+        match kind {
+            // supported_groups: a 2-byte list length, then the named groups.
+            0x000a => groups = data[2..].chunks(2).map(|g| u16_at(g, 0)).collect(),
+            // key_share: a 2-byte list length, then (group, length, key) entries.
+            0x0033 => first_share = Some(u16_at(data, 2)),
+            _ => {}
+        }
+        i += 4 + len;
+    }
+    (groups, first_share)
+}
+
+/// The ClientHello the CLI sends to an `https` endpoint, read off the socket.
+fn captured_client_hello() -> Vec<u8> {
+    use std::io::Read as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut header = [0; 5];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 22, "a TLS handshake record");
+        let mut hello = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+        stream.read_exact(&mut hello).unwrap();
+        // Dropping the stream ends the handshake; only the offer matters here.
+        hello
+    });
+    let tls = Tls {
+        insecure: true,
+        ..Tls::default()
+    };
+    let client = Client::new(&format!("https://{address}"), "token", tls).unwrap();
+    assert!(client.info().is_err());
+    worker.join().unwrap()
+}
+
+/// Owner ruling (4 Dec 2026): the CLI uses Engine's crypto provider and policy (AWS-LC), so it
+/// offers Engine's hybrid post-quantum key exchange first: X25519MLKEM768, SecP256r1MLKEM768,
+/// SecP384r1MLKEM1024, then the classical X25519, P-256, P-384 and P-521. Its first key share is
+/// X25519MLKEM768, so a PQ-capable gateway or proxy negotiates ML-KEM with no extra round trip. A
+/// `fips` build offers SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519MLKEM768, P-384 and P-256.
+#[test]
+fn the_client_hello_offers_hybrid_post_quantum_key_exchange_first() {
+    #[cfg(not(feature = "fips"))]
+    let expected: &[u16] = &[0x11ec, 0x11eb, 0x11ed, 0x001d, 0x0017, 0x0018, 0x0019];
+    #[cfg(feature = "fips")]
+    let expected: &[u16] = &[0x11eb, 0x11ed, 0x11ec, 0x0018, 0x0017];
+    let (groups, first_share) = client_hello_groups(&captured_client_hello());
+    assert_eq!(groups, expected, "supported_groups, in order");
+    assert_eq!(first_share, Some(expected[0]), "the first key share");
+}
+
+/// ring has no ML-KEM (rustls deprecates its provider for that), and it is not Engine's provider:
+/// it must be in no build of the CLI, on any target, with any feature. Cargo.lock may still list it
+/// (a weak `ring?/...` feature of rustls-webpki keeps it there, rust-lang/cargo#10801), so this asks
+/// cargo for the build graph itself.
+#[test]
+fn ring_is_in_no_build_of_the_cli() {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let out = std::process::Command::new(cargo)
+        .args(["tree", "--locked", "--all-features", "--target", "all"])
+        .args([
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--invert",
+            "ring",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // Not even in the lockfile: cargo cannot resolve the spec at all.
+    if stderr.contains("did not match any packages") {
+        return;
+    }
+    assert!(out.status.success(), "cargo tree failed: {stderr}");
+    assert!(
+        out.stdout.is_empty(),
+        "ring is in the build graph; TLS must come from aws-lc-rs only:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

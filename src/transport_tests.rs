@@ -345,12 +345,34 @@ fn the_client_hello_offers_hybrid_post_quantum_key_exchange_first() {
 }
 
 /// ring has no ML-KEM (rustls deprecates its provider for that), and it is not Engine's provider:
-/// it must not be in any build of the CLI, on any target.
+/// it must be in no build of the CLI, on any target, with any feature. Cargo.lock may still list it
+/// (a weak `ring?/...` feature of rustls-webpki keeps it there, rust-lang/cargo#10801), so this asks
+/// cargo for the build graph itself.
 #[test]
 fn ring_is_in_no_build_of_the_cli() {
-    let lock = include_str!("../Cargo.lock");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let out = std::process::Command::new(cargo)
+        .args(["tree", "--locked", "--all-features", "--target", "all"])
+        .args([
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--invert",
+            "ring",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // Not even in the lockfile: cargo cannot resolve the spec at all.
+    if stderr.contains("did not match any packages") {
+        return;
+    }
+    assert!(out.status.success(), "cargo tree failed: {stderr}");
     assert!(
-        !lock.lines().any(|line| line == r#"name = "ring""#),
-        "Cargo.lock resolves ring; TLS must come from aws-lc-rs only"
+        out.stdout.is_empty(),
+        "ring is in the build graph; TLS must come from aws-lc-rs only:\n{}",
+        String::from_utf8_lossy(&out.stdout)
     );
 }

@@ -380,3 +380,66 @@ fn ring_is_in_no_build_of_the_cli() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+/// Single-crypto-module guard: no non-AWS-LC crypto, TLS, or QUIC/chacha20 crate may enter any
+/// build of the CLI across any target or feature combination.
+#[test]
+fn no_non_module_crypto_crates_in_any_build() {
+    const BANNED: &[&str] = &[
+        "ring",
+        "chacha20",
+        "quinn",
+        "quinn-proto",
+        "jsonwebtoken",
+        "sha1",
+        "sha2",
+        "hmac",
+        "md5",
+        "md-5",
+        "digest",
+        "ed25519-dalek",
+        "p256",
+        "p384",
+        "rsa",
+        "aes-gcm",
+        "chacha20poly1305",
+        "openssl",
+        "openssl-sys",
+        "native-tls",
+    ];
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let out = std::process::Command::new(cargo)
+        .args([
+            "tree",
+            "--locked",
+            "--all-features",
+            "--target",
+            "all",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut hits: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let pkg = line.split_whitespace().next().unwrap_or("");
+        if BANNED.contains(&pkg) && !hits.iter().any(|h| h == line) {
+            hits.push(line.to_string());
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "non-module crypto crates in build graph (AWS-LC only):\n{}",
+        hits.join("\n")
+    );
+}

@@ -1,0 +1,84 @@
+# cargo-deny policy for GetBusbar/busbar-cli-admin (`busbar-admin`).
+# Enforces single-crypto-module hygiene (AWS-LC via aws-lc-rs only; no ring, chacha20,
+# quinn, RustCrypto, OpenSSL, or native-tls) and crates.io-only sources.
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+    "Unlicense",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+deny = [
+    # ── 1. Single HTTP & TLS Stack (reqwest 0.12 + rustls 0.23 on AWS-LC) ────
+    { crate = "hyper@0", reason = "HTTP is hyper 1" },
+    { crate = "http@0", reason = "HTTP types are http 1" },
+    { crate = "h2@0.3", reason = "HTTP/2 is h2 0.4" },
+    { crate = "ureq", reason = "HTTP client is reqwest 0.12" },
+    { crate = "quinn", reason = "No HTTP/3; keep quinn/chacha20 out of reqwest" },
+    { crate = "quinn-proto", reason = "No HTTP/3" },
+    { crate = "rustls@0.20", reason = "TLS is rustls 0.23" },
+    { crate = "rustls@0.21", reason = "TLS is rustls 0.23" },
+    { crate = "rustls@0.22", reason = "TLS is rustls 0.23" },
+    { crate = "openssl", reason = "TLS is rustls on AWS-LC; no OpenSSL" },
+    { crate = "openssl-sys", reason = "No C OpenSSL" },
+    { crate = "native-tls", reason = "No platform TLS" },
+
+    # ── 2. Single Crypto Module (AWS-LC via aws-lc-rs only) ──────────────────
+    { crate = "boring", reason = "No BoringSSL binding" },
+    { crate = "boring-sys", reason = "No BoringSSL binding" },
+    { crate = "libsodium-sys", reason = "No C libsodium" },
+    { crate = "sodiumoxide", reason = "Unmaintained crypto binding" },
+    { crate = "ring", reason = "TLS/crypto is AWS-LC only; ring is permanently banned" },
+    { crate = "chacha20", reason = "No standalone chacha20 crate; AWS-LC only" },
+    { crate = "jsonwebtoken", reason = "No jsonwebtoken crate" },
+    { crate = "aws-lc-rs", wrappers = ["busbar-admin", "rustls", "rustls-webpki"], reason = "Single AWS-LC crypto module only" },
+    { crate = "sha2", reason = "No RustCrypto sha2" },
+    { crate = "sha1", reason = "No RustCrypto sha1" },
+    { crate = "hmac", reason = "No RustCrypto hmac" },
+    { crate = "md5", reason = "No md5 crate" },
+    { crate = "md-5", reason = "No md-5 crate" },
+    { crate = "digest", reason = "No RustCrypto digest stack" },
+    { crate = "ed25519-dalek", reason = "No RustCrypto Ed25519" },
+    { crate = "p256", reason = "No RustCrypto ECDSA" },
+    { crate = "p384", reason = "No RustCrypto ECDSA" },
+    { crate = "rsa", reason = "No RustCrypto RSA" },
+    { crate = "aes-gcm", reason = "No RustCrypto AEAD" },
+    { crate = "chacha20poly1305", reason = "No RustCrypto AEAD" },
+]
+
+features = [
+    { crate = "reqwest", deny = ["default-tls", "native-tls", "rustls-tls", "rustls-tls-webpki-roots", "rustls-tls-native-roots", "http3"] },
+]
+
+# Accepted transitive multi-version duplicates that cannot collapse until upstream aligns.
+skip = [
+    { crate = "base64@0.22", reason = "reqwest 0.12 / hyper-util pin base64 0.22 while busbar-admin uses 0.23" },
+    { crate = "syn@2", reason = "compile-time only; ecosystem mid-migration from syn 2 to syn 3" },
+    { crate = "synstructure@0.13", reason = "compile-time only; zerofrom-derive 0.1.7 uses 0.13 while yoke-derive 0.8.4 uses 0.14" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

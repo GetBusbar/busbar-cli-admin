@@ -70,6 +70,7 @@ fn a_mint_body_that_fails_to_decode_never_echoes_the_token() {
         expires_in: None,
         expires_at: None,
         labels: Default::default(),
+        issue: vec![],
         issue_aws_credential: false,
     };
     let e = client(&ep).create_key(&req).unwrap_err();
@@ -92,7 +93,8 @@ fn a_decode_error_on_the_credential_itself_never_echoes_it() {
 fn debug_of_a_minted_view_redacts_every_credential() {
     let c: CreatedKeyView = serde_json::from_str(
         r#"{"id":"vk_1","name":"n","token":"bbk_CANARY_9f3c1e_do_not_print",
-            "aws_access_key_id":"AKIA1","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print"}"#,
+            "aws_access_key_id":"AKIA1","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print",
+            "issued":[{"kind":"sigv4","public_id":"AKIA1","secret":"bbk_CANARY_9f3c1e_do_not_print"}]}"#,
     )
     .unwrap();
     let r: RotatedKeyView = serde_json::from_str(
@@ -145,6 +147,7 @@ fn mint_request() -> CreateKeyReq<'static> {
         expires_in: None,
         expires_at: None,
         labels: Default::default(),
+        issue: vec![],
         issue_aws_credential: false,
     }
 }

@@ -320,6 +320,7 @@ fn info_shapes_match_the_spec() {
         "InfoView",
         &InfoView {
             version: "1.5.2".into(),
+            api_revision: None,
             build: BuildInfo {
                 auth_modules: vec![],
                 hook_plugins: vec![],
@@ -327,14 +328,21 @@ fn info_shapes_match_the_spec() {
             },
             uptime_seconds: Some(0),
             started_at: Some(0),
+            started_at_ms: None,
             process_boot_nonce: Some("0123456789abcdef0123456789abcdef".into()),
-            topology: TopologyInfo {
+            incarnation: None,
+            node_id: None,
+            deployment_id: None,
+            topology: Some(TopologyInfo {
                 pools: 0,
                 models: 0,
                 providers: 0,
-            },
+            }),
             config_persistence: false,
             config_version: 0,
+            config_generation: None,
+            config_digest: None,
+            readiness: None,
         },
     );
     assert_matches(
@@ -369,6 +377,7 @@ pub(super) fn assert_create_key_request_matches(spec: &serde_json::Value) {
             expires_in: Some("7d"),
             expires_at: Some(0),
             labels: [("k", "v")].into_iter().collect(),
+            issue: vec![],
             issue_aws_credential: true,
         },
     );
@@ -404,6 +413,7 @@ fn key_shapes_match_the_spec() {
             group_provisioned: false,
             aws_access_key_id: None,
             aws_secret_access_key: None,
+            issued: vec![],
         },
     );
     assert_matches(

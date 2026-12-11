@@ -733,6 +733,7 @@ fn invalid_secret_destination_prevents_mint_request() {
         labels: Vec::new(),
         allowed_pools: Vec::new(),
         no_pools: false,
+        issue: Vec::new(),
         issue_aws_credential: true,
     };
     let missing = tmp("missing-mint-parent").join("secret.json");
@@ -863,4 +864,93 @@ fn sink_directory_refuses_names_that_leave_the_directory() {
     assert!(inner.join("inside.json").exists());
     drop(lock);
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn resolve_issued_kinds_maps_legacy_aws_flag_to_sigv4() {
+    assert_eq!(resolve_issued_kinds(&[], false), Vec::<&str>::new());
+    assert_eq!(resolve_issued_kinds(&[], true), vec!["sigv4"]);
+    assert_eq!(
+        resolve_issued_kinds(&["sigv4".into()], true),
+        vec!["sigv4"],
+        "combining --issue sigv4 and --issue-aws-credential must not duplicate sigv4"
+    );
+    assert_eq!(
+        resolve_issued_kinds(&["custom".into()], false),
+        vec!["custom"]
+    );
+}
+
+#[test]
+fn write_info_renders_v1_6_0_and_v1_5_5_cleanly() {
+    let v160: InfoView = serde_json::from_value(serde_json::json!({
+        "version": "1.6.0",
+        "api_revision": 1,
+        "build": { "auth_modules": ["keys"], "hook_plugins": [], "weighted_floor": false },
+        "started_at_ms": 1_700_000_000_000_u64,
+        "config_generation": 4_u64,
+        "config_digest": "abcd",
+        "node_id": "node_1234",
+        "deployment_id": "dep_5678",
+        "readiness": { "ready": false, "reasons": [{ "code": "BUSBAR-3001", "since_ms": 1 }] }
+    }))
+    .unwrap();
+    let mut out = Vec::new();
+    write_info(&v160, false, &mut out).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains("busbar 1.6.0"), "{rendered}");
+    assert!(rendered.contains("api revision:     1"), "{rendered}");
+    assert!(rendered.contains("config gen:       4"), "{rendered}");
+    assert!(
+        rendered.contains("readiness:        not ready (BUSBAR-3001)"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("topology:"), "{rendered}");
+
+    let v155: InfoView = serde_json::from_value(serde_json::json!({
+        "version": "1.5.5",
+        "build": { "auth_modules": [], "hook_plugins": [], "weighted_floor": false },
+        "uptime_seconds": 65,
+        "topology": { "pools": 2, "models": 3, "providers": 1 },
+        "config_persistence": true,
+        "config_version": 9
+    }))
+    .unwrap();
+    let mut out = Vec::new();
+    write_info(&v155, false, &mut out).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(
+        rendered.contains("topology:         2 pools, 3 models, 1 providers"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("config version:   9"), "{rendered}");
+}
+
+#[test]
+fn output_secret_to_keeps_v1_6_0_issued_secret_off_stdout() {
+    let value: CreatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"svc","token":"bbk_CANARY_9f3c1e_do_not_print","expires_at":7,
+            "issued":[{"kind":"sigv4","public_id":"AKIA1","secret":"bbk_CANARY_9f3c1e_do_not_print"}]}"#,
+    )
+    .unwrap();
+    for json in [false, true] {
+        let sink = tmp(&format!("issued-{json}.json"));
+        let _ = std::fs::remove_file(&sink);
+        let mut out = Vec::new();
+        render_created(
+            &value,
+            json,
+            Some(&mut SecretSink::open(&sink).unwrap()),
+            &mut out,
+        )
+        .unwrap();
+        let shown = String::from_utf8(out).unwrap();
+        assert!(
+            !shown.contains(CANARY),
+            "stdout carried an issued credential: {shown}"
+        );
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sink).unwrap()).unwrap();
+        assert_eq!(saved["issued"][0]["secret"], CANARY);
+    }
 }

@@ -60,7 +60,8 @@ use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use client::{
-    Client, CreateKeyReq, CreatedKeyView, KeyView, PluginView, RotatedKeyView, Secret, Tls,
+    Client, CreateKeyReq, CreatedKeyView, InfoView, KeyView, PluginView, RotatedKeyView, Secret,
+    Tls,
 };
 
 const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
@@ -223,7 +224,11 @@ struct KeyCreateArgs {
     /// --allowed-pool which allows ALL pools). Use for a placeholder/audit-only credential.
     #[arg(long, conflicts_with = "allowed_pools")]
     no_pools: bool,
+    /// Also issue a plugin-declared credential kind beside the token (repeatable; e.g. `sigv4`).
+    #[arg(long = "issue", value_name = "KIND")]
+    issue: Vec<String>,
     /// Also issue an AWS SigV4 credential (AccessKeyId + secret, shown once).
+    /// Sends `issue: ["sigv4"]` for Busbar 1.6.0 compatibility.
     #[arg(long)]
     issue_aws_credential: bool,
 }
@@ -456,38 +461,94 @@ impl Write for ZeroizingBufWriter<'_> {
 
 fn cmd_info(c: &Client, json: bool) -> Result<()> {
     let info = c.info()?;
+    write_info(&info, json, &mut std::io::stdout().lock())
+}
+
+fn write_info(info: &InfoView, json: bool, out: &mut dyn Write) -> Result<()> {
     if json {
-        return print_json(&info);
+        return write_json(info, out);
     }
-    human_println!("busbar {}", info.version);
-    match info.uptime_seconds {
-        Some(s) => human_println!("  uptime:           {}", HumanDuration(s)),
-        None => human_println!("  uptime:           (unknown)"),
+    write_terminal_line(out, format_args!("busbar {}", info.version))?;
+    if let Some(rev) = info.api_revision {
+        write_terminal_line(out, format_args!("  api revision:     {rev}"))?;
     }
-    human_println!("  config version:   {}", info.config_version);
-    human_println!(
-        "  config persist:   {}",
-        if info.config_persistence {
-            "on (durable)"
+    if let Some(s) = info.uptime_seconds {
+        write_terminal_line(
+            out,
+            format_args!("  uptime:           {}", HumanDuration(s)),
+        )?;
+    } else if info.started_at_ms.is_none() {
+        write_terminal_line(out, format_args!("  uptime:           (unknown)"))?;
+    }
+    if let Some(ms) = info.started_at_ms {
+        write_terminal_line(out, format_args!("  started_at_ms:    {ms}"))?;
+    }
+    if let Some(generation) = info.config_generation {
+        write_terminal_line(out, format_args!("  config gen:       {generation}"))?;
+    } else {
+        write_terminal_line(
+            out,
+            format_args!("  config version:   {}", info.config_version),
+        )?;
+        write_terminal_line(
+            out,
+            format_args!(
+                "  config persist:   {}",
+                if info.config_persistence {
+                    "on (durable)"
+                } else {
+                    "off (mutations locked)"
+                }
+            ),
+        )?;
+    }
+    if let Some(digest) = &info.config_digest {
+        write_terminal_line(out, format_args!("  config digest:    {digest}"))?;
+    }
+    if let Some(node_id) = &info.node_id {
+        write_terminal_line(out, format_args!("  node id:          {node_id}"))?;
+    }
+    if let Some(deployment_id) = &info.deployment_id {
+        write_terminal_line(out, format_args!("  deployment id:    {deployment_id}"))?;
+    }
+    if let Some(readiness) = &info.readiness {
+        if readiness.ready {
+            write_terminal_line(out, format_args!("  readiness:        ready"))?;
         } else {
-            "off (mutations locked)"
+            let codes: Vec<String> = readiness.reasons.iter().map(|r| r.code.clone()).collect();
+            write_terminal_line(
+                out,
+                format_args!("  readiness:        not ready ({})", CommaList(&codes)),
+            )?;
         }
-    );
-    human_println!(
-        "  topology:         {} pools, {} models, {} providers",
-        info.topology.pools,
-        info.topology.models,
-        info.topology.providers
-    );
-    human_println!(
-        "  auth modules:     {}",
-        CommaList(&info.build.auth_modules)
-    );
-    human_println!(
-        "  hook plugins:     {}",
-        CommaList(&info.build.hook_plugins)
-    );
-    human_println!("  weighted floor:   {}", info.build.weighted_floor);
+    }
+    if let Some(topology) = &info.topology {
+        write_terminal_line(
+            out,
+            format_args!(
+                "  topology:         {} pools, {} models, {} providers",
+                topology.pools, topology.models, topology.providers
+            ),
+        )?;
+    }
+    write_terminal_line(
+        out,
+        format_args!(
+            "  auth modules:     {}",
+            CommaList(&info.build.auth_modules)
+        ),
+    )?;
+    write_terminal_line(
+        out,
+        format_args!(
+            "  hook plugins:     {}",
+            CommaList(&info.build.hook_plugins)
+        ),
+    )?;
+    write_terminal_line(
+        out,
+        format_args!("  weighted floor:   {}", info.build.weighted_floor),
+    )?;
     Ok(())
 }
 
@@ -577,6 +638,17 @@ fn pools_summary(pools: &Option<Vec<String>>) -> PoolsSummary<'_> {
     PoolsSummary(pools)
 }
 
+/// Map `--issue <KIND>` and the legacy `--issue-aws-credential` flag onto the 1.6.0
+/// `CreateKeyReq.issue` list (`issue_aws_credential` was removed in Busbar 1.6.0 and is
+/// rejected under `deny_unknown_fields`).
+fn resolve_issued_kinds(issue: &[String], issue_aws_credential: bool) -> Vec<&str> {
+    let mut kinds: Vec<&str> = issue.iter().map(String::as_str).collect();
+    if issue_aws_credential && !kinds.contains(&"sigv4") {
+        kinds.push("sigv4");
+    }
+    kinds
+}
+
 fn cmd_keys_create(
     c: &Client,
     a: &KeyCreateArgs,
@@ -599,7 +671,8 @@ fn cmd_keys_create(
         expires_in: a.expires_in.as_deref(),
         expires_at: a.expires_at,
         labels: parse_labels(&a.labels, warnings)?,
-        issue_aws_credential: a.issue_aws_credential,
+        issue: resolve_issued_kinds(&a.issue, a.issue_aws_credential),
+        issue_aws_credential: false,
     };
     let created = c.create_key(&req)?;
     render_created(&created, json, sink.as_mut(), &mut std::io::stdout().lock())
@@ -612,7 +685,7 @@ const UNDELIVERED_CREDENTIAL: &str =
 inspect gateway state before retrying; do not retry blindly";
 
 /// The JSON object names that carry a once-shown credential in a mint or rotate view.
-const SECRET_FIELDS: [&str; 3] = ["token", "aws_secret_access_key", "secret"];
+const SECRET_FIELDS: [&str; 4] = ["token", "aws_secret_access_key", "secret", "issued"];
 
 /// One entry of a `SinkDirectory`: a single plain path component (no separators, no `..`, no
 /// root). It is the only name form `SinkDirectory` accepts, so every entry it creates, renames
@@ -1291,6 +1364,14 @@ fn write_created(
             "  (shown once)",
         )?;
     }
+    for cred in &created.issued {
+        write_terminal_line(
+            out,
+            format_args!("  issued ({}) public_id: {}", cred.kind, cred.public_id),
+        )?;
+        let prefix = format!("  issued ({}) secret:    ", cred.kind);
+        write_credential_line(out, secret_path, &prefix, &cred.secret, "  (shown once)")?;
+    }
     Ok(())
 }
 
@@ -1577,23 +1658,38 @@ fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {
 }
 
 fn cmd_config_version(c: &Client, json: bool) -> Result<()> {
-    // config_version + persistence come from /info (the drift-detection markers).
+    // config_generation (1.6.0) / config_version + persistence (1.5.x) come from /info.
     let info = c.info()?;
     if json {
+        if let Some(generation) = info.config_generation {
+            return print_json(&serde_json::json!({
+                "config_generation": generation,
+                "config_digest": info.config_digest,
+                "config_version": generation,
+                "config_persistence": info.config_persistence,
+            }));
+        }
         return print_json(&serde_json::json!({
             "config_version": info.config_version,
             "config_persistence": info.config_persistence,
         }));
     }
-    human_println!("config version: {}", info.config_version);
-    human_println!(
-        "persistence:    {}",
-        if info.config_persistence {
-            "on (durable across restart)"
-        } else {
-            "off (mutations locked)"
+    if let Some(generation) = info.config_generation {
+        human_println!("config generation: {generation}");
+        if let Some(digest) = &info.config_digest {
+            human_println!("config digest:     {digest}");
         }
-    );
+    } else {
+        human_println!("config version: {}", info.config_version);
+        human_println!(
+            "persistence:    {}",
+            if info.config_persistence {
+                "on (durable across restart)"
+            } else {
+                "off (mutations locked)"
+            }
+        );
+    }
     Ok(())
 }
 

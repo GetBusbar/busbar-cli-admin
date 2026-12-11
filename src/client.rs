@@ -544,8 +544,12 @@ impl Client {
                 .aws_secret_access_key
                 .as_ref()
                 .is_some_and(|secret| !secret.expose().is_empty());
+        let usable_issued = view
+            .issued
+            .iter()
+            .any(|cred| !cred.public_id.is_empty() && !cred.secret.expose().is_empty());
         anyhow::ensure!(
-            !view.token.expose().is_empty() || usable_aws,
+            !view.token.expose().is_empty() || usable_aws || usable_issued,
             "gateway acknowledged key creation but returned no usable credential; inspect gateway state before retrying; do not retry blindly"
         );
         Ok(view)
@@ -693,23 +697,65 @@ impl From<&str> for Secret {
     }
 }
 
-/// `GET /info` — mirrors `contract::InfoView`.
+/// `GET /info` — mirrors `contract::InfoView` (supports both Busbar 1.6.0 and 1.5.x shapes).
 #[derive(Debug, Deserialize, Serialize)]
 pub struct InfoView {
     pub version: String,
+    /// Admin API revision (Busbar 1.6.0; absent on 1.5.x servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_revision: Option<u32>,
     pub build: BuildInfo,
     #[serde(default)]
     pub uptime_seconds: Option<u64>,
     #[serde(default)]
     pub started_at: Option<u64>,
+    /// Process start time in epoch milliseconds (Busbar 1.6.0; absent on 1.5.x servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
     /// Opaque identity of this process, stable across reload and absent on older servers.
     #[serde(default)]
     pub process_boot_nonce: Option<String>,
-    pub topology: TopologyInfo,
+    /// Random 128-bit process incarnation (Busbar 1.6.0; replaces `process_boot_nonce`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
+    /// Process node identity (`node_...`, Busbar 1.6.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    /// Store-backed deployment identity (`dep_...`, Busbar 1.6.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    /// 1.5.x topology counts; removed in Busbar 1.6.0 (`GET /kinds` reports counts instead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<TopologyInfo>,
     #[serde(default)]
     pub config_persistence: bool,
     #[serde(default)]
     pub config_version: u64,
+    /// Store-backed durable config generation (Busbar 1.6.0; monotonic across restarts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_generation: Option<u64>,
+    /// Canonical SHA-256 digest of the effective configuration (Busbar 1.6.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_digest: Option<String>,
+    /// Admission readiness matching `GET /readyz` (Busbar 1.6.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<InfoReadiness>,
+}
+
+/// `InfoView.readiness` (Busbar 1.6.0).
+#[derive(Debug, Deserialize, Serialize)]
+pub struct InfoReadiness {
+    pub ready: bool,
+    #[serde(default)]
+    pub reasons: Vec<InfoReadinessReason>,
+}
+
+/// One `InfoReadiness.reasons` entry (Busbar 1.6.0).
+#[derive(Debug, Deserialize, Serialize)]
+pub struct InfoReadinessReason {
+    pub code: String,
+    #[serde(default)]
+    pub since_ms: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -783,13 +829,26 @@ pub struct CreateKeyReq<'a> {
     /// Mint-time labels echoed onto the key's metric series.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<&'a str, &'a str>,
+    /// 1.6.0 issued credential kinds to mint beside the token (e.g. `["sigv4"]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub issue: Vec<&'a str>,
+    /// Legacy 1.5.5 flag (rejected by Busbar 1.6.0 under `deny_unknown_fields`); kept false on
+    /// live 1.6.0 requests, which use `issue` instead.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub issue_aws_credential: bool,
 }
 
+/// One credential returned in `CreatedKeyView.issued` (Busbar 1.6.0).
+#[derive(Debug, Deserialize, Serialize)]
+pub struct IssuedCredentialView {
+    pub kind: String,
+    pub public_id: String,
+    pub secret: Secret,
+}
+
 /// `POST /keys` response (`CreatedKeyView`): key metadata + the ONCE-shown signed `token`
-/// (1.5.0 — the credential is a busbar-signed expiring token, not a `secret`) + AWS creds when
-/// requested.
+/// (1.5.0 — the credential is a busbar-signed expiring token, not a `secret`) + issued
+/// credentials (`issued` on 1.6.0, or legacy `aws_access_key_id`/`aws_secret_access_key` on 1.5.x).
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CreatedKeyView {
     pub id: String,
@@ -807,7 +866,7 @@ pub struct CreatedKeyView {
     #[serde(default)]
     pub created_at: u64,
     /// The busbar-signed token — shown exactly once. Missing tokens are accepted only when
-    /// the endpoint can preserve a usable once-shown AWS credential instead.
+    /// the endpoint can preserve a usable once-shown secondary credential instead.
     #[serde(default)]
     pub token: Secret,
     /// Unix-seconds expiry of the signed token.
@@ -820,6 +879,9 @@ pub struct CreatedKeyView {
     pub aws_access_key_id: Option<String>,
     #[serde(default)]
     pub aws_secret_access_key: Option<Secret>,
+    /// 1.6.0 credentials issued beside the token when the mint named `issue`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issued: Vec<IssuedCredentialView>,
 }
 
 /// `POST /keys/{id}/rotate` response: metadata + the once-shown fresh credential — exactly one

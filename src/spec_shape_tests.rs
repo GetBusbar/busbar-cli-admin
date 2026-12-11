@@ -55,6 +55,7 @@ fn create_key_req_omits_none_fields_and_never_sends_legacy_budget() {
         expires_in: None,
         expires_at: None,
         labels: Default::default(),
+        issue: vec![],
         issue_aws_credential: false,
     };
     let v: serde_json::Value = serde_json::to_value(&req).unwrap();
@@ -90,6 +91,7 @@ fn create_key_req_empty_allowed_pools_serializes_as_empty_array() {
         expires_in: None,
         expires_at: None,
         labels: Default::default(),
+        issue: vec![],
         issue_aws_credential: false,
     };
     let v: serde_json::Value = serde_json::to_value(&req).unwrap();
@@ -245,4 +247,75 @@ fn create_request_contract_checks_allowed_pool_item_types() {
         super::spec_contract_tests::assert_create_key_request_matches(&document);
     })
     .is_err());
+}
+
+#[test]
+fn info_view_decodes_v1_6_0_without_topology() {
+    let payload = serde_json::json!({
+        "version": "1.6.0",
+        "api_revision": 1,
+        "build": {
+            "auth_modules": ["admin-tokens", "keys"],
+            "hook_plugins": [],
+            "weighted_floor": false,
+            "arch": "aarch64",
+            "plugins_loaded": 0,
+            "executable_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "incarnation": "0123456789abcdef0123456789abcdef",
+        "node_id": "node_0123456789abcdef",
+        "deployment_id": "dep_0123456789abcdef0123456789abcdef",
+        "started_at_ms": 1_700_000_000_000_u64,
+        "config_generation": 7_u64,
+        "config_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "warnings": [],
+        "readiness": { "ready": true, "reasons": [] },
+        "crypto": { "fips": false }
+    });
+    let info: InfoView =
+        serde_json::from_value(payload).expect("1.6.0 InfoView without topology must decode");
+    assert_eq!(info.version, "1.6.0");
+    assert_eq!(info.api_revision, Some(1));
+    assert!(info.topology.is_none());
+    assert_eq!(info.config_generation, Some(7));
+    assert_eq!(info.started_at_ms, Some(1_700_000_000_000));
+    assert_eq!(info.node_id.as_deref(), Some("node_0123456789abcdef"));
+    assert_eq!(
+        info.deployment_id.as_deref(),
+        Some("dep_0123456789abcdef0123456789abcdef")
+    );
+    assert!(info.readiness.as_ref().is_some_and(|r| r.ready));
+}
+
+#[test]
+fn create_key_req_and_view_support_v1_6_0_issued_credentials() {
+    let req = CreateKeyReq {
+        name: "svc",
+        allowed_pools: None,
+        group: None,
+        parent: None,
+        expires_in: None,
+        expires_at: None,
+        labels: Default::default(),
+        issue: vec!["sigv4"],
+        issue_aws_credential: false,
+    };
+    let wire = serde_json::to_value(&req).unwrap();
+    assert_eq!(wire, serde_json::json!({"name": "svc", "issue": ["sigv4"]}));
+    assert!(wire.get("issue_aws_credential").is_none());
+
+    let view: CreatedKeyView = serde_json::from_value(serde_json::json!({
+        "id": "vk_1",
+        "name": "svc",
+        "token": "bbk_tok",
+        "expires_at": 1_785_772_871_u64,
+        "issued": [
+            { "kind": "sigv4", "public_id": "AKIA12345", "secret": "sigv4_secret" }
+        ]
+    }))
+    .expect("1.6.0 CreatedKeyView with issued credentials must decode");
+    assert_eq!(view.issued.len(), 1);
+    assert_eq!(view.issued[0].kind, "sigv4");
+    assert_eq!(view.issued[0].public_id, "AKIA12345");
+    assert_eq!(view.issued[0].secret.expose(), "sigv4_secret");
 }

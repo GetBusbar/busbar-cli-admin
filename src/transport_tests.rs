@@ -26,15 +26,20 @@ fn endpoint_and_token_validation_never_echo_secrets() {
         "https://localhost?token=secret",
         "https://localhost#secret",
         "file:///secret",
+        "http://gateway.example.com:8081",
+        "http://10.0.0.5:8081",
     ] {
         let error = Client::new(endpoint, "token", Tls::default())
             .err()
             .unwrap();
         assert!(!format!("{error:#}").contains("secret"));
     }
-    for token in ["", "a\tb", "a\nb", "a\u{7f}b"] {
+    for token in ["", "   ", "a\tb", "a\nb", "a\u{7f}b"] {
         assert!(Client::new("http://localhost", token, Tls::default()).is_err());
     }
+    assert!(Client::new("http://127.0.0.1:8081", "token", Tls::default()).is_ok());
+    assert!(Client::new("http://[::1]:8081", "token", Tls::default()).is_ok());
+    assert!(Client::new("https://gateway.example.com:8081", "token", Tls::default()).is_ok());
 }
 
 #[test]

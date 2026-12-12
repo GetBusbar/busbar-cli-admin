@@ -14,11 +14,16 @@ ROOT=$(pwd)
 # inputs (including paired-core inputs), this index, HEAD/branch and release
 # tags, including other worktrees sharing refs. Git hooks must respect this
 # precondition too. These checks do not enforce exclusivity or snapshot inputs.
-# A release commit must never include unrelated work already in the index.
-git -C "$ROOT" diff --cached --quiet -- . ':!openapi.json' ':!.busbar-core' || {
-  echo "unrelated staged changes must be unstaged before releasing" >&2; exit 1;
+# Refuse to run from a non-main branch so dev never fast-forwards main directly.
+current_branch=$(git -C "$ROOT" symbolic-ref --quiet --short HEAD || true)
+[ "$current_branch" = "main" ] || {
+  echo "release-upstream.sh must run from main (got: ${current_branch:-detached})" >&2; exit 1;
 }
-git -C "$ROOT" diff --quiet -- . ':!openapi.json' ':!.busbar-core' || {
+# A release commit must never clobber or include pre-existing dirty edits.
+git -C "$ROOT" diff --cached --quiet || {
+  echo "staged changes must be unstaged before releasing" >&2; exit 1;
+}
+git -C "$ROOT" diff --quiet || {
   echo "tracked changes must be committed or otherwise preserved before releasing" >&2; exit 1;
 }
 untracked_inputs=$(git -C "$ROOT" ls-files --others --exclude=/target/)
@@ -69,7 +74,8 @@ fi
 
 bash scripts/qualify-release.sh "$CORE"
 
-latest=$(git -C "$ROOT" tag -l 'v*' --sort=-v:refname | head -1)
+latest=
+read -r latest < <(git -C "$ROOT" tag -l 'v*' --sort=-v:refname) || true
 [[ "$latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || {
   echo "cannot derive a patch release from tag $latest" >&2; exit 1;
 }

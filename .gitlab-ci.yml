@@ -66,3 +66,31 @@ ci-pool-tags:
       bad=$(awk '/^[[:space:]]*tags:[[:space:]]*\[(native|nix|linux|x86)([^-[:alnum:]_]|$)/ {print FILENAME":"FNR": "$0}' .gitlab-ci.yml)
       if [ -n "$bad" ]; then echo "FAIL: protected-ref pipelines would run these on an unprotected runner (write the tag with the BUSBAR_POOL_SUFFIX suffix):"; echo "$bad"; exit 1; fi
       grep -q '^  BUSBAR_POOL_SUFFIX: ""' .gitlab-ci.yml || { echo 'FAIL: .gitlab-ci.yml does not declare the default BUSBAR_POOL_SUFFIX: "" under variables:'; exit 1; }
+
+# Scrubbed one-way GitHub mirror (GetBusbar public org only, fail-closed; OpenBao ci-kv role github-mirror / github-mirror-tag).
+mirror:
+  stage: check
+  tags: [native-protected]
+  timeout: 6h
+  needs: []
+  cache: []
+  resource_group: github-mirror
+  rules:
+    - if: '$CI_PROJECT_ROOT_NAMESPACE != "GetBusbar" || $CI_PROJECT_NAMESPACE != "GetBusbar"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG == null && $CI_COMMIT_BRANCH == "dev"'
+      variables: {RELEASE_KIND: dev}
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG == null && $CI_COMMIT_BRANCH == "qa"'
+      variables: {RELEASE_KIND: qa}
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG == null && $CI_COMMIT_BRANCH == "main"'
+      variables: {RELEASE_KIND: main}
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/'
+      variables: {RELEASE_KIND: final}
+    - when: never
+  environment: {name: github, action: access}
+  id_tokens:
+    BUSBAR_REACH_ID_TOKEN: {aud: "https://iam.googleapis.com/projects/281421083798/locations/global/workloadIdentityPools/gitlab/providers/ci-vault-reach"}
+    BUSBAR_BAO_ID_TOKEN: {aud: "https://vault.deploy.forge.example/v1/auth/gitlab-ci-kv"}
+  variables: {DISPATCH_REUSE: "off", GIT_DEPTH: "0", DISPATCH_JOB_SIZE: XL}
+  script:
+    - sh scripts/ci/mirror.sh

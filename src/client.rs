@@ -232,9 +232,14 @@ impl Client {
         );
         if parsed.scheme() == "http" {
             let loopback = parsed.host_str().is_some_and(|h| {
-                let bare = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h);
+                let bare = h
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(h);
                 bare.trim_end_matches('.').eq_ignore_ascii_case("localhost")
-                    || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                    || bare
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
             });
             anyhow::ensure!(
                 loopback,
@@ -555,10 +560,9 @@ impl Client {
                 .aws_secret_access_key
                 .as_ref()
                 .is_some_and(|secret| !secret.expose().trim().is_empty());
-        let usable_issued = view
-            .issued
-            .iter()
-            .any(|cred| !cred.public_id.trim().is_empty() && !cred.secret.expose().trim().is_empty());
+        let usable_issued = view.issued.iter().any(|cred| {
+            !cred.public_id.trim().is_empty() && !cred.secret.expose().trim().is_empty()
+        });
         anyhow::ensure!(
             !view.token.expose().trim().is_empty() || usable_aws || usable_issued,
             "gateway acknowledged key creation but returned no usable credential; inspect gateway state before retrying; do not retry blindly"

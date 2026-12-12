@@ -230,8 +230,19 @@ impl Client {
                 && parsed.fragment().is_none(),
             "endpoint must be HTTP(S), without userinfo, query or fragment"
         );
+        if parsed.scheme() == "http" {
+            let loopback = parsed.host_str().is_some_and(|h| {
+                let bare = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h);
+                bare.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+                    || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            });
+            anyhow::ensure!(
+                loopback,
+                "cleartext http:// is permitted only for loopback endpoints; use https://"
+            );
+        }
         anyhow::ensure!(
-            !token.is_empty() && !token.chars().any(char::is_control),
+            !token.trim().is_empty() && !token.chars().any(char::is_control),
             "admin token must be nonempty and contain no control characters"
         );
         let endpoint = parsed.as_str().trim_end_matches('/').to_string();
@@ -539,17 +550,17 @@ impl Client {
         let usable_aws = view
             .aws_access_key_id
             .as_ref()
-            .is_some_and(|id| !id.is_empty())
+            .is_some_and(|id| !id.trim().is_empty())
             && view
                 .aws_secret_access_key
                 .as_ref()
-                .is_some_and(|secret| !secret.expose().is_empty());
+                .is_some_and(|secret| !secret.expose().trim().is_empty());
         let usable_issued = view
             .issued
             .iter()
-            .any(|cred| !cred.public_id.is_empty() && !cred.secret.expose().is_empty());
+            .any(|cred| !cred.public_id.trim().is_empty() && !cred.secret.expose().trim().is_empty());
         anyhow::ensure!(
-            !view.token.expose().is_empty() || usable_aws || usable_issued,
+            !view.token.expose().trim().is_empty() || usable_aws || usable_issued,
             "gateway acknowledged key creation but returned no usable credential; inspect gateway state before retrying; do not retry blindly"
         );
         Ok(view)
@@ -585,8 +596,13 @@ impl Client {
         let view: RotatedKeyView =
             self.send(Method::POST, &Self::key_path(id, "/rotate")?, None::<&()>)?;
         anyhow::ensure!(
-            view.token.as_ref().is_some_and(|token| !token.expose().is_empty())
-                || view.secret.as_ref().is_some_and(|secret| !secret.expose().is_empty()),
+            view.token
+                .as_ref()
+                .is_some_and(|token| !token.expose().trim().is_empty())
+                || view
+                    .secret
+                    .as_ref()
+                    .is_some_and(|secret| !secret.expose().trim().is_empty()),
             "gateway acknowledged key rotation but returned no usable credential; the previous credential may already be invalid; inspect gateway state before retrying; do not retry blindly"
         );
         Ok(view)

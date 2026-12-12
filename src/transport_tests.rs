@@ -207,8 +207,35 @@ fn streamed_plugin_body_keeps_the_read_local_refusals() {
 #[test]
 fn only_plain_http_can_skip_the_root_store() {
     assert!(!skip_built_in_roots("https"));
-    let proxied = PROXY_ENV.iter().any(|v| std::env::var_os(v).is_some());
-    assert_eq!(skip_built_in_roots("http"), !proxied);
+    assert!(skip_built_in_roots("http"));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_reads_refuse_fifos_without_blocking() {
+    let dir = std::env::temp_dir().join(format!("busbar-fifo-refuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("blocked.fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let probe_path = fifo.clone();
+    std::thread::spawn(move || {
+        let cert_err = read_local(&probe_path, 64, "--ca-cert").unwrap_err();
+        let plugin_err =
+            plugin_upload_body(&probe_path, Some("p.tar.gz"), 64, "plugin tarball").unwrap_err();
+        let _ = tx.send((cert_err.to_string(), plugin_err.to_string()));
+    });
+    let (cert_msg, plugin_msg) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("opening a FIFO must not block");
+    assert!(cert_msg.contains("must be a regular file"), "{cert_msg}");
+    assert!(
+        plugin_msg.contains("must be a regular file"),
+        "{plugin_msg}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A pre-encoded body goes out with the same `Content-Type` and bytes `RequestBuilder::json`

@@ -507,3 +507,589 @@ fn no_non_module_crypto_crates_in_any_build() {
         hits.join("\n")
     );
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum SpdxTok {
+    LParen,
+    RParen,
+    And,
+    Or,
+    Ident(String),
+}
+
+fn tokenize_spdx(expr: &str) -> Option<Vec<SpdxTok>> {
+    let mut raw: Vec<SpdxTok> = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut Vec<SpdxTok>| {
+        if cur.is_empty() {
+            return;
+        }
+        let word = std::mem::take(cur);
+        match word.as_str() {
+            "AND" => out.push(SpdxTok::And),
+            "OR" => out.push(SpdxTok::Or),
+            _ => out.push(SpdxTok::Ident(word)),
+        }
+    };
+    for ch in expr.chars() {
+        match ch {
+            '(' => {
+                flush(&mut cur, &mut raw);
+                raw.push(SpdxTok::LParen);
+            }
+            ')' => {
+                flush(&mut cur, &mut raw);
+                raw.push(SpdxTok::RParen);
+            }
+            '/' => {
+                flush(&mut cur, &mut raw);
+                raw.push(SpdxTok::Or);
+            }
+            c if c.is_whitespace() => flush(&mut cur, &mut raw),
+            c => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut raw);
+
+    // Fold `A WITH B` into a single `Ident("A WITH B")` atom.
+    let mut tokens: Vec<SpdxTok> = Vec::with_capacity(raw.len());
+    let mut iter = raw.into_iter();
+    while let Some(tok) = iter.next() {
+        if matches!(&tok, SpdxTok::Ident(w) if w == "WITH") {
+            let Some(SpdxTok::Ident(base)) = tokens.pop() else {
+                return None;
+            };
+            let Some(SpdxTok::Ident(exc)) = iter.next() else {
+                return None;
+            };
+            tokens.push(SpdxTok::Ident(format!("{base} WITH {exc}")));
+        } else {
+            tokens.push(tok);
+        }
+    }
+    Some(tokens)
+}
+
+fn spdx_expr_allowed(expr: &str, allowed: &[String]) -> bool {
+    fn parse_or(toks: &[SpdxTok], pos: &mut usize, allowed: &[String]) -> Option<bool> {
+        let mut lhs = parse_and(toks, pos, allowed)?;
+        while matches!(toks.get(*pos), Some(SpdxTok::Or)) {
+            *pos += 1;
+            let rhs = parse_and(toks, pos, allowed)?;
+            lhs = lhs || rhs;
+        }
+        Some(lhs)
+    }
+    fn parse_and(toks: &[SpdxTok], pos: &mut usize, allowed: &[String]) -> Option<bool> {
+        let mut lhs = parse_atom(toks, pos, allowed)?;
+        while matches!(toks.get(*pos), Some(SpdxTok::And)) {
+            *pos += 1;
+            let rhs = parse_atom(toks, pos, allowed)?;
+            lhs = lhs && rhs;
+        }
+        Some(lhs)
+    }
+    fn parse_atom(toks: &[SpdxTok], pos: &mut usize, allowed: &[String]) -> Option<bool> {
+        match toks.get(*pos)? {
+            SpdxTok::LParen => {
+                *pos += 1;
+                let inner = parse_or(toks, pos, allowed)?;
+                if matches!(toks.get(*pos), Some(SpdxTok::RParen)) {
+                    *pos += 1;
+                    Some(inner)
+                } else {
+                    None
+                }
+            }
+            SpdxTok::Ident(id) => {
+                *pos += 1;
+                Some(allowed.iter().any(|a| a == id))
+            }
+            _ => None,
+        }
+    }
+    let Some(toks) = tokenize_spdx(expr) else {
+        return false;
+    };
+    if toks.is_empty() {
+        return false;
+    }
+    let mut pos = 0;
+    matches!(parse_or(&toks, &mut pos, allowed), Some(true)) && pos == toks.len()
+}
+
+fn extract_quoted_strings(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = input;
+    while let Some(start) = rest.find('"') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        out.push(rest[..end].to_string());
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
+fn parse_inline_str(line: &str, key: &str) -> Option<String> {
+    let needle = format!("{key} = \"");
+    let after = line.split(&needle).nth(1)?;
+    let end = after.find('"')?;
+    Some(after[..end].to_string())
+}
+
+fn parse_inline_list(line: &str, key: &str) -> Vec<String> {
+    let needle = format!("{key} = [");
+    let Some(after) = line.split(&needle).nth(1) else {
+        return Vec::new();
+    };
+    let Some(end) = after.find(']') else {
+        return Vec::new();
+    };
+    extract_quoted_strings(&after[..end])
+}
+
+fn version_matches_prefix(version: &str, prefix: &str) -> bool {
+    version == prefix
+        || version
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+struct DenyPolicy {
+    allowed_licenses: Vec<String>,
+    banned_crates: Vec<(String, Option<String>, Vec<String>)>,
+    denied_features: Vec<(String, Vec<String>)>,
+    skip_versions: Vec<(String, String)>,
+    allowed_registries: Vec<String>,
+    allowed_git: Vec<String>,
+}
+
+fn parse_deny_toml(raw: &str) -> DenyPolicy {
+    let mut section = String::new();
+    let mut array_key = String::new();
+    let mut policy = DenyPolicy {
+        allowed_licenses: Vec::new(),
+        banned_crates: Vec::new(),
+        denied_features: Vec::new(),
+        skip_versions: Vec::new(),
+        allowed_registries: Vec::new(),
+        allowed_git: Vec::new(),
+    };
+    for raw_line in raw.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') && !line.contains('=') {
+            section = line[1..line.len() - 1].trim().to_string();
+            array_key.clear();
+            continue;
+        }
+        if !array_key.is_empty() {
+            if line == "]" {
+                array_key.clear();
+                continue;
+            }
+            match (section.as_str(), array_key.as_str()) {
+                ("licenses", "allow") => {
+                    policy.allowed_licenses.extend(extract_quoted_strings(line));
+                }
+                ("bans", "deny") => {
+                    if let Some(spec) = parse_inline_str(line, "crate") {
+                        let (name, ver) = match spec.split_once('@') {
+                            Some((n, v)) => (n.to_string(), Some(v.to_string())),
+                            None => (spec, None),
+                        };
+                        let wrappers = parse_inline_list(line, "wrappers");
+                        policy.banned_crates.push((name, ver, wrappers));
+                    }
+                }
+                ("bans", "features") => {
+                    if let Some(name) = parse_inline_str(line, "crate") {
+                        let denied = parse_inline_list(line, "deny");
+                        policy.denied_features.push((name, denied));
+                    }
+                }
+                ("bans", "skip") => {
+                    if let Some(spec) = parse_inline_str(line, "crate") {
+                        let (name, ver) = spec
+                            .split_once('@')
+                            .expect("deny.toml skip entry must be crate@version");
+                        policy
+                            .skip_versions
+                            .push((name.to_string(), ver.to_string()));
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            let key = lhs.trim();
+            let val = rhs.trim();
+            if val == "[" {
+                array_key = key.to_string();
+            } else if section == "sources" && key == "allow-registry" {
+                policy.allowed_registries = extract_quoted_strings(val);
+            } else if section == "sources" && key == "allow-git" {
+                policy.allowed_git = extract_quoted_strings(val);
+            }
+        }
+    }
+    policy
+}
+
+fn check_source_allowed(source: Option<&str>, policy: &DenyPolicy) -> bool {
+    let Some(src) = source else {
+        return false;
+    };
+    if let Some(reg) = src.strip_prefix("registry+") {
+        return policy.allowed_registries.iter().any(|a| a == reg);
+    }
+    if let Some(git) = src.strip_prefix("git+") {
+        return policy
+            .allowed_git
+            .iter()
+            .any(|a| git.starts_with(a.as_str()));
+    }
+    false
+}
+
+/// Enforces every section of `deny.toml` (`[licenses]`, `[bans]`, `[sources]`) offline against
+/// `Cargo.toml`, `Cargo.lock`, and `cargo metadata --locked` for both default and FIPS builds.
+#[test]
+fn deny_toml_policy_is_enforced_across_all_builds() {
+    let deny_raw =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/deny.toml")).unwrap();
+    assert!(
+        !deny_raw.contains("[advisories]"),
+        "deny.toml must not declare sections that CI cannot enforce offline"
+    );
+    assert!(deny_raw.contains("unknown-registry = \"deny\""));
+    assert!(deny_raw.contains("unknown-git = \"deny\""));
+    assert!(deny_raw.contains("multiple-versions = \"deny\""));
+    assert!(deny_raw.contains("wildcards = \"deny\""));
+
+    let policy = parse_deny_toml(&deny_raw);
+    assert!(!policy.allowed_licenses.is_empty());
+    assert!(!policy.banned_crates.is_empty());
+    assert!(!policy.denied_features.is_empty());
+    assert!(!policy.allowed_registries.is_empty());
+    assert!(policy.allowed_git.is_empty());
+
+    // [bans].wildcards = "deny": refuse wildcard version requirements in Cargo.toml.
+    let cargo_toml =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    for line in cargo_toml.lines() {
+        let code = line.split('#').next().unwrap_or("").trim();
+        assert!(
+            !code.contains("= \"*\"") && !code.contains("version = \"*\""),
+            "Cargo.toml contains wildcard dependency version: {line}"
+        );
+    }
+
+    // [sources]: every sourced package in Cargo.lock (even optional/inactive entries) must come
+    // from an allowed registry (never git+ or an unapproved registry).
+    let cargo_lock =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock")).unwrap();
+    for line in cargo_lock.lines() {
+        if let Some(rest) = line.trim().strip_prefix("source = \"") {
+            let src = rest.trim_end_matches('"');
+            assert!(
+                check_source_allowed(Some(src), &policy),
+                "Cargo.lock contains disallowed dependency source: {src}"
+            );
+        }
+    }
+
+    // Evaluate [sources], [licenses], [bans].deny/wrappers/features/multiple-versions on the
+    // exact compiled dependency graph (via `cargo tree --edges normal,build`, which excludes
+    // unactivated weak optional deps such as `rustls-webpki`'s `ring?/alloc`) paired with
+    // `cargo metadata --locked` for BOTH default and FIPS-only feature sets.
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let feature_sets: &[&[&str]] = &[&[], &["--no-default-features", "--features", "fips"]];
+    for extra in feature_sets {
+        let mut tree_args = vec![
+            "tree",
+            "--locked",
+            "--target",
+            "all",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ];
+        tree_args.extend_from_slice(extra);
+        let tree_out = std::process::Command::new(&cargo)
+            .args(&tree_args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(
+            tree_out.status.success(),
+            "cargo {:?} failed: {}",
+            tree_args,
+            String::from_utf8_lossy(&tree_out.stderr)
+        );
+        let mut compiled: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        for line in String::from_utf8_lossy(&tree_out.stdout).lines() {
+            let mut parts = line.split_whitespace();
+            let Some(name) = parts.next() else {
+                continue;
+            };
+            let Some(ver_raw) = parts.next() else {
+                continue;
+            };
+            let ver = ver_raw.strip_prefix('v').unwrap_or(ver_raw);
+            compiled.insert((name.to_string(), ver.to_string()));
+        }
+        assert!(!compiled.is_empty(), "cargo tree returned no packages");
+
+        let mut meta_args = vec!["metadata", "--locked", "--format-version", "1"];
+        meta_args.extend_from_slice(extra);
+        let out = std::process::Command::new(&cargo)
+            .args(&meta_args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cargo {:?} failed: {}",
+            meta_args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let meta: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid cargo metadata JSON");
+        let packages: std::collections::BTreeMap<&str, &serde_json::Value> = meta["packages"]
+            .as_array()
+            .expect("packages array")
+            .iter()
+            .map(|p| (p["id"].as_str().expect("pkg id"), p))
+            .collect();
+        let pkg_by_nv: std::collections::BTreeMap<(&str, &str), &str> = packages
+            .iter()
+            .map(|(&id, p)| {
+                (
+                    (
+                        p["name"].as_str().expect("pkg name"),
+                        p["version"].as_str().expect("pkg version"),
+                    ),
+                    id,
+                )
+            })
+            .collect();
+        let resolve = &meta["resolve"];
+        let root_id = resolve["root"].as_str().expect("resolve.root");
+        let nodes: std::collections::BTreeMap<&str, &serde_json::Value> = resolve["nodes"]
+            .as_array()
+            .expect("resolve.nodes")
+            .iter()
+            .map(|n| (n["id"].as_str().expect("node id"), n))
+            .collect();
+
+        let active: std::collections::BTreeSet<&str> = compiled
+            .iter()
+            .map(|(n, v)| {
+                *pkg_by_nv
+                    .get(&(n.as_str(), v.as_str()))
+                    .unwrap_or_else(|| panic!("compiled crate {n}@{v} missing from cargo metadata"))
+            })
+            .collect();
+        let mut parents: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for &id in &active {
+            let parent_name = packages[id]["name"].as_str().expect("pkg name");
+            if let Some(deps) = nodes[id]["dependencies"].as_array() {
+                for dep in deps {
+                    let dep_id = dep.as_str().expect("dep id");
+                    if active.contains(dep_id) {
+                        parents.entry(dep_id).or_default().push(parent_name);
+                    }
+                }
+            }
+        }
+
+        let mut versions_by_name: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for &id in &active {
+            let pkg = packages[id];
+            let name = pkg["name"].as_str().expect("pkg name");
+            let version = pkg["version"].as_str().expect("pkg version");
+            versions_by_name.entry(name).or_default().push(version);
+
+            if id != root_id {
+                let source = pkg["source"].as_str();
+                assert!(
+                    check_source_allowed(source, &policy),
+                    "active package {name}@{version} has disallowed source {source:?}"
+                );
+                let license = pkg["license"].as_str().unwrap_or("");
+                assert!(
+                    spdx_expr_allowed(license, &policy.allowed_licenses),
+                    "active package {name}@{version} license {license:?} violates deny.toml [licenses].allow"
+                );
+            }
+
+            // [bans].deny + wrappers
+            for (banned_name, banned_ver, wrappers) in &policy.banned_crates {
+                if name == banned_name
+                    && banned_ver
+                        .as_deref()
+                        .is_none_or(|p| version_matches_prefix(version, p))
+                {
+                    if wrappers.is_empty() {
+                        panic!("banned crate {name}@{version} present in active graph ({extra:?})");
+                    }
+                    let direct_parents = parents.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                    for &parent in direct_parents {
+                        assert!(
+                            wrappers.iter().any(|w| w == parent),
+                            "crate {name}@{version} depended on by `{parent}`, outside deny.toml wrappers {wrappers:?}"
+                        );
+                    }
+                }
+            }
+
+            // [bans].features
+            let enabled: Vec<&str> = nodes[id]["features"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            for (feat_crate, denied_feats) in &policy.denied_features {
+                if name == feat_crate {
+                    for feat in denied_feats {
+                        assert!(
+                            !enabled.contains(&feat.as_str()),
+                            "crate {name}@{version} enabled denied feature `{feat}` ({extra:?})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // [bans].multiple-versions = "deny" (honoring deny.toml skip list)
+        for (name, mut vers) in versions_by_name {
+            vers.sort_unstable();
+            vers.dedup();
+            if vers.len() > 1 {
+                let unskipped: Vec<&str> = vers
+                    .iter()
+                    .copied()
+                    .filter(|v| {
+                        !policy
+                            .skip_versions
+                            .iter()
+                            .any(|(sn, sv)| sn == name && version_matches_prefix(v, sv))
+                    })
+                    .collect();
+                assert!(
+                    unskipped.len() <= 1,
+                    "duplicate crate `{name}` versions {vers:?} not covered by deny.toml skip ({extra:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn deny_toml_policy_evaluators_reject_violations() {
+    let deny_raw =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/deny.toml")).unwrap();
+    let policy = parse_deny_toml(&deny_raw);
+
+    // Sources: crates.io allowed; git and unknown registries refused.
+    assert!(check_source_allowed(
+        Some("registry+https://github.com/rust-lang/crates.io-index"),
+        &policy
+    ));
+    assert!(!check_source_allowed(
+        Some("git+https://github.com/example/crate#deadbeef"),
+        &policy
+    ));
+    assert!(!check_source_allowed(
+        Some("registry+https://evil.example/index"),
+        &policy
+    ));
+    assert!(!check_source_allowed(None, &policy));
+
+    // SPDX license evaluator: valid compound expressions pass; copyleft/unlisted fail.
+    assert!(spdx_expr_allowed(
+        "MIT OR Apache-2.0",
+        &policy.allowed_licenses
+    ));
+    assert!(spdx_expr_allowed(
+        "Apache-2.0/MIT",
+        &policy.allowed_licenses
+    ));
+    assert!(spdx_expr_allowed(
+        "Apache-2.0 WITH LLVM-exception OR MIT",
+        &policy.allowed_licenses
+    ));
+    assert!(spdx_expr_allowed(
+        "(MIT OR Apache-2.0) AND Unicode-3.0",
+        &policy.allowed_licenses
+    ));
+    assert!(!spdx_expr_allowed("GPL-3.0-only", &policy.allowed_licenses));
+    assert!(!spdx_expr_allowed(
+        "MIT AND GPL-3.0-only",
+        &policy.allowed_licenses
+    ));
+    assert!(!spdx_expr_allowed("", &policy.allowed_licenses));
+    assert!(!spdx_expr_allowed("(MIT", &policy.allowed_licenses));
+
+    // Version prefix matching does not bleed across digits.
+    assert!(version_matches_prefix("0.22.1", "0.22"));
+    assert!(!version_matches_prefix("0.220.0", "0.22"));
+    assert!(version_matches_prefix("2.0.119", "2"));
+}
+
+#[test]
+fn plane_grant_fields_stops_on_repeated_cursor() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_bg = Arc::clone(&requests);
+    let worker = std::thread::spawn(move || {
+        let body = r#"{"items":[{"kind":"llm","category":"plane","grant_field":"allowed_models"}],"next_cursor":"stuck"}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        // Accept up to 2 requests — the client must abort on the 2nd response without looping.
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            requests_bg.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0; 4096];
+            let _ = stream.read(&mut buf);
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let err = client
+        .plane_grant_fields()
+        .expect_err("repeated next_cursor must fail immediately");
+    assert!(
+        err.to_string().contains("repeated cursor"),
+        "unexpected error: {err}"
+    );
+    worker.join().unwrap();
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "client should stop on the first repeated cursor (2 requests, not 100)"
+    );
+}

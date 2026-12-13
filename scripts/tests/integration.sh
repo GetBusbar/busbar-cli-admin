@@ -60,7 +60,7 @@ case "$1 ${2:-}" in
       throwaway) echo '{"id":"key2"}' ;;
       audit-only)
         if [ "$CALLER_CASE" = no-pools-null ]; then echo '{"id":"audit","allowed_models":null,"allowed_tools":[]}';
-        elif [ "$CALLER_CASE" = mint-lost-grants ]; then echo '{"id":"audit","allowed_models":[]}';
+        elif [ "$CALLER_CASE" = mint-lost-grants ] || [ "$CALLER_CASE" = discover-missing-p2 ]; then echo '{"id":"audit","allowed_models":[]}';
         else echo '{"id":"audit","allowed_models":[],"allowed_tools":[]}'; fi ;;
       *) [ "$CALLER_CASE" != no-token ] || { echo '{"id":"key1"}'; exit 0; }
         printf '{"id":"key'\''1","token":"fixture-original-credential"}\n' ;;
@@ -68,13 +68,13 @@ case "$1 ${2:-}" in
   'keys get')
     if [ "${3:-}" = audit ]; then
       # Drop only one of two explicit grant fields to prove partial loss is caught.
-      if [ "$CALLER_CASE" = get-lost-grants ] || [ "$CALLER_CASE" = mint-lost-grants ]; then echo '{"id":"audit","state":"active","allowed_models":[]}';
+      if [ "$CALLER_CASE" = get-lost-grants ] || [ "$CALLER_CASE" = mint-lost-grants ] || [ "$CALLER_CASE" = discover-missing-p2 ]; then echo '{"id":"audit","state":"active","allowed_models":[]}';
       else echo '{"id":"audit","state":"active","allowed_models":[],"allowed_tools":[]}'; fi
     elif [ -f "$CALLER_STATE.revoked" ]; then echo '{"state":"revoked"}';
     else echo '{"state":"active"}'; fi ;;
   'keys list')
     audit_item='{"id":"audit","allowed_models":[],"allowed_tools":[]}'
-    if [ "$CALLER_CASE" = list-lost-grants ] || [ "$CALLER_CASE" = mint-lost-grants ]; then
+    if [ "$CALLER_CASE" = list-lost-grants ] || [ "$CALLER_CASE" = mint-lost-grants ] || [ "$CALLER_CASE" = discover-missing-p2 ]; then
       audit_item='{"id":"audit","allowed_models":[]}'
     fi
     if [ "$CALLER_CASE" = delete-still-listed ]; then
@@ -124,7 +124,7 @@ case "$1 ${2:-}" in
       refuse) echo 'fixture: apply always fails' >&2; exit 27 ;;
       false-ack) echo '{"applied":false,"config_version":1}'; exit 0 ;;
       stale) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":1}'; exit 0 ;;
-      success|stubborn|no-effect|stale-generation) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":2}' ;;
+      success|stubborn|no-effect|stale-generation|discover-success) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":2}' ;;
       *) exit 2 ;;
     esac ;;
   *) echo "unexpected admin call: $*" >&2; exit 2 ;;
@@ -234,3 +234,61 @@ if bash "$ROOT/scripts/integration.sh" "$WORK/invalid-busbar" "$WORK/admin" >"$W
   echo 'invalid config unexpectedly passed' >&2; exit 1
 fi
 [ -z "$(ls -A "$TMPDIR")" ] || { echo 'early failure leaked temporary credentials' >&2; exit 1; }
+
+# Live paginated /kinds?category=plane discovery (with BUSBAR_EXPECTED_GRANT_FIELDS unset):
+# must pass --max-time, follow next_cursor across pages, fail closed on curl errors or repeated
+# cursors, and reject a missing page-2 grant field even when mint/get/list all consistently omit it.
+cat > "$WORK/bin/curl" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+# Drain stdin (--config -) and verify bounded timeouts are set.
+cat >/dev/null
+has_timeout=0
+url=""
+for arg in "$@"; do
+  [ "$arg" != "--max-time" ] || has_timeout=1
+  url="$arg"
+done
+[ "$has_timeout" -eq 1 ] || { echo "curl invoked without --max-time" >&2; exit 98; }
+case "$CALLER_CASE" in
+  discover-curl-error)
+    exit 22 ;;
+  discover-cursor-loop)
+    echo '{"items":[{"grant_field":"allowed_models"}],"next_cursor":"stuck"}' ;;
+  discover-success|discover-missing-p2)
+    case "$url" in
+      *"cursor=page2"*)
+        echo '{"items":[{"grant_field":"allowed_tools"}],"next_cursor":null}' ;;
+      *)
+        echo '{"items":[{"grant_field":"allowed_models"}],"next_cursor":"page2"}' ;;
+    esac ;;
+  *)
+    echo "unexpected curl invocation in $CALLER_CASE" >&2; exit 97 ;;
+esac
+SH
+chmod +x "$WORK/bin/curl"
+
+unset BUSBAR_EXPECTED_GRANT_FIELDS
+for scenario in discover-success discover-missing-p2 discover-curl-error discover-cursor-loop; do
+  export CALLER_CASE=$scenario CALLER_STATE="$WORK/$scenario.applied"
+  if bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/admin" >"$WORK/$scenario.log" 2>&1; then
+    [ "$scenario" = discover-success ] || { cat "$WORK/$scenario.log"; echo "$scenario passed unexpectedly" >&2; exit 1; }
+    grep -q 'INTEGRATION OK' "$WORK/$scenario.log"
+  else
+    [ "$scenario" != discover-success ] || { cat "$WORK/$scenario.log"; exit 1; }
+    case "$scenario" in
+      discover-missing-p2)
+        grep -q 'FAIL: keys create --no-pools produced grants=' "$WORK/$scenario.log" ;;
+      discover-curl-error)
+        grep -q 'FAIL: failed to discover plane grant fields' "$WORK/$scenario.log" ;;
+      discover-cursor-loop)
+        grep -q 'FAIL: GET /kinds pagination repeated cursor: stuck' "$WORK/$scenario.log" ;;
+    esac
+  fi
+  if [ -f "$CALLER_STATE.pid" ]; then
+    pid=$(cat "$CALLER_STATE.pid")
+    if kill -0 "$pid" 2>/dev/null; then echo "fixture gateway leaked: $pid" >&2; exit 1; fi
+    rm "$CALLER_STATE.pid"
+  fi
+done
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'discovery failure leaked temporary credentials' >&2; exit 1; }

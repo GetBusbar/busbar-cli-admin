@@ -160,13 +160,14 @@ if grep -q '^push' "$WORK/calls"; then echo 'replayed retry pushed' >&2; exit 1;
 git -C "$WORK/client" tag -d v0.2.3 >/dev/null
 
 # 9. Existing tag signed by an unauthorized key (k2) is refused before push even when
-# repo-local gpg.ssh.program is poisoned to `true` (R3-M1 negative control).
+# repo-local gpg.ssh.program is poisoned to `true` or BUSBAR_ALLOWED_SIGNERS points at k2.
+printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k2.pub")" > "$WORK/rogue_signers"
 git -C "$WORK/client" tag -d v0.2.4 >/dev/null
 git -C "$WORK/client" -c gpg.format=ssh -c user.signingkey="$WORK/k2" tag -s -m "unauthorized" v0.2.4 "$release_commit"
 git -C "$WORK/client" config gpg.ssh.program true
 : > "$WORK/calls"
-if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unauth.log" 2>&1; then
-  echo 'retry accepted a tag signed by an unauthorized key' >&2; exit 1
+if (cd "$WORK/client" && BUSBAR_ALLOWED_SIGNERS="$WORK/rogue_signers" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unauth.log" 2>&1; then
+  echo 'retry accepted a tag signed by an unauthorized key or honored BUSBAR_ALLOWED_SIGNERS' >&2; exit 1
 fi
 grep -q 'failed signature verification' "$WORK/unauth.log"
 if grep -q '^push' "$WORK/calls"; then echo 'unauthorized retry pushed' >&2; exit 1; fi

@@ -822,3 +822,239 @@ fn config_shapes_match_the_spec() {
         },
     );
 }
+
+struct ClientOperation {
+    method: &'static str,
+    path: &'static str,
+    req_schema: Option<&'static str>,
+    resp_status: &'static str,
+    resp_schema: Option<&'static str>,
+    query_params: &'static [&'static str],
+}
+
+const CLIENT_OPERATIONS: &[ClientOperation] = &[
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/info",
+        req_schema: None,
+        resp_status: "200",
+        resp_schema: Some("InfoView"),
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/keys",
+        req_schema: None,
+        resp_status: "200",
+        resp_schema: Some("KeyPageView"),
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/keys",
+        req_schema: Some("CreateKeyReq"),
+        resp_status: "201",
+        resp_schema: Some("CreatedKeyView"),
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/keys/{id}",
+        req_schema: None,
+        resp_status: "200",
+        resp_schema: Some("KeyView"),
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/keys/{id}/rotate",
+        req_schema: None,
+        resp_status: "200",
+        resp_schema: Some("RotatedKeyView"),
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/keys/{id}/revoke",
+        req_schema: None,
+        resp_status: "200",
+        resp_schema: Some("RevokeView"),
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "delete",
+        path: "/api/v1/admin/keys/{id}",
+        req_schema: None,
+        resp_status: "204",
+        resp_schema: None,
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/hooks",
+        req_schema: None,
+        resp_status: "200",
+        resp_schema: Some("Page_HookView"),
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/plugins",
+        req_schema: None,
+        resp_status: "200",
+        resp_schema: Some("Page_PluginView"),
+        query_params: &["type"],
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/plugins",
+        req_schema: Some("InstallPluginReq"),
+        resp_status: "201",
+        resp_schema: Some("PluginInstallView"),
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/plugins/inspect",
+        req_schema: Some("InspectPluginReq"),
+        resp_status: "200",
+        resp_schema: Some("PluginSchemaView"),
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/plugins/reload",
+        req_schema: None,
+        resp_status: "200",
+        resp_schema: Some("PluginReloadView"),
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/kinds",
+        req_schema: None,
+        resp_status: "200",
+        resp_schema: Some("KindsPage"),
+        query_params: &["category", "cursor"],
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/config",
+        req_schema: None,
+        resp_status: "200",
+        resp_schema: Some("EffectiveConfigView"),
+        query_params: &[],
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/config/apply",
+        req_schema: None,
+        resp_status: "200",
+        resp_schema: Some("ConfigApplyView"),
+        query_params: &[],
+    },
+];
+
+fn check_client_operations(spec: &serde_json::Value) -> Result<(), String> {
+    let paths = spec["paths"]
+        .as_object()
+        .ok_or_else(|| "OpenAPI spec missing `paths` object".to_string())?;
+    for op in CLIENT_OPERATIONS {
+        let item = paths
+            .get(op.path)
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| format!("missing path {}", op.path))?;
+        let method_obj = item
+            .get(op.method)
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| format!("missing operation {} {}", op.method.to_uppercase(), op.path))?;
+        if let Some(req_name) = op.req_schema {
+            let expected = format!("#/components/schemas/{req_name}");
+            let actual = method_obj
+                .get("requestBody")
+                .and_then(|b| b.pointer("/content/application~1json/schema/$ref"))
+                .and_then(|v| v.as_str());
+            if actual != Some(expected.as_str()) {
+                return Err(format!(
+                    "{} {}: requestBody schema mismatch (expected {expected}, got {actual:?})",
+                    op.method.to_uppercase(),
+                    op.path
+                ));
+            }
+        }
+        let resp = method_obj
+            .get("responses")
+            .and_then(|r| r.get(op.resp_status))
+            .ok_or_else(|| {
+                format!(
+                    "{} {}: missing {} response",
+                    op.method.to_uppercase(),
+                    op.path,
+                    op.resp_status
+                )
+            })?;
+        if let Some(resp_name) = op.resp_schema {
+            let expected = format!("#/components/schemas/{resp_name}");
+            let actual = resp
+                .pointer("/content/application~1json/schema/$ref")
+                .and_then(|v| v.as_str());
+            if actual != Some(expected.as_str()) {
+                return Err(format!(
+                    "{} {} ({}): response schema mismatch (expected {expected}, got {actual:?})",
+                    op.method.to_uppercase(),
+                    op.path,
+                    op.resp_status
+                ));
+            }
+        }
+        for &param in op.query_params {
+            let declared = method_obj
+                .get("parameters")
+                .and_then(|p| p.as_array())
+                .map(|arr| {
+                    arr.iter().any(|p| {
+                        p.get("in").and_then(|v| v.as_str()) == Some("query")
+                            && p.get("name").and_then(|v| v.as_str()) == Some(param)
+                    })
+                })
+                .unwrap_or(false);
+            if !declared {
+                return Err(format!(
+                    "{} {}: missing query parameter `{param}`",
+                    op.method.to_uppercase(),
+                    op.path
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn all_client_operations_are_bound_in_openapi_paths() {
+    if let Err(err) = check_client_operations(spec()) {
+        panic!("OpenAPI operation binding check failed: {err}");
+    }
+}
+
+#[test]
+fn spec_contract_rejects_removed_plugins_inspect_operation() {
+    // Removing POST /api/v1/admin/plugins/inspect while keeping InspectPluginReq and
+    // PluginSchemaView in components.schemas must fail the contract gate.
+    let mut mutated = spec().clone();
+    mutated["paths"]
+        .as_object_mut()
+        .expect("paths object")
+        .remove("/api/v1/admin/plugins/inspect");
+    assert!(
+        mutated["components"]["schemas"]["InspectPluginReq"].is_object()
+            && mutated["components"]["schemas"]["PluginSchemaView"].is_object(),
+        "fixture must keep component schemas present"
+    );
+    let err = check_client_operations(&mutated)
+        .expect_err("removed /api/v1/admin/plugins/inspect operation must fail contract gate");
+    assert!(
+        err.contains("/api/v1/admin/plugins/inspect"),
+        "unexpected error: {err}"
+    );
+}

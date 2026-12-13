@@ -31,7 +31,7 @@ untracked_inputs=$(git -C "$ROOT" ls-files --others --exclude=/target/)
 [ -z "$untracked_inputs" ] || {
   echo "untracked inputs outside /target/ must be preserved outside the release checkout before releasing" >&2; exit 1;
 }
-ALLOWED_SIGNERS=${BUSBAR_ALLOWED_SIGNERS:-$ROOT/release/allowed_signers}
+ALLOWED_SIGNERS="$ROOT/release/allowed_signers"
 [ -f "$ALLOWED_SIGNERS" ] && [ -s "$ALLOWED_SIGNERS" ] || {
   echo "authorized signers file is missing or empty: $ALLOWED_SIGNERS" >&2; exit 1;
 }
@@ -160,7 +160,7 @@ printf '%s\n' "$CORE_VER" > "$ROOT/.busbar-core"
 if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   current=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"/v\1/p' Cargo.toml | head -n1)
   if [ -n "$current" ] && [ "$(git -C "$ROOT" log -1 --format=%s)" = "release: $current — refresh openapi.json to busbar $CORE_TAG" ]; then
-    BUSBAR_ALLOWED_SIGNERS="$ALLOWED_SIGNERS" bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
+    bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
     [ "$(git -C "$ROOT" rev-parse HEAD)" = "$candidate_commit" ] || {
       echo "HEAD moved during release qualification" >&2; exit 1;
     }
@@ -173,7 +173,7 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   exit 0
 fi
 
-BUSBAR_ALLOWED_SIGNERS="$ALLOWED_SIGNERS" bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
+bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
 
 latest=
 read -r latest < <(git -C "$ROOT" tag -l 'v*' --sort=-v:refname) || true

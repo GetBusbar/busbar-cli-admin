@@ -79,13 +79,15 @@ fi
 grep -q 'must be a signed annotated tag object' "$WORK/output"
 [ ! -s "$WORK/calls" ]
 
-# 3. Core tag signed by unauthorized key k2 (even with a poisoned repo-local gpg.ssh.program=true)
+# 3. Core tag signed by unauthorized key k2 (even with a poisoned repo-local gpg.ssh.program=true
+# or an inherited BUSBAR_ALLOWED_SIGNERS env var pointing at a file authorizing k2)
+printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k2.pub")" > "$WORK/rogue_signers"
 git -C "$WORK/core" tag -d v1.6.0 >/dev/null
 git -C "$WORK/core" -c user.signingkey="$WORK/k2" tag -s -m "forged" v1.6.0 HEAD
 git -C "$WORK/core" config gpg.ssh.program true
 : > "$WORK/calls"
-if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
-  echo "qualify-release accepted core tag signed by unauthorized key" >&2; exit 1
+if (cd "$WORK/client" && BUSBAR_ALLOWED_SIGNERS="$WORK/rogue_signers" bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+  echo "qualify-release accepted core tag signed by unauthorized key or honored BUSBAR_ALLOWED_SIGNERS" >&2; exit 1
 fi
 grep -q 'failed signature verification' "$WORK/output"
 [ ! -s "$WORK/calls" ]

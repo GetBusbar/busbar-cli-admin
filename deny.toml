@@ -1,10 +1,11 @@
-# cargo-deny policy for GetBusbar/busbar-cli-admin (`busbar-admin`).
+# Dependency policy for GetBusbar/busbar-cli-admin (`busbar-admin`).
 # Enforces single-crypto-module hygiene (AWS-LC via aws-lc-rs only; no ring, chacha20,
-# quinn, RustCrypto, OpenSSL, or native-tls) and crates.io-only sources.
-
-[advisories]
-version = 2
-ignore = []
+# quinn, RustCrypto, OpenSSL, or native-tls), allowed SPDX licenses, and crates.io-only sources.
+#
+# Every section below ([licenses], [bans], [sources]) is parsed and enforced offline during
+# `cargo test --locked` (in CI and `scripts/qualify-release.sh`) by
+# `transport_tests::deny_toml_policy_is_enforced_across_all_builds`, and remains valid
+# `cargo-deny` configuration for `cargo deny check bans licenses sources`.
 
 [licenses]
 version = 2
@@ -20,6 +21,7 @@ allow = [
     "Zlib",
     "CDLA-Permissive-2.0",
     "Unlicense",
+    "OpenSSL", # required by aws-lc-fips-sys BoringSSL/SSLeay license notice; openssl/openssl-sys crates remain banned below
 ]
 confidence-threshold = 0.9
 
@@ -52,18 +54,30 @@ deny = [
     { crate = "chacha20", reason = "No standalone chacha20 crate; AWS-LC only" },
     { crate = "jsonwebtoken", reason = "No jsonwebtoken crate" },
     { crate = "aws-lc-rs", wrappers = ["busbar-admin", "rustls", "rustls-webpki"], reason = "Single AWS-LC crypto module only" },
-    { crate = "sha2", reason = "No RustCrypto sha2" },
     { crate = "sha1", reason = "No RustCrypto sha1" },
+    { crate = "sha2", reason = "No RustCrypto sha2" },
+    { crate = "sha3", reason = "No RustCrypto sha3" },
     { crate = "hmac", reason = "No RustCrypto hmac" },
     { crate = "md5", reason = "No md5 crate" },
     { crate = "md-5", reason = "No md-5 crate" },
     { crate = "digest", reason = "No RustCrypto digest stack" },
-    { crate = "ed25519-dalek", reason = "No RustCrypto Ed25519" },
-    { crate = "p256", reason = "No RustCrypto ECDSA" },
-    { crate = "p384", reason = "No RustCrypto ECDSA" },
-    { crate = "rsa", reason = "No RustCrypto RSA" },
+    { crate = "aes", reason = "No RustCrypto AES" },
     { crate = "aes-gcm", reason = "No RustCrypto AEAD" },
     { crate = "chacha20poly1305", reason = "No RustCrypto AEAD" },
+    { crate = "cipher", reason = "No RustCrypto cipher" },
+    { crate = "hkdf", reason = "No RustCrypto HKDF" },
+    { crate = "pbkdf2", reason = "No RustCrypto PBKDF2" },
+    { crate = "ed25519", reason = "No RustCrypto Ed25519" },
+    { crate = "ed25519-dalek", reason = "No RustCrypto Ed25519" },
+    { crate = "curve25519-dalek", reason = "No RustCrypto Curve25519" },
+    { crate = "x25519-dalek", reason = "No RustCrypto X25519" },
+    { crate = "p256", reason = "No RustCrypto ECDSA" },
+    { crate = "p384", reason = "No RustCrypto ECDSA" },
+    { crate = "p521", reason = "No RustCrypto ECDSA" },
+    { crate = "rsa", reason = "No RustCrypto RSA" },
+    { crate = "blake2", reason = "No RustCrypto BLAKE2" },
+    { crate = "blake3", reason = "No standalone BLAKE3" },
+    { crate = "rcgen", reason = "No X.509 cert generator in CLI" },
 ]
 
 features = [

@@ -1,3 +1,11 @@
-# Only the checkout's pool guard receives this fallback on protected refs.
+# Fail closed on protected non-MR refs even if the protected group variable
+# BUSBAR_POOL_SUFFIX is absent: every job whose effective tags interpolate
+# BUSBAR_POOL_SUFFIX receives "-protected" from this protected-ref include.
+rust-check:
+  variables: {BUSBAR_POOL_SUFFIX: "-protected"}
+
+rust-fips-check:
+  variables: {BUSBAR_POOL_SUFFIX: "-protected"}
+
 ci-pool-tags:
   variables: {BUSBAR_POOL_SUFFIX: "-protected"}

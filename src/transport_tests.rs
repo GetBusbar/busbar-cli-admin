@@ -1124,19 +1124,27 @@ fn tls_handshake_error_reports_tls_failure_not_unreachable() {
     let worker = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let mut hello = [0u8; 512];
+        // Drain the full hybrid PQ ClientHello (~2.6 KiB) before replying so the kernel never
+        // sends a TCP RST on close.
+        let mut hello = [0u8; 8192];
         let _ = stream.read(&mut hello);
-        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
-        let _ = stream.shutdown(std::net::Shutdown::Write);
+        // TLS fatal handshake_failure(40) alert record.
+        let _ = stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+        let _ = stream.flush();
+        let _ = stream.read(&mut hello);
     });
     let client = Client::new(&format!("https://{address}"), "token", Tls::default()).unwrap();
     let err = client
         .info()
-        .expect_err("non-TLS reply on https endpoint must fail TLS handshake");
+        .expect_err("TLS alert on https endpoint must fail TLS handshake");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("TLS handshake with"),
         "expected distinct TLS handshake error, got: {msg}"
+    );
+    assert!(
+        msg.contains("HandshakeFailure") || msg.contains("alert"),
+        "expected underlying rustls alert detail, got: {msg}"
     );
     assert!(
         !msg.contains("no gateway reachable"),

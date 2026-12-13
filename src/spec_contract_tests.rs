@@ -239,6 +239,16 @@ fn schema_accepts(
             .iter()
             .all(|variant| schema_accepts(spec, variant, value));
     }
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+        if !allowed.contains(value) {
+            return false;
+        }
+    }
+    if let Some(expected) = schema.get("const") {
+        if value != expected {
+            return false;
+        }
+    }
     if let Some(types) = schema.get("type").and_then(Value::as_array) {
         return types.iter().any(|kind| {
             let mut variant = schema.clone();

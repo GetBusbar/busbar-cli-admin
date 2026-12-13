@@ -901,10 +901,12 @@ impl PlaneGrants {
         self.0.iter()
     }
 
+    #[cfg(test)]
     pub fn get(&self, field: &str) -> Option<&Option<Vec<String>>> {
         self.0.get(field)
     }
 
+    #[cfg(test)]
     pub fn insert(&mut self, field: String, items: Option<Vec<String>>) {
         self.0.insert(field, items);
     }

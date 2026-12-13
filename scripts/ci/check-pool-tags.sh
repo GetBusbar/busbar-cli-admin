@@ -1,118 +1,96 @@
 #!/usr/bin/env bash
-# Refuse any literal unprotected class tag (native, nix, linux, x86) in a GitLab CI YAML file,
-# covering single-line and multiline flow lists (whether `[` opens on the `tags:` line or on a
-# subsequent indented line, with or without YAML anchors) and block-sequence lists.
+# Refuse any literal unprotected class tag (native, nix, linux, x86) anywhere under a `tags` key
+# in a GitLab CI YAML file, using Ruby's libyaml AST parser (Psych.parse_stream) so quoted keys,
+# flow mappings, explicit keys, anchors/aliases, merge keys, duplicate keys, multi-document
+# streams, and multiline sequences are all parsed according to YAML semantics without
+# deserializing Ruby objects.
 set -euo pipefail
 TARGET=${1:-.gitlab-ci.yml}
-bad=$(awk '
-  function strip_yaml_comment(s,    i, c, in_s, in_d, out) {
-    in_s = 0; in_d = 0; out = ""
-    for (i = 1; i <= length(s); i++) {
-      c = substr(s, i, 1)
-      if (in_s) {
-        if (c == "\x27") in_s = 0
-        out = out c
-      } else if (in_d) {
-        if (c == "\\" && i < length(s)) {
-          out = out c substr(s, i + 1, 1)
-          i++
-          continue
-        }
-        if (c == "\"") in_d = 0
-        out = out c
-      } else {
-        if (c == "\x27") { in_s = 1; out = out c }
-        else if (c == "\"") { in_d = 1; out = out c }
-        else if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[ \t]/)) { break }
-        else { out = out c }
-      }
-    }
-    return out
-  }
-  function check_tag(raw, line_no, full_line,    t) {
-    t = raw
-    gsub(/^[[:space:]]+|[[:space:]]+$/, "", t)
-    gsub(/^["\x27]|["\x27]$/, "", t)
-    if (t ~ /^(native|nix|linux|x86)$/) {
-      print FILENAME ":" line_no ": " full_line
-    }
-  }
-  function check_flow_segment(seg, line_no, full_line,    n, i, arr) {
-    n = split(seg, arr, ",")
-    for (i = 1; i <= n; i++) check_tag(arr[i], line_no, full_line)
-  }
-  function enter_flow(rest, line_no, full_line,    close_pos) {
-    sub(/^[[:space:]]*\[/, "", rest)
-    close_pos = index(rest, "]")
-    if (close_pos > 0) {
-      check_flow_segment(substr(rest, 1, close_pos - 1), line_no, full_line)
-      in_flow = 0
-    } else {
-      check_flow_segment(rest, line_no, full_line)
-      in_flow = 1
-    }
-  }
-  in_flow {
-    clean = strip_yaml_comment($0)
-    close_pos = index(clean, "]")
-    if (close_pos > 0) {
-      check_flow_segment(substr(clean, 1, close_pos - 1), FNR, $0)
-      in_flow = 0
-    } else {
-      check_flow_segment(clean, FNR, $0)
-    }
-    next
-  }
-  /^[[:space:]]*tags:[[:space:]]*/ {
-    in_tags = 0
-    clean = strip_yaml_comment($0)
-    match($0, /^[[:space:]]*/)
-    tags_indent = RLENGTH
-    rest = clean
-    sub(/^[[:space:]]*tags:[[:space:]]*/, "", rest)
-    # Strip optional YAML anchor (&name) or tag (!tag) prefix.
-    while (rest ~ /^(&[^[:space:]]+|![^[:space:]]+)[[:space:]]*/) {
-      sub(/^(&[^[:space:]]+|![^[:space:]]+)[[:space:]]*/, "", rest)
-    }
-    if (rest ~ /^\[/) {
-      enter_flow(rest, FNR, $0)
-    } else if (rest == "") {
-      in_tags = 1
-    } else {
-      check_tag(rest, FNR, $0)
-    }
-    next
-  }
-  in_tags {
-    if ($0 ~ /^[[:space:]]*(#.*)?$/) next
-    match($0, /^[[:space:]]*/)
-    if (RLENGTH <= tags_indent && $0 !~ /^[[:space:]]*-/) {
-      in_tags = 0
-      next
-    }
-    clean = strip_yaml_comment($0)
-    sub(/^[[:space:]]+/, "", clean)
-    while (clean ~ /^(&[^[:space:]]+|![^[:space:]]+)[[:space:]]*/) {
-      sub(/^(&[^[:space:]]+|![^[:space:]]+)[[:space:]]*/, "", clean)
-    }
-    if (clean ~ /^\[/) {
-      in_tags = 0
-      enter_flow(clean, FNR, $0)
-    } else if (clean ~ /^-[[:space:]]+/) {
-      sub(/^-[[:space:]]+/, "", clean)
-      if (clean ~ /^\[/) {
-        enter_flow(clean, FNR, $0)
-      } else {
-        check_tag(clean, FNR, $0)
-      }
-    } else {
-      check_tag(clean, FNR, $0)
-      in_tags = 0
-    }
-  }
-' "$TARGET")
-if [ -n "$bad" ]; then
-  echo "FAIL: protected-ref pipelines would run these on an unprotected runner (write the tag with the BUSBAR_POOL_SUFFIX suffix):" >&2
-  echo "$bad" >&2
+command -v ruby >/dev/null 2>&1 || {
+  echo "FAIL: ruby is required to parse YAML in check-pool-tags.sh" >&2
   exit 1
-fi
+}
+ruby -rpsych -e '
+  path = ARGV[0]
+  raw = File.read(path)
+  stream = Psych.parse_stream(raw, filename: path)
+  unprotected = /\A(native|nix|linux|x86)\z/
+  bad = []
+
+  stream.children.each_with_index do |doc, doc_idx|
+    anchors = {}
+    collect_anchors = lambda do |node|
+      next unless node
+      if !node.is_a?(Psych::Nodes::Alias) && node.respond_to?(:anchor) && node.anchor
+        anchors[node.anchor] = node
+      end
+      node.children&.each { |c| collect_anchors.call(c) }
+    end
+    collect_anchors.call(doc.root)
+
+    resolve = lambda do |node, seen|
+      while node.is_a?(Psych::Nodes::Alias)
+        name = node.anchor
+        break if seen.include?(name) || !anchors.key?(name)
+        seen = seen + [name]
+        node = anchors[name]
+      end
+      [node, seen]
+    end
+
+    check_tag_node = lambda do |node, loc, seen|
+      node, seen = resolve.call(node, seen)
+      case node
+      when Psych::Nodes::Scalar
+        s = node.value.to_s.strip
+        bad << "#{path}: #{loc} = #{s.inspect}" if unprotected.match?(s)
+      when Psych::Nodes::Sequence
+        node.children.each_with_index do |item, idx|
+          check_tag_node.call(item, "#{loc}[#{idx}]", seen)
+        end
+      when Psych::Nodes::Mapping
+        node.children.each_slice(2) do |k, v|
+          check_tag_node.call(v, loc, seen)
+        end
+      end
+    end
+
+    walk = lambda do |node, loc, seen|
+      node, seen = resolve.call(node, seen)
+      case node
+      when Psych::Nodes::Mapping
+        node.children.each_slice(2) do |k, v|
+          k_res, k_seen = resolve.call(k, seen)
+          if k_res.is_a?(Psych::Nodes::Scalar)
+            key = k_res.value.to_s
+            next_loc = loc.empty? ? key : "#{loc}.#{key}"
+            if key == "tags"
+              check_tag_node.call(v, next_loc, seen)
+            elsif key == "<<"
+              # Follow YAML merge targets (single mapping alias or sequence of aliases).
+              walk.call(v, loc, seen)
+            else
+              walk.call(v, next_loc, seen)
+            end
+          else
+            walk.call(k_res, loc, k_seen)
+            walk.call(v, loc, seen)
+          end
+        end
+      when Psych::Nodes::Sequence
+        node.children.each_with_index do |item, idx|
+          walk.call(item, "#{loc}[#{idx}]", seen)
+        end
+      end
+    end
+
+    prefix = stream.children.length > 1 ? "doc[#{doc_idx}]" : ""
+    walk.call(doc.root, prefix, []) if doc.root
+  end
+
+  unless bad.empty?
+    warn "FAIL: protected-ref pipelines would run these on an unprotected runner (write the tag with the BUSBAR_POOL_SUFFIX suffix):"
+    bad.each { |b| warn b }
+    exit 1
+  end
+' "$TARGET"

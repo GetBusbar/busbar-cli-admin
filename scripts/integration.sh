@@ -187,18 +187,42 @@ pass "keys create ($KID)"
 pass "keys get (active)"
 
 # The --no-pools fail-open-on-privilege fix: an explicit empty allow-list must survive as []
-# (no items granted) on mint AND on subsequent GET/list readback, NEVER as null or non-empty.
+# (no items granted) on mint AND on subsequent GET/list readback, NEVER as null or non-empty,
+# matching every plane grant field declared by the gateway independently of the mint response.
+EXPECTED_NP_GRANTS=""
+if [ -n "${BUSBAR_EXPECTED_GRANT_FIELDS:-}" ]; then
+  EXPECTED_NP_GRANTS=$(
+    printf '%s\n' "$BUSBAR_EXPECTED_GRANT_FIELDS" |
+      jq -Rc 'split(",") | map(gsub("^[ \t]+|[ \t]+$"; "") | select(length > 0)) | sort | map({key: ., value: []}) | from_entries'
+  )
+elif [ "$GRAMMAR" = "v1.6.0" ]; then
+  # Query GET /api/v1/admin/kinds?category=plane directly (token via stdin config, never argv).
+  if printf 'header = "x-admin-token: %s"\n' "$BUSBAR_ADMIN_TOKEN" |
+       curl -fsS --config - "${BUSBAR_ENDPOINT}/api/v1/admin/kinds?category=plane" > "$WORK/kinds-plane.json" 2>/dev/null; then
+    EXPECTED_NP_GRANTS=$(
+      jq -c '[.items[].grant_field | select(type == "string" and test("^allowed_[a-z][a-z0-9_]*$"))] | unique | sort | map({key: ., value: []}) | from_entries' "$WORK/kinds-plane.json"
+    )
+    rm -f "$WORK/kinds-plane.json"
+  fi
+fi
+
 "$ADM" keys create audit-only --no-pools --json > "$WORK/no-pools.json"
-if ! jq -e '
-  [to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] as $grants |
-  ($grants | length > 0) and all($grants[]; .value == [])
-' "$WORK/no-pools.json" >/dev/null; then
-  NP=$(jq -c '[to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] | from_entries' "$WORK/no-pools.json")
-  rm -f "$WORK/no-pools.json"
-  fail "keys create --no-pools produced grants=$NP (expected explicit empty [] allow-lists — non-empty/null is a privilege fail-open)"
+NP_GRANTS=$(jq -c '[to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] | sort_by(.key) | from_entries' "$WORK/no-pools.json")
+if [ -n "$EXPECTED_NP_GRANTS" ] && [ "$EXPECTED_NP_GRANTS" != "{}" ]; then
+  if [ "$NP_GRANTS" != "$EXPECTED_NP_GRANTS" ]; then
+    rm -f "$WORK/no-pools.json"
+    fail "keys create --no-pools produced grants=$NP_GRANTS (expected $EXPECTED_NP_GRANTS — missing or non-empty grants are a privilege/completeness failure)"
+  fi
+else
+  if ! jq -e '
+    [to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] as $grants |
+    ($grants | length > 0) and all($grants[]; .value == [])
+  ' "$WORK/no-pools.json" >/dev/null; then
+    rm -f "$WORK/no-pools.json"
+    fail "keys create --no-pools produced grants=$NP_GRANTS (expected explicit empty [] allow-lists — non-empty/null is a privilege fail-open)"
+  fi
 fi
 NP_ID=$(jq -er '.id' "$WORK/no-pools.json")
-NP_GRANTS=$(jq -c '[to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] | sort_by(.key) | from_entries' "$WORK/no-pools.json")
 rm -f "$WORK/no-pools.json"
 "$ADM" keys get "$NP_ID" --json | jq -e --argjson expected "$NP_GRANTS" '
   ([to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] | sort_by(.key) | from_entries) == $expected

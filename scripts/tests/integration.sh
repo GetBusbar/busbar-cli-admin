@@ -60,6 +60,7 @@ case "$1 ${2:-}" in
       throwaway) echo '{"id":"key2"}' ;;
       audit-only)
         if [ "$CALLER_CASE" = no-pools-null ]; then echo '{"id":"audit","allowed_models":null,"allowed_tools":[]}';
+        elif [ "$CALLER_CASE" = mint-lost-grants ]; then echo '{"id":"audit","allowed_models":[]}';
         else echo '{"id":"audit","allowed_models":[],"allowed_tools":[]}'; fi ;;
       *) [ "$CALLER_CASE" != no-token ] || { echo '{"id":"key1"}'; exit 0; }
         printf '{"id":"key'\''1","token":"fixture-original-credential"}\n' ;;
@@ -67,13 +68,15 @@ case "$1 ${2:-}" in
   'keys get')
     if [ "${3:-}" = audit ]; then
       # Drop only one of two explicit grant fields to prove partial loss is caught.
-      if [ "$CALLER_CASE" = get-lost-grants ]; then echo '{"id":"audit","state":"active","allowed_models":[]}';
+      if [ "$CALLER_CASE" = get-lost-grants ] || [ "$CALLER_CASE" = mint-lost-grants ]; then echo '{"id":"audit","state":"active","allowed_models":[]}';
       else echo '{"id":"audit","state":"active","allowed_models":[],"allowed_tools":[]}'; fi
     elif [ -f "$CALLER_STATE.revoked" ]; then echo '{"state":"revoked"}';
     else echo '{"state":"active"}'; fi ;;
   'keys list')
     audit_item='{"id":"audit","allowed_models":[],"allowed_tools":[]}'
-    [ "$CALLER_CASE" != list-lost-grants ] || audit_item='{"id":"audit","allowed_models":[]}'
+    if [ "$CALLER_CASE" = list-lost-grants ] || [ "$CALLER_CASE" = mint-lost-grants ]; then
+      audit_item='{"id":"audit","allowed_models":[]}'
+    fi
     if [ "$CALLER_CASE" = delete-still-listed ]; then
       printf '{"items":[{"id":"key'\''1"},%s,{"id":"key2"}]}\n' "$audit_item"
     else
@@ -147,6 +150,7 @@ done
 chmod +x "$WORK/bin/"*
 export PATH="$WORK/bin:$PATH"
 export PYTHONOPTIMIZE=1
+export BUSBAR_EXPECTED_GRANT_FIELDS="allowed_models,allowed_tools"
 
 # Only the stubborn-child regression needs a deadline. Ordinary runs have no timer.
 run_driver() {
@@ -169,7 +173,7 @@ run_driver() {
   done
   wait "$child"
 }
-for scenario in refuse false-ack stale stale-generation no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null get-lost-grants list-lost-grants delete-still-listed exited success stubborn; do
+for scenario in refuse false-ack stale stale-generation no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null mint-lost-grants get-lost-grants list-lost-grants delete-still-listed exited success stubborn; do
   export CALLER_CASE=$scenario CALLER_STATE="$WORK/$scenario.applied"
   if run_driver >"$WORK/$scenario.log" 2>&1; then
     [[ "$scenario" = success || "$scenario" = stubborn ]] || { cat "$WORK/$scenario.log"; echo "$scenario passed unexpectedly" >&2; exit 1; }
@@ -190,7 +194,7 @@ for scenario in refuse false-ack stale stale-generation no-effect no-credential 
       grep -q 'FAIL: keys revoke: key is not revoked' "$WORK/$scenario.log" ;;
     no-token)
       grep -q 'keys create returned no signed token' "$WORK/$scenario.log" ;;
-    no-pools-null)
+    no-pools-null|mint-lost-grants)
       grep -q 'FAIL: keys create --no-pools produced grants=' "$WORK/$scenario.log" ;;
     get-lost-grants)
       grep -q 'FAIL: keys get for --no-pools key lost explicit empty allow-lists' "$WORK/$scenario.log" ;;
@@ -199,7 +203,7 @@ for scenario in refuse false-ack stale stale-generation no-effect no-credential 
     delete-still-listed)
       grep -q 'FAIL: deleted key still appears in the list' "$WORK/$scenario.log" ;;
   esac
-  if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != no-token && "$scenario" != no-pools-null && "$scenario" != get-lost-grants && "$scenario" != list-lost-grants && "$scenario" != delete-still-listed && "$scenario" != exited ]]; then
+  if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != no-token && "$scenario" != no-pools-null && "$scenario" != mint-lost-grants && "$scenario" != get-lost-grants && "$scenario" != list-lost-grants && "$scenario" != delete-still-listed && "$scenario" != exited ]]; then
     [ -f "$CALLER_STATE.invoked" ] || { cat "$WORK/$scenario.log"; echo 'apply was never exercised' >&2; exit 1; }
   else
     [ ! -f "$CALLER_STATE.invoked" ] || { echo "$scenario unexpectedly reached apply" >&2; exit 1; }

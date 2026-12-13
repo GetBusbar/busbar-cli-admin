@@ -150,14 +150,23 @@ fn inspect_view_tolerates_null_kind_and_absent_version() {
 }
 
 #[test]
-fn inspect_view_accepts_schema_property_named_like_serde_json_number_marker() {
-    let raw = r#"{"name":"p","trust":{"signature_present":true,"key_fingerprint":"SHA256:x","verdict":"trusted","keys_doc_version":1},"source":"manifest","schema":{"type":"object","properties":{"$serde_json::private::Number":{"type":"string"}}},"schema_error":null}"#;
+fn inspect_view_preserves_schema_marker_keys_and_exact_large_numbers() {
+    let raw = r#"{"name":"p","trust":{"signature_present":true,"key_fingerprint":"SHA256:x","verdict":"trusted","keys_doc_version":1},"source":"manifest","schema":{"type":"object","properties":{"$serde_json::private::Number":{"type":"integer","maximum":18446744073709551617}}},"schema_error":null}"#;
     let v: InspectView = serde_json::from_str(raw)
-        .expect("valid JSON Schema property named $serde_json::private::Number must decode");
-    let schema = v.schema.expect("schema present");
-    assert_eq!(
-        schema["properties"]["$serde_json::private::Number"]["type"],
-        "string"
+        .expect("valid JSON Schema with marker property and >u64::MAX bound must decode");
+    let schema = v.schema.as_deref().expect("schema present").get();
+    assert!(
+        schema.contains(r#""$serde_json::private::Number""#),
+        "marker key lost: {schema}"
+    );
+    assert!(
+        schema.contains("18446744073709551617"),
+        "exact integer > u64::MAX lost on decode: {schema}"
+    );
+    let reencoded = serde_json::to_string(&v).expect("InspectView must serialize");
+    assert!(
+        reencoded.contains("18446744073709551617"),
+        "exact integer > u64::MAX lost on re-serialization: {reencoded}"
     );
 }
 

@@ -1117,6 +1117,24 @@ fn config_show_preserves_opaque_serde_internal_keys_and_exact_numbers() {
         deep.len()
     );
     assert!(serde_json::from_slice::<serde::de::IgnoredAny>(&deep_out).is_ok());
+
+    // Shallow-but-wide JSON (depth 13 <= 64) that would exceed the 2x+4096 whitespace budget must
+    // also fall back to verbatim linear output.
+    let wide_inner = vec!["1"; 400].join(",");
+    let wide = format!("{}[{}]{}", "[".repeat(12), wide_inner, "]".repeat(12));
+    assert!(
+        !should_pretty_print_raw_json(&wide),
+        "shallow wide array exceeding 2x+4096 whitespace budget must trigger verbatim fallback"
+    );
+    let mut wide_out = Vec::new();
+    write_pretty_raw_json(&wide, &mut wide_out).unwrap();
+    assert!(
+        wide_out.len() <= wide.len() + 1,
+        "shallow wide config expanded beyond linear bound: {} vs {}",
+        wide_out.len(),
+        wide.len()
+    );
+    assert!(serde_json::from_slice::<serde::de::IgnoredAny>(&wide_out).is_ok());
 }
 
 #[test]

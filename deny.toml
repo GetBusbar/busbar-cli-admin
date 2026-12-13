@@ -21,6 +21,7 @@ allow = [
     "Zlib",
     "CDLA-Permissive-2.0",
     "Unlicense",
+    "OpenSSL", # required by aws-lc-fips-sys BoringSSL/SSLeay license notice; openssl/openssl-sys crates remain banned below
 ]
 confidence-threshold = 0.9
 

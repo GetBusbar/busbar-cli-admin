@@ -54,7 +54,10 @@ for sample in \
   'job:\n  tags:\n    - "nix"\n' \
   'job:\n  tags: [linux]\n' \
   'job:\n  tags: [\n    "linux"\n  ]\n' \
-  "job:\n  tags: [\n    \"foo\",\n    'native' # inline comment\n  ]\n"; do
+  "job:\n  tags: [\n    \"foo\",\n    'native' # inline comment\n  ]\n" \
+  'job:\n  tags:\n    ["linux"]\n' \
+  'job:\n  tags:\n    [\n      "native"\n    ]\n' \
+  'job:\n  tags: &t ["x86"]\n'; do
   printf '%b' "$sample" > "$tmp_ci/bad.yml"
   if bash "$ROOT/scripts/ci/check-pool-tags.sh" "$tmp_ci/bad.yml" >/dev/null 2>&1; then
     refuse "check-pool-tags.sh failed to reject unprotected tag fixture: $sample"

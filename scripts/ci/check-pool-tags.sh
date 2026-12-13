@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Refuse any literal unprotected class tag (native, nix, linux, x86) in a GitLab CI YAML file,
-# covering single-line and multiline flow lists (`tags: ["linux"]`, `tags: [\n  "linux"\n]`,
-# `tags: [foo, 'native']`) and block-sequence lists (`tags:\n  - "linux"`).
+# covering single-line and multiline flow lists (whether `[` opens on the `tags:` line or on a
+# subsequent indented line, with or without YAML anchors) and block-sequence lists.
 set -euo pipefail
 TARGET=${1:-.gitlab-ci.yml}
 bad=$(awk '
@@ -41,6 +41,17 @@ bad=$(awk '
     n = split(seg, arr, ",")
     for (i = 1; i <= n; i++) check_tag(arr[i], line_no, full_line)
   }
+  function enter_flow(rest, line_no, full_line,    close_pos) {
+    sub(/^[[:space:]]*\[/, "", rest)
+    close_pos = index(rest, "]")
+    if (close_pos > 0) {
+      check_flow_segment(substr(rest, 1, close_pos - 1), line_no, full_line)
+      in_flow = 0
+    } else {
+      check_flow_segment(rest, line_no, full_line)
+      in_flow = 1
+    }
+  }
   in_flow {
     clean = strip_yaml_comment($0)
     close_pos = index(clean, "]")
@@ -52,23 +63,24 @@ bad=$(awk '
     }
     next
   }
-  /^[[:space:]]*tags:[[:space:]]*\[/ {
+  /^[[:space:]]*tags:[[:space:]]*/ {
     in_tags = 0
     clean = strip_yaml_comment($0)
-    sub(/^[[:space:]]*tags:[[:space:]]*\[/, "", clean)
-    close_pos = index(clean, "]")
-    if (close_pos > 0) {
-      check_flow_segment(substr(clean, 1, close_pos - 1), FNR, $0)
-    } else {
-      check_flow_segment(clean, FNR, $0)
-      in_flow = 1
-    }
-    next
-  }
-  /^[[:space:]]*tags:[[:space:]]*(#.*)?$/ {
-    in_tags = 1
     match($0, /^[[:space:]]*/)
     tags_indent = RLENGTH
+    rest = clean
+    sub(/^[[:space:]]*tags:[[:space:]]*/, "", rest)
+    # Strip optional YAML anchor (&name) or tag (!tag) prefix.
+    while (rest ~ /^(&[^[:space:]]+|![^[:space:]]+)[[:space:]]*/) {
+      sub(/^(&[^[:space:]]+|![^[:space:]]+)[[:space:]]*/, "", rest)
+    }
+    if (rest ~ /^\[/) {
+      enter_flow(rest, FNR, $0)
+    } else if (rest == "") {
+      in_tags = 1
+    } else {
+      check_tag(rest, FNR, $0)
+    }
     next
   }
   in_tags {
@@ -78,10 +90,24 @@ bad=$(awk '
       in_tags = 0
       next
     }
-    if ($0 ~ /^[[:space:]]*-[[:space:]]+/) {
-      v = strip_yaml_comment($0)
-      sub(/^[[:space:]]*-[[:space:]]+/, "", v)
-      check_tag(v, FNR, $0)
+    clean = strip_yaml_comment($0)
+    sub(/^[[:space:]]+/, "", clean)
+    while (clean ~ /^(&[^[:space:]]+|![^[:space:]]+)[[:space:]]*/) {
+      sub(/^(&[^[:space:]]+|![^[:space:]]+)[[:space:]]*/, "", clean)
+    }
+    if (clean ~ /^\[/) {
+      in_tags = 0
+      enter_flow(clean, FNR, $0)
+    } else if (clean ~ /^-[[:space:]]+/) {
+      sub(/^-[[:space:]]+/, "", clean)
+      if (clean ~ /^\[/) {
+        enter_flow(clean, FNR, $0)
+      } else {
+        check_tag(clean, FNR, $0)
+      }
+    } else {
+      check_tag(clean, FNR, $0)
+      in_tags = 0
     }
   }
 ' "$TARGET")

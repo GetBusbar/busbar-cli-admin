@@ -1833,10 +1833,95 @@ fn cmd_config_version(c: &Client, json: bool) -> Result<()> {
     write_config_version(&info, json, &mut std::io::stdout().lock())
 }
 
+/// Single-pass O(n) check ensuring pretty-printing stays within linear output bounds (max nesting
+/// depth 64 and at most 2x+4096 extra whitespace bytes). Deeply nested inputs fall back to
+/// verbatim validated JSON so a 32 MiB response can never expand quadratically.
+fn should_pretty_print_raw_json(input: &str) -> bool {
+    const MAX_PRETTY_DEPTH: usize = 64;
+    let bytes = input.as_bytes();
+    let max_extra = bytes.len().saturating_mul(2).saturating_add(4096);
+    let mut extra = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                let open = bytes[i];
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                let closing = if open == b'{' { b'}' } else { b']' };
+                if j < bytes.len() && bytes[j] == closing {
+                    i = j + 1;
+                } else {
+                    depth += 1;
+                    if depth > MAX_PRETTY_DEPTH {
+                        return false;
+                    }
+                    extra = extra.saturating_add(1 + depth * 2);
+                    if extra > max_extra {
+                        return false;
+                    }
+                    i += 1;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                extra = extra.saturating_add(1 + depth * 2);
+                if extra > max_extra {
+                    return false;
+                }
+                i += 1;
+            }
+            b',' => {
+                extra = extra.saturating_add(1 + depth * 2);
+                if extra > max_extra {
+                    return false;
+                }
+                i += 1;
+            }
+            b':' => {
+                extra = extra.saturating_add(1);
+                if extra > max_extra {
+                    return false;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    true
+}
+
 /// Pretty-print an already-validated UTF-8 RFC 8259 JSON document without deserializing through
 /// `serde_json::Value`, preserving opaque object keys (including `$serde_json::private::Number`)
-/// and exact numeric tokens verbatim while writing contiguous slices.
+/// and exact numeric tokens verbatim while writing contiguous slices. Falls back to verbatim
+/// output if pretty-printing would exceed linear depth/size bounds.
 fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
+    if !should_pretty_print_raw_json(input) {
+        out.write_all(input.as_bytes())?;
+        if !input.ends_with('\n') {
+            out.write_all(b"\n")?;
+        }
+        return Ok(());
+    }
     fn write_indent(out: &mut dyn Write, depth: usize) -> std::io::Result<()> {
         const SPACES: &[u8] = b"                                ";
         let mut remaining = depth * 2;

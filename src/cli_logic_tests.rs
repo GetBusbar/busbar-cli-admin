@@ -1105,6 +1105,18 @@ fn config_show_preserves_opaque_serde_internal_keys_and_exact_numbers() {
     assert!(text.contains("9007199254740993"), "{text}");
     assert!(text.contains("2.50"), "{text}");
     assert!(serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok());
+
+    // Deeply nested JSON must stay linearly bounded rather than expanding quadratically.
+    let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+    let mut deep_out = Vec::new();
+    write_pretty_raw_json(&deep, &mut deep_out).unwrap();
+    assert!(
+        deep_out.len() <= deep.len() + 1,
+        "deeply nested config output expanded beyond linear bound: {} vs {}",
+        deep_out.len(),
+        deep.len()
+    );
+    assert!(serde_json::from_slice::<serde::de::IgnoredAny>(&deep_out).is_ok());
 }
 
 #[test]

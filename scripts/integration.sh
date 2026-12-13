@@ -198,16 +198,15 @@ if ! jq -e '
   fail "keys create --no-pools produced grants=$NP (expected explicit empty [] allow-lists — non-empty/null is a privilege fail-open)"
 fi
 NP_ID=$(jq -er '.id' "$WORK/no-pools.json")
+NP_GRANTS=$(jq -c '[to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] | sort_by(.key) | from_entries' "$WORK/no-pools.json")
 rm -f "$WORK/no-pools.json"
-"$ADM" keys get "$NP_ID" --json | jq -e '
-  [to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] as $grants |
-  ($grants | length > 0) and all($grants[]; .value == [])
+"$ADM" keys get "$NP_ID" --json | jq -e --argjson expected "$NP_GRANTS" '
+  ([to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] | sort_by(.key) | from_entries) == $expected
 ' >/dev/null || fail "keys get for --no-pools key lost explicit empty allow-lists"
-"$ADM" keys list --json | jq -e --arg id "$NP_ID" '
+"$ADM" keys list --json | jq -e --arg id "$NP_ID" --argjson expected "$NP_GRANTS" '
   (.items | map(select(.id == $id)) | first) as $k |
   ($k != null) and
-  ([$k | to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] as $grants |
-   ($grants | length > 0) and all($grants[]; .value == []))
+  (([$k | to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] | sort_by(.key) | from_entries) == $expected)
 ' >/dev/null || fail "keys list for --no-pools key lost explicit empty allow-lists"
 pass "keys create --no-pools (explicit empty allow-lists persisted on mint, get, and list)"
 

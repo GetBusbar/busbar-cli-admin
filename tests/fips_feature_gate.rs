@@ -138,4 +138,86 @@ fn nc4a_fips_and_non_fips_are_mutually_exclusive_at_compile_time() {
         build_err.contains("mutually exclusive"),
         "expected build.rs mutual-exclusion panic, got:\n{build_err}"
     );
+
+    // Positive controls for build.rs on the real manifest under each single feature.
+    for feature_env in ["CARGO_FEATURE_NON_FIPS", "CARGO_FEATURE_FIPS"] {
+        let ok = Command::new(&build_bin)
+            .env("CARGO_MANIFEST_DIR", manifest_dir)
+            .env_remove("CARGO_FEATURE_FIPS")
+            .env_remove("CARGO_FEATURE_NON_FIPS")
+            .env(feature_env, "1")
+            .output()
+            .expect("run build.rs positive probe");
+        assert!(
+            ok.status.success(),
+            "build.rs must accept clean Cargo.toml under {feature_env}:\n{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
+    // M2 negative controls: renamed dependencies and per-dependency tables (normal, target, build)
+    // must all be caught by package identity rather than manifest spelling.
+    let cases = [
+        (
+            "renamed-inline",
+            false,
+            "[dependencies]\nmy_crypto = { package = \"ring\", version = \"0.17\" }\n",
+            "ring",
+        ),
+        (
+            "per-dep-table",
+            false,
+            "[dependencies.ring]\nversion = \"0.17\"\n",
+            "ring",
+        ),
+        (
+            "target-per-dep-renamed",
+            false,
+            "[target.'cfg(unix)'.dependencies.tls_alias]\npackage = \"openssl\"\nversion = \"0.10\"\n",
+            "openssl",
+        ),
+        (
+            "build-dep-per-table-renamed",
+            false,
+            "[build-dependencies.hash_alias]\npackage = \"sha2\"\nversion = \"0.10\"\n",
+            "sha2",
+        ),
+        (
+            "fips-renamed-aws-lc-sys",
+            true,
+            "[dependencies.sys_alias]\npackage = \"aws-lc-sys\"\nversion = \"0.28\"\n",
+            "aws-lc-sys",
+        ),
+    ];
+
+    for (name, fips, deps_toml, expected_crate) in cases {
+        let case_dir = tmp.join(name);
+        fs::create_dir_all(case_dir.join("src")).unwrap();
+        fs::write(case_dir.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            case_dir.join("Cargo.toml"),
+            format!("[package]\nname = \"probe-{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{deps_toml}"),
+        )
+        .unwrap();
+        let mut cmd = Command::new(&build_bin);
+        cmd.env("CARGO_MANIFEST_DIR", &case_dir)
+            .env_remove("CARGO_FEATURE_FIPS")
+            .env_remove("CARGO_FEATURE_NON_FIPS");
+        if fips {
+            cmd.env("CARGO_FEATURE_FIPS", "1");
+        } else {
+            cmd.env("CARGO_FEATURE_NON_FIPS", "1");
+        }
+        let out = cmd.output().expect("run build.rs shadow-crypto probe");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "build.rs must reject {name} ({expected_crate}), stdout:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            stderr.contains(expected_crate),
+            "expected `{expected_crate}` in build.rs failure for {name}, got:\n{stderr}"
+        );
+    }
 }

@@ -649,6 +649,22 @@ fn resolve_issued_kinds(issue: &[String], issue_aws_credential: bool) -> Vec<&st
     kinds
 }
 
+fn build_create_key_req<'a>(
+    a: &'a KeyCreateArgs,
+    warnings: &mut dyn Write,
+) -> Result<CreateKeyReq<'a>> {
+    Ok(CreateKeyReq {
+        name: &a.name,
+        allowed_pools: resolve_allowed_pools(a.no_pools, &a.allowed_pools),
+        group: a.group.as_deref(),
+        parent: a.parent.as_deref(),
+        expires_in: a.expires_in.as_deref(),
+        expires_at: a.expires_at,
+        labels: parse_labels(&a.labels, warnings)?,
+        issue: resolve_issued_kinds(&a.issue, a.issue_aws_credential),
+    })
+}
+
 fn cmd_keys_create(
     c: &Client,
     a: &KeyCreateArgs,
@@ -663,17 +679,7 @@ fn cmd_keys_create(
     } else {
         &mut stderr
     };
-    let req = CreateKeyReq {
-        name: &a.name,
-        allowed_pools: resolve_allowed_pools(a.no_pools, &a.allowed_pools),
-        group: a.group.as_deref(),
-        parent: a.parent.as_deref(),
-        expires_in: a.expires_in.as_deref(),
-        expires_at: a.expires_at,
-        labels: parse_labels(&a.labels, warnings)?,
-        issue: resolve_issued_kinds(&a.issue, a.issue_aws_credential),
-        issue_aws_credential: false,
-    };
+    let req = build_create_key_req(a, warnings)?;
     let created = c.create_key(&req)?;
     render_created(&created, json, sink.as_mut(), &mut std::io::stdout().lock())
 }
@@ -1701,17 +1707,11 @@ fn cmd_config_show(c: &Client) -> Result<()> {
 
 fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()> {
     let mut encoded = client::read_local(file, MAX_CONFIG_FILE_BYTES, "config file")?;
-    let mut body: serde_json::Value = serde_json::from_slice(&encoded)
+    // Validate JSON syntax without building or re-serializing a serde_json::Value so opaque
+    // objects (including keys colliding with serde_json's arbitrary_precision internals) and exact
+    // numeric tokens are forwarded verbatim, and no extra copy of secrets is allocated.
+    serde_json::from_slice::<serde::de::IgnoredAny>(&encoded)
         .with_context(|| format!("parsing {} as JSON", file.display()))?;
-    // The parsed value owns its data. Wipe the input, then reuse its allocation for compact
-    // JSON. Reads from pipes can leave spare capacity, so trim it before writing the body.
-    let input_len = encoded.len();
-    encoded.zeroize();
-    encoded.shrink_to(input_len);
-    let encoded_result = serde_json::to_writer(&mut *encoded, &body);
-    wipe_json(&mut body);
-    drop(body);
-    encoded_result.context("encoding the config body")?;
     let resp = c.config_apply(std::mem::take(&mut *encoded))?;
     if json {
         print_json(&resp).with_context(|| {

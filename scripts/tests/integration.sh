@@ -22,15 +22,14 @@ case "${1:-}" in
     echo "$$" > "$CALLER_STATE.pid"
     if [ "$CALLER_CASE" = exited ]; then exit 23; fi
     if [ "$CALLER_CASE" = stubborn ]; then
-      # Python ignores TERM without creating child processes, and announces readiness only
-      # after installing the handler so cleanup cannot win a startup race.
-      exec python3 - "$CALLER_STATE.ready" <<'PYTHON'
-import pathlib, signal, sys
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-pathlib.Path(sys.argv[1]).touch()
-while True:
-    signal.pause()
-PYTHON
+      # Ignore TERM with no child processes, and announce readiness only after installing the trap
+      # so cleanup cannot win a startup race.
+      mkfifo "$CALLER_STATE.fifo"
+      trap '' TERM
+      : > "$CALLER_STATE.ready"
+      exec 3<>"$CALLER_STATE.fifo"
+      read -r <&3 || true
+      exit 0
     fi
     exec sleep 120 ;;
   *) exit 2 ;;
@@ -39,6 +38,9 @@ SH
 cat > "$WORK/admin" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+emit_padding() {
+  awk 'BEGIN { for (i = 0; i < 8192; i++) printf "fixture detail"; print "" }'
+}
 case "$1 ${2:-}" in
   'info ')
     # Synchronize the simulated old listener with the newly launched child exiting.
@@ -50,7 +52,7 @@ case "$1 ${2:-}" in
     fi
     echo 'busbar 1.6.0'
     # A pipe buffer's worth of trailing output reliably exposes early-closing grep.
-    python3 -c 'print("fixture detail" * 8192)'
+    emit_padding
     ;;
   'keys create')
     case "$3" in
@@ -59,16 +61,16 @@ case "$1 ${2:-}" in
         if [ "$CALLER_CASE" = no-pools-null ]; then echo '{"id":"audit","allowed_pools":null}';
         else echo '{"id":"audit","allowed_pools":[]}'; fi ;;
       *) [ "$CALLER_CASE" != no-token ] || { echo '{"id":"key1"}'; exit 0; }
-        python3 -c 'import json; print(json.dumps({"id": "key" + chr(39) + "1", "token": "fixture-original-credential"}))' ;;
+        printf '{"id":"key'\''1","token":"fixture-original-credential"}\n' ;;
     esac ;;
   'keys get')
     if [ -f "$CALLER_STATE.revoked" ]; then echo '{"state":"revoked"}';
     else echo '{"state":"active"}'; fi ;;
   'keys list')
     if [ "$CALLER_CASE" = delete-still-listed ]; then
-      python3 -c 'import json; print(json.dumps({"items": [{"id": "key" + chr(39) + "1"}, {"id": "key2"}]}))'
+      printf '{"items":[{"id":"key'\''1"},{"id":"key2"}]}\n'
     else
-      python3 -c 'import json; print(json.dumps({"items": [{"id": "key" + chr(39) + "1"}]}))'
+      printf '{"items":[{"id":"key'\''1"}]}\n'
     fi ;;
   'keys rotate')
     if [ "$CALLER_CASE" = no-credential ]; then echo '{"token":"","secret":null}';
@@ -76,8 +78,8 @@ case "$1 ${2:-}" in
     else echo '{"token":"fixture-private-credential"}'; fi ;;
   'keys revoke')
     [ "$CALLER_CASE" = revoke-no-effect ] || touch "$CALLER_STATE.revoked"
-    echo 'revoked'; python3 -c 'print("fixture detail" * 8192)' ;;
-  'keys delete') echo 'tombstone'; python3 -c 'print("fixture detail" * 8192)' ;;
+    echo 'revoked'; emit_padding ;;
+  'keys delete') echo 'tombstone'; emit_padding ;;
   'hooks list'|'plugins list') echo '{}' ;;
   'config version')
     version=1
@@ -94,18 +96,15 @@ case "$1 ${2:-}" in
     touch "$CALLER_STATE.invoked"
     # Check that the caller passed deploy input, including secret REFERENCES, instead of GET's
     # redacted response. This fake does not accept an invalid request just to make the test green.
-    python3 - "$3" <<'PY'
-import json, sys
-body = json.load(open(sys.argv[1]))
-config = body['config']
-assert 'version' not in config
-assert config['auth']['signing_key']['file']
-assert config['identity-providers']['admin-tokens']['token'] == {'env': 'BUSBAR_ADMIN_TOKEN'}
-assert config['models']['apply-proof'] == {'provider': 'mock'}
-assert body['providers']['mock']['protocol'] == 'anthropic'
-assert body['providers']['mock']['api_key'] == {'env': 'MOCK_KEY'}
-assert 'api_key_env' not in body['providers']['mock']
-PY
+    jq -e '
+      (.config | has("version") | not) and
+      ((.config.auth.signing_key.file | type == "string") and (.config.auth.signing_key.file | length > 0)) and
+      (.config["identity-providers"]["admin-tokens"].token == {env: "BUSBAR_ADMIN_TOKEN"}) and
+      (.config.models["apply-proof"] == {provider: "mock"}) and
+      (.providers.mock.protocol == "anthropic") and
+      (.providers.mock.api_key == {env: "MOCK_KEY"}) and
+      (.providers.mock | has("api_key_env") | not)
+    ' "$3" >/dev/null
     case "$CALLER_CASE" in
       refuse) echo 'fixture: apply always fails' >&2; exit 27 ;;
       false-ack) echo '{"applied":false,"config_version":1}'; exit 0 ;;
@@ -124,26 +123,39 @@ cat > "$WORK/bin/mktemp" <<'SH'
 #!/usr/bin/env bash
 exec /usr/bin/mktemp -d "$TMPDIR/integration.XXXXXXXX"
 SH
-chmod +x "$WORK/bin/mktemp"
+# Poison python/python3 and set PYTHONOPTIMIZE=1 to prove integration.sh never depends on Python
+# or assert semantics.
+for py in python python3; do
+  cat > "$WORK/bin/$py" <<'SH'
+#!/usr/bin/env bash
+echo "integration.sh unexpectedly invoked Python" >&2
+exit 99
+SH
+done
+chmod +x "$WORK/bin/"*
 export PATH="$WORK/bin:$PATH"
+export PYTHONOPTIMIZE=1
+
 # Only the stubborn-child regression needs a deadline. Ordinary runs have no timer.
 run_driver() {
   if [ "$CALLER_CASE" != stubborn ]; then
     bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/admin"
     return $?
   fi
-  python3 - "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/admin" <<'PYTHON'
-import os, signal, subprocess, sys
-child = subprocess.Popen(['bash', *sys.argv[1:]], start_new_session=True)
-try:
-    result = child.wait(timeout=60)
-except subprocess.TimeoutExpired:
-    os.killpg(child.pid, signal.SIGKILL)
-    child.wait()
-    print('integration fixture exceeded its deadline', file=sys.stderr)
-    sys.exit(124)
-sys.exit(result)
-PYTHON
+  bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/admin" &
+  local child=$!
+  local elapsed=0
+  while kill -0 "$child" 2>/dev/null; do
+    if [ "$elapsed" -ge 600 ]; then
+      kill -KILL "$child" 2>/dev/null || true
+      wait "$child" 2>/dev/null || true
+      echo 'integration fixture exceeded its deadline' >&2
+      return 124
+    fi
+    sleep 0.1
+    elapsed=$((elapsed + 1))
+  done
+  wait "$child"
 }
 for scenario in refuse false-ack stale no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null delete-still-listed exited success stubborn; do
   export CALLER_CASE=$scenario CALLER_STATE="$WORK/$scenario.applied"

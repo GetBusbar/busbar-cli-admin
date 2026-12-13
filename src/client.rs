@@ -733,6 +733,10 @@ impl From<&str> for Secret {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// `GET /info` — mirrors `contract::InfoView` (supports both Busbar 1.6.0 and 1.5.x shapes).
 #[derive(Debug, Deserialize, Serialize)]
 pub struct InfoView {
@@ -741,15 +745,15 @@ pub struct InfoView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_revision: Option<u32>,
     pub build: BuildInfo,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uptime_seconds: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
     /// Process start time in epoch milliseconds (Busbar 1.6.0; absent on 1.5.x servers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
     /// Opaque identity of this process, stable across reload and absent on older servers.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_boot_nonce: Option<String>,
     /// Random 128-bit process incarnation (Busbar 1.6.0; replaces `process_boot_nonce`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -763,9 +767,9 @@ pub struct InfoView {
     /// 1.5.x topology counts; removed in Busbar 1.6.0 (`GET /kinds` reports counts instead).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<TopologyInfo>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub config_persistence: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub config_version: u64,
     /// Store-backed durable config generation (Busbar 1.6.0; monotonic across restarts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -868,10 +872,6 @@ pub struct CreateKeyReq<'a> {
     /// 1.6.0 issued credential kinds to mint beside the token (e.g. `["sigv4"]`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub issue: Vec<&'a str>,
-    /// Legacy 1.5.5 flag (rejected by Busbar 1.6.0 under `deny_unknown_fields`); kept false on
-    /// live 1.6.0 requests, which use `issue` instead.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub issue_aws_credential: bool,
 }
 
 /// One credential returned in `CreatedKeyView.issued` (Busbar 1.6.0).
@@ -911,9 +911,9 @@ pub struct CreatedKeyView {
     /// Whether this mint auto-provisioned its bound group leaf.
     #[serde(default)]
     pub group_provisioned: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws_access_key_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws_secret_access_key: Option<Secret>,
     /// 1.6.0 credentials issued beside the token when the mint named `issue`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1165,7 +1165,7 @@ pub struct HookPage {
 /// `BUSBAR_SPEC` to the paired core document and repeats the checks.
 #[cfg(test)]
 #[path = "spec_contract_tests.rs"]
-mod spec_contract_tests;
+pub(crate) mod spec_contract_tests;
 
 #[cfg(test)]
 #[path = "spec_shape_tests.rs"]

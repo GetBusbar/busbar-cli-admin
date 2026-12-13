@@ -83,15 +83,22 @@ ruby -rpsych -e '
   reserved = %w[include workflow stages default variables cache services image before_script after_script pages]
   default_tags = Array(ci_doc.dig("default", "tags")).map(&:to_s)
   missing = []
+  overridden = []
   ci_doc.each do |name, cfg|
     next if reserved.include?(name) || name.start_with?(".") || !cfg.is_a?(Hash)
     tags = cfg.key?("tags") ? Array(cfg["tags"]).map(&:to_s) : default_tags
     next unless tags.any? { |t| t.include?("BUSBAR_POOL_SUFFIX") }
+    # In GitLab CI, job-level variables in the main YAML override included job variables.
+    job_vars = cfg["variables"]
+    if job_vars.is_a?(Hash) && job_vars.key?("BUSBAR_POOL_SUFFIX") && job_vars["BUSBAR_POOL_SUFFIX"] != "-protected"
+      overridden << "#{name}=#{job_vars["BUSBAR_POOL_SUFFIX"].inspect}"
+    end
     val = guard_doc.is_a?(Hash) ? guard_doc.dig(name, "variables", "BUSBAR_POOL_SUFFIX") : nil
     missing << name unless val == "-protected"
   end
-  unless missing.empty?
-    warn "FAIL: .gitlab/ci/protected-unix-guard.yml missing BUSBAR_POOL_SUFFIX: \"-protected\" for job(s): #{missing.join(", ")}"
+  unless missing.empty? && overridden.empty?
+    warn "FAIL: .gitlab/ci/protected-unix-guard.yml missing BUSBAR_POOL_SUFFIX: \"-protected\" for job(s): #{missing.join(", ")}" unless missing.empty?
+    warn "FAIL: .gitlab-ci.yml overrides BUSBAR_POOL_SUFFIX at job level (takes precedence over include): #{overridden.join(", ")}" unless overridden.empty?
     exit 1
   end
 ' "$CI" "$GUARD" || fail=1

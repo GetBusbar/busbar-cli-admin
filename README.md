@@ -83,7 +83,7 @@ busbar-admin keys list
 busbar-admin keys create my-service \
   --group team-a --expires-in 30d \
   --label team=platform \
-  --grant allowed_models=* --issue-aws-credential
+  --grant 'allowed_models=*' --issue-aws-credential
 busbar-admin keys get vk_0123456789abcdef       # metadata + state (never the secret)
 busbar-admin keys rotate vk_0123456789abcdef    # fresh credential in place, shown once
 busbar-admin keys revoke vk_0123456789abcdef    # denylist; the record stays for audit

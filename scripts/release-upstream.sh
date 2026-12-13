@@ -159,7 +159,10 @@ printf '%s\n' "$CORE_VER" > "$ROOT/.busbar-core"
 
 if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   current=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"/v\1/p' Cargo.toml | head -n1)
-  if [ -n "$current" ] && [ "$(git -C "$ROOT" log -1 --format=%s)" = "release: $current — refresh openapi.json to busbar $CORE_TAG" ]; then
+  [ -n "$current" ] || {
+    echo "cannot determine current package version from Cargo.toml" >&2; exit 1;
+  }
+  if [ "$(git -C "$ROOT" log -1 --format=%s)" = "release: $current — refresh openapi.json to busbar $CORE_TAG" ]; then
     bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
     [ "$(git -C "$ROOT" rev-parse HEAD)" = "$candidate_commit" ] || {
       echo "HEAD moved during release qualification" >&2; exit 1;
@@ -167,9 +170,21 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
     committed=1
     publish_release "$current" "$candidate_commit"
     echo "::notice::ensured publication of $current"
-  else
-    echo "::notice::spec and core pin already current -> idempotent no-op"
+    exit 0
   fi
+  # Spec and core pin match HEAD, but HEAD is not the release commit (for example, a later
+  # maintenance commit landed on main). Confirm the release tag for $current is already published
+  # on origin before treating this as an idempotent no-op, so an interrupted push followed by
+  # another commit cannot silently exit 0 while unpublished.
+  if ! remote_tag=$(git -C "$ROOT" ls-remote --tags origin "refs/tags/$current"); then
+    echo "failed to verify whether release tag $current is published on origin" >&2
+    exit 1
+  fi
+  if [ -z "$remote_tag" ]; then
+    echo "spec and .busbar-core match $CORE_TAG, but release tag $current is not published on origin and HEAD is not the release commit" >&2
+    exit 1
+  fi
+  echo "::notice::spec, core pin, and published tag $current already current -> idempotent no-op"
   exit 0
 fi
 

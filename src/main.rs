@@ -1531,7 +1531,10 @@ fn print_plugin_rows(items: &[PluginView]) -> Result<()> {
             p.loader,
             opt(p.active),
             p.version.as_deref().unwrap_or("-"),
-            p.trust.as_deref().unwrap_or("-"),
+            p.trust
+                .as_ref()
+                .map(client::PluginTrust::verdict)
+                .unwrap_or("-"),
             p.file.as_deref().unwrap_or("-"),
         );
     }

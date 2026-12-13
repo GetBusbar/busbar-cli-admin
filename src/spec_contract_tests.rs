@@ -650,6 +650,15 @@ fn key_shapes_match_the_spec() {
     );
 }
 
+fn sample_plugin_trust() -> PluginTrustView {
+    PluginTrustView {
+        signature_present: true,
+        key_fingerprint: Some("SHA256:abc".into()),
+        verdict: "trusted".into(),
+        keys_doc_version: Some(1),
+    }
+}
+
 fn sample_plugin_view() -> PluginView {
     PluginView {
         name: "p".into(),
@@ -662,7 +671,7 @@ fn sample_plugin_view() -> PluginView {
         interface_version: Some(1),
         version: Some("1.0.0".into()),
         publisher: Some("acme".into()),
-        trust: Some("trusted".into()),
+        trust: Some(PluginTrust::Structured(sample_plugin_trust())),
         valid: Some(true),
         error: None,
         has_schema: true,
@@ -672,6 +681,7 @@ fn sample_plugin_view() -> PluginView {
 #[test]
 fn plugin_shapes_match_the_spec() {
     let spec = spec();
+    assert_matches(spec, "PluginTrustView", &sample_plugin_trust());
     assert_matches(spec, "PluginView", &sample_plugin_view());
     assert_matches(
         spec,
@@ -706,7 +716,7 @@ fn plugin_shapes_match_the_spec() {
             interface_version: Some(1),
             version: Some("1.0.0".into()),
             publisher: Some("acme".into()),
-            trust: "trusted".into(),
+            trust: PluginTrust::Structured(sample_plugin_trust()),
             note: String::new(),
         },
     );
@@ -717,7 +727,7 @@ fn plugin_shapes_match_the_spec() {
             name: "p".into(),
             version: Some("1.0.0".into()),
             kind: Some("store".into()),
-            trust: "trusted".into(),
+            trust: PluginTrust::Structured(sample_plugin_trust()),
             source: "installed_archive".into(),
             file: Some("p.tar.gz".into()),
             archive_sha256: Some("a".repeat(64)),

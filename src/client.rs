@@ -952,6 +952,46 @@ pub struct RevokeView {
     pub revoked: String,
 }
 
+/// Signed admin image trust evidence (Busbar 1.6.0 `PluginTrustView`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PluginTrustView {
+    pub signature_present: bool,
+    #[serde(default)]
+    pub key_fingerprint: Option<String>,
+    pub verdict: String,
+    #[serde(default)]
+    pub keys_doc_version: Option<u64>,
+}
+
+/// Plugin trust field across Busbar 1.6.0 (structured [`PluginTrustView`]) and 1.5.x (bare verdict string).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum PluginTrust {
+    Structured(PluginTrustView),
+    Legacy(String),
+}
+
+impl PluginTrust {
+    pub fn verdict(&self) -> &str {
+        match self {
+            Self::Structured(v) => &v.verdict,
+            Self::Legacy(s) => s,
+        }
+    }
+}
+
+impl Default for PluginTrust {
+    fn default() -> Self {
+        Self::Legacy(String::new())
+    }
+}
+
+impl std::fmt::Display for PluginTrust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.verdict())
+    }
+}
+
 /// One plugin catalog row (`GET /plugins?type=` item; `contract::PluginView`). Only the fields
 /// busbar-admin renders are modelled; the contract is additive-only.
 #[derive(Debug, Deserialize, Serialize)]
@@ -980,9 +1020,9 @@ pub struct PluginView {
     pub version: Option<String>,
     #[serde(default)]
     pub publisher: Option<String>,
-    /// `trusted` | `unverified` | `rejected` (dynamic-library plugins only).
+    /// Structured trust evidence (1.6.0) or legacy trust verdict string (1.5.x).
     #[serde(default)]
-    pub trust: Option<String>,
+    pub trust: Option<PluginTrust>,
     #[serde(default)]
     pub valid: Option<bool>,
     #[serde(default)]
@@ -1026,7 +1066,7 @@ pub struct PluginInstallView {
     #[serde(default)]
     pub publisher: Option<String>,
     #[serde(default)]
-    pub trust: String,
+    pub trust: PluginTrust,
     #[serde(default)]
     pub note: String,
 }
@@ -1055,8 +1095,8 @@ pub struct InspectView {
     /// cannot be resolved to a manifest.
     #[serde(default)]
     pub kind: Option<String>,
-    /// `trusted` | `unverified` | `rejected` (the plugin-catalog trust vocabulary).
-    pub trust: String,
+    /// Structured trust evidence (1.6.0) or legacy trust verdict string (1.5.x).
+    pub trust: PluginTrust,
     /// Server-reported provenance: describe, statement, manifest, or installed_archive.
     #[serde(default)]
     pub source: String,

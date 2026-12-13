@@ -120,7 +120,7 @@ fn inspect_view_carries_manifest_preview_shape() {
     assert_eq!(v.name, "acme-store");
     assert_eq!(v.version.as_deref(), Some("1.2.3"));
     assert_eq!(v.kind.as_deref(), Some("store"));
-    assert_eq!(v.trust, "unverified");
+    assert_eq!(v.trust.verdict(), "unverified");
     assert_eq!(v.restart_required_default, Some(true));
     assert!(v.schema.is_some());
     assert_eq!(v.schema_error, None);
@@ -137,7 +137,7 @@ fn inspect_view_tolerates_null_kind_and_absent_version() {
     .expect("a rejected/unresolvable candidate must still decode");
     assert_eq!(v.kind, None);
     assert_eq!(v.version, None);
-    assert_eq!(v.trust, "rejected");
+    assert_eq!(v.trust.verdict(), "rejected");
     assert_eq!(
         v.schema_error.as_deref(),
         Some("settings_schema is not valid JSON")

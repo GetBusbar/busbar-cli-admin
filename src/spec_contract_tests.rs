@@ -473,7 +473,11 @@ fn assert_matches<T: Serialize + DeserializeOwned>(
     assert_fields_match(spec, schema, &wire);
     let document = &spec["components"]["schemas"][schema];
     for value in schema_probes(spec, document, 0) {
-        assert!(serde_json::from_value::<T>(value).is_ok(), "{schema}: an advertised JSON type or nullable alternative cannot decode in this client");
+        let encoded = serde_json::to_vec(&value).expect("schema probe must serialize");
+        assert!(
+            serde_json::from_slice::<T>(&encoded).is_ok(),
+            "{schema}: an advertised JSON type or nullable alternative cannot decode in this client"
+        );
     }
 }
 

@@ -1270,10 +1270,11 @@ pub struct InspectView {
     /// The kind-derived restart-scoping default; `null` when there is no resolvable manifest/kind.
     #[serde(default)]
     pub restart_required_default: Option<bool>,
-    /// The plugin's settings JSON Schema verbatim, or `null` (no schema, or one that failed to
-    /// parse — see `schema_error`).
+    /// The plugin's settings JSON Schema verbatim (raw JSON token stream so opaque property names
+    /// and exact numbers above `u64::MAX` are preserved unchanged), or `null` (no schema, or one
+    /// that failed to parse — see `schema_error`).
     #[serde(default)]
-    pub schema: Option<serde_json::Value>,
+    pub schema: Option<Box<serde_json::value::RawValue>>,
     /// Set only when the manifest's `settings_schema` was present but failed to parse.
     #[serde(default)]
     pub schema_error: Option<String>,

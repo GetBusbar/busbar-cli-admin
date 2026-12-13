@@ -411,31 +411,66 @@ fn ring_is_in_no_build_of_the_cli() {
 }
 
 /// Single-crypto-module guard: no non-AWS-LC crypto, TLS, or QUIC/chacha20 crate may enter any
-/// build of the CLI across any target or feature combination.
+/// build of the CLI across any target or feature combination. Covers the full union of
+/// `build.rs::BANNED_DIRECT` and `deny.toml`.
 #[test]
 fn no_non_module_crypto_crates_in_any_build() {
     const BANNED: &[&str] = &[
         "ring",
-        "chacha20",
-        "quinn",
-        "quinn-proto",
-        "jsonwebtoken",
-        "sha1",
-        "sha2",
-        "hmac",
-        "md5",
-        "md-5",
-        "digest",
-        "ed25519-dalek",
-        "p256",
-        "p384",
-        "rsa",
-        "aes-gcm",
-        "chacha20poly1305",
         "openssl",
         "openssl-sys",
         "native-tls",
+        "boring",
+        "boring-sys",
+        "libsodium-sys",
+        "sodiumoxide",
+        "sha1",
+        "sha2",
+        "sha3",
+        "md-5",
+        "md5",
+        "hmac",
+        "aes",
+        "aes-gcm",
+        "chacha20",
+        "chacha20poly1305",
+        "cipher",
+        "digest",
+        "hkdf",
+        "pbkdf2",
+        "p256",
+        "p384",
+        "p521",
+        "rsa",
+        "ed25519",
+        "ed25519-dalek",
+        "curve25519-dalek",
+        "x25519-dalek",
+        "blake2",
+        "blake3",
+        "rcgen",
+        "quinn",
+        "quinn-proto",
+        "jsonwebtoken",
     ];
+    // Keep the transitive graph policy a superset of build.rs's BANNED_DIRECT list so the two
+    // lists cannot silently drift apart.
+    let build_rs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs"))
+        .expect("read build.rs");
+    let direct_block = build_rs
+        .split("const BANNED_DIRECT: &[&str] = &[")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("BANNED_DIRECT array in build.rs");
+    for line in direct_block.lines() {
+        let trimmed = line.trim().trim_end_matches(',').trim();
+        if let Some(name) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            assert!(
+                BANNED.contains(&name),
+                "build.rs bans `{name}` directly, but transitive graph guard omits it"
+            );
+        }
+    }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let out = std::process::Command::new(cargo)
         .args([

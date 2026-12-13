@@ -10,10 +10,10 @@ REAL_CARGO=$(command -v cargo)
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 export RELEASE_CALLS="$WORK/calls"
 export RELEASE_CORE
-mkdir -p "$WORK/bin" "$WORK/client" "$WORK/core/crates/busbar-core-admin/src/v1/json" "$WORK/core/release"
+mkdir -p "$WORK/bin" "$WORK/client/release" "$WORK/core/crates/busbar-core-admin/src/v1/json"
 RELEASE_CORE=$(cd "$WORK/core" && pwd -P)
 printf 'busbar-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockFixtureKeyForPreflightOnly fixture\n' \
-  > "$WORK/core/release/allowed_signers"
+  > "$WORK/client/release/allowed_signers"
 cp "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/rust-toolchain.toml" \
   "$ROOT/.busbar-core" "$ROOT/openapi.json" "$WORK/client/"
 cp -R "$ROOT/src" "$ROOT/scripts" "$WORK/client/"
@@ -41,14 +41,22 @@ if [ "${1:-}" = -C ]; then
 fi
 printf 'git %s\n' "$*" >> "$RELEASE_CALLS"
 if [ "$repo" = "$RELEASE_CORE" ]; then
+  while [ "${1:-}" = -c ]; do shift 2; done
   case "$1" in
     rev-parse)
       case "${2:-}" in
         --show-toplevel) echo "$RELEASE_CORE" ;;
-        -q) echo 9999999999999999999999999999999999999999 ;;
+        -q|refs/tags/v99.0.1^{commit}) echo 9999999999999999999999999999999999999999 ;;
         *) exit 2 ;;
       esac ;;
-    diff|ls-files) exit 0 ;;
+    cat-file)
+      case "${2:-}" in
+        -t) echo tag ;;
+        tag)
+          printf 'object 9999999999999999999999999999999999999999\ntype commit\ntag v99.0.1\ntagger Fixture <fixture@example.invalid> 1700000000 +0000\n\nrelease: v99.0.1\n-----BEGIN SSH SIGNATURE-----\nfixture\n-----END SSH SIGNATURE-----\n' ;;
+        *) exit 2 ;;
+      esac ;;
+    verify-tag|diff|ls-files) exit 0 ;;
     *) exit 2 ;;
   esac
   exit 0

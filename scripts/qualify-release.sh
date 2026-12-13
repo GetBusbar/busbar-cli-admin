@@ -5,6 +5,7 @@ set -euo pipefail
 unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
 CORE=${1:?path to the paired busbar checkout}
 CORE=$(cd "$CORE" && pwd -P)
+ROOT=$(pwd -P)
 pin=$(tr -d ' \t\r\n' < .busbar-core)
 [[ "$pin" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid .busbar-core: $pin" >&2; exit 1; }
 CORE_TAG=${2:-v$pin}
@@ -14,9 +15,53 @@ CORE_TAG=${2:-v$pin}
 [ "$(jq -er .info.version openapi.json)" = "$pin" ] || {
   echo "openapi.json and .busbar-core disagree" >&2; exit 1;
 }
+ALLOWED_SIGNERS=${BUSBAR_ALLOWED_SIGNERS:-$ROOT/release/allowed_signers}
+[ -f "$ALLOWED_SIGNERS" ] && [ -s "$ALLOWED_SIGNERS" ] || {
+  echo "authorized signers file is missing or empty: $ALLOWED_SIGNERS" >&2; exit 1;
+}
 
-# Verify the paired core checkout is clean and at the exact requested release tag commit before
-# qualifying either the spec or the built binary.
+verify_ssh_signed_tag() {
+  local repo=$1 tag=$2 expected_commit=$3 signers=$4
+  local tag_type tag_target tag_raw
+  tag_type=$(git -C "$repo" cat-file -t "refs/tags/$tag" 2>/dev/null || true)
+  [ "$tag_type" = "tag" ] || {
+    echo "$tag must be a signed annotated tag object (got: ${tag_type:-missing})" >&2; return 1;
+  }
+  tag_target=$(git -C "$repo" rev-parse "refs/tags/$tag^{commit}" 2>/dev/null || true)
+  [ "$tag_target" = "$expected_commit" ] || {
+    echo "$tag does not point to expected commit $expected_commit (got: ${tag_target:-missing})" >&2; return 1;
+  }
+  tag_raw=$(git -C "$repo" cat-file tag "refs/tags/$tag") || {
+    echo "could not read tag object $tag" >&2; return 1;
+  }
+  printf '%s\n' "$tag_raw" | awk -v obj="$expected_commit" -v tname="$tag" '
+    BEGIN { in_hdr = 1; got_obj = 0; got_type = 0; got_tag = 0; got_ssh = 0; bad_sig = 0 }
+    in_hdr && $0 == "" { in_hdr = 0; next }
+    in_hdr {
+      if ($0 == "object " obj) got_obj = 1
+      if ($0 == "type commit") got_type = 1
+      if ($0 == "tag " tname) got_tag = 1
+      next
+    }
+    /^-----BEGIN SSH SIGNATURE-----$/ { got_ssh = 1 }
+    /^-----BEGIN (SIGNED MESSAGE|PGP SIGNATURE|PKCS7)-----$/ { bad_sig = 1 }
+    END { exit (got_obj && got_type && got_tag && got_ssh && !bad_sig) ? 0 : 1 }
+  ' || {
+    echo "$tag failed SSH tag format or header verification (unsigned, non-SSH, or replayed tag)" >&2; return 1;
+  }
+  git -C "$repo" \
+    -c gpg.program=false \
+    -c gpg.openpgp.program=false \
+    -c gpg.x509.program=false \
+    -c "gpg.ssh.allowedSignersFile=$signers" \
+    verify-tag "refs/tags/$tag" >/dev/null 2>&1 || {
+    echo "$tag failed signature verification against authorized signers ($signers)" >&2; return 1;
+  }
+}
+
+# Verify the paired core checkout is clean, at the exact requested release tag commit, and
+# cryptographically authenticated against the independently committed release/allowed_signers
+# trust file before qualifying either the spec or the built binary.
 core_top=$(git -C "$CORE" rev-parse --show-toplevel 2>/dev/null) || {
   echo "paired core path is not a Git repository: $CORE" >&2; exit 1;
 }
@@ -32,6 +77,7 @@ core_head=$(git -C "$CORE" rev-parse -q --verify HEAD 2>/dev/null) || {
 [ "$core_head" = "$core_tag_commit" ] || {
   echo "paired core HEAD ($core_head) does not match $CORE_TAG ($core_tag_commit)" >&2; exit 1;
 }
+verify_ssh_signed_tag "$CORE" "$CORE_TAG" "$core_head" "$ALLOWED_SIGNERS" || exit 1
 git -C "$CORE" diff --cached --quiet || {
   echo "paired core checkout has staged changes" >&2; exit 1;
 }
@@ -55,7 +101,8 @@ paired="$CORE/crates/busbar-core-admin/src/v1/json/openapi.json"
 BUSBAR_SPEC="$PWD/openapi.json" cargo test --locked spec_contract -- --nocapture
 BUSBAR_SPEC="$paired" cargo test --locked spec_contract -- --nocapture
 cargo test --locked
-cargo test --locked --no-default-features --features fips tls::tests
+cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings
+cargo test --locked --no-default-features --features fips
 
 build_executable() {
   local directory=$1 binary=$2

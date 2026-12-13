@@ -8,11 +8,11 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 export STAGED_WORK="$WORK" REAL_GIT
 REAL_GIT=$(command -v git)
-mkdir -p "$WORK/bin" "$WORK/client/scripts" "$WORK/core/release"
+mkdir -p "$WORK/bin" "$WORK/client/scripts" "$WORK/client/release" "$WORK/core"
 cp "$ROOT/scripts/release-upstream.sh" "$WORK/client/scripts/"
 
 ssh-keygen -q -t ed25519 -N "" -f "$WORK/k1"
-printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k1.pub")" > "$WORK/core/release/allowed_signers"
+printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k1.pub")" > "$WORK/client/release/allowed_signers"
 
 cat > "$WORK/client/scripts/qualify-release.sh" <<'SH'
 #!/usr/bin/env bash
@@ -115,5 +115,5 @@ git -C "$WORK/client" show HEAD:Cargo.toml | grep -x 'version = "0.2.4"' >/dev/n
 git -C "$WORK/client" show HEAD:openapi.json | grep '"1.6.0"' >/dev/null
 [ "$(git -C "$WORK/client" cat-file -t refs/tags/v0.2.4)" = tag ]
 [ "$(git -C "$WORK/client" rev-parse 'refs/tags/v0.2.4^{commit}')" = "$(git -C "$WORK/client" rev-parse HEAD)" ]
-git -C "$WORK/client" -c gpg.program=false -c "gpg.ssh.allowedSignersFile=$WORK/core/release/allowed_signers" \
+git -C "$WORK/client" -c gpg.program=false -c gpg.x509.program=false -c "gpg.ssh.allowedSignersFile=$WORK/client/release/allowed_signers" \
   verify-tag refs/tags/v0.2.4 >/dev/null 2>&1

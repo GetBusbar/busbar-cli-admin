@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Exercise the shipping integration caller against a deterministic CLI fixture. Refusal, a stale
-# acknowledgement and an acknowledgement without the installed effect must all fail the suite.
+# Exercise the shipping integration caller against a deterministic 1.6.0 CLI fixture. Refusal,
+# a stale process version, a stale durable generation, and an acknowledgement without the
+# installed plane effect must all fail the suite.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
@@ -58,8 +59,8 @@ case "$1 ${2:-}" in
     case "$3" in
       throwaway) echo '{"id":"key2"}' ;;
       audit-only)
-        if [ "$CALLER_CASE" = no-pools-null ]; then echo '{"id":"audit","allowed_pools":null}';
-        else echo '{"id":"audit","allowed_pools":[]}'; fi ;;
+        if [ "$CALLER_CASE" = no-pools-null ]; then echo '{"id":"audit","allowed_models":null}';
+        else echo '{"id":"audit","allowed_models":[]}'; fi ;;
       *) [ "$CALLER_CASE" != no-token ] || { echo '{"id":"key1"}'; exit 0; }
         printf '{"id":"key'\''1","token":"fixture-original-credential"}\n' ;;
     esac ;;
@@ -82,16 +83,21 @@ case "$1 ${2:-}" in
   'keys delete') echo 'tombstone'; emit_padding ;;
   'hooks list'|'plugins list') echo '{}' ;;
   'config version')
-    version=1
-    [ ! -f "$CALLER_STATE" ] || version=2
-    printf '{"config_version":%s}\n' "$version" ;;
+    # Distinct durable generation (10 -> 11) vs process-local version (1 -> 2).
+    gen=10
+    if [ -f "$CALLER_STATE" ] && [ "$CALLER_CASE" != stale-generation ]; then
+      gen=11
+    fi
+    printf '{"config_generation":%s,"config_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}\n' "$gen" ;;
   'config show')
-    version=1; model=''
+    # Real 1.6.0 EffectiveConfigView: plane-owned models under .planes (no top-level .models).
+    version=1; gen=10; extra=''
     if [ -f "$CALLER_STATE" ]; then
       version=2
-      [ "$CALLER_CASE" = no-effect ] || model=',{"model":"apply-proof","provider":"mock"}'
+      [ "$CALLER_CASE" = stale-generation ] || gen=11
+      [ "$CALLER_CASE" = no-effect ] || extra=',"apply-proof":{"provider":"mock"}'
     fi
-    printf '{"version":%s,"models":[{"model":"m","provider":"mock"}%s]}\n' "$version" "$model" ;;
+    printf '{"version":%s,"config_generation":%s,"config_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","auth":{},"planes":{"llm":{"models":{"m":{"provider":"mock"}%s}}},"providers":[],"library":[],"hooks":[],"global_hooks":[]}\n' "$version" "$gen" "$extra" ;;
   'config apply')
     touch "$CALLER_STATE.invoked"
     # Check that the caller passed deploy input, including secret REFERENCES, instead of GET's
@@ -109,7 +115,7 @@ case "$1 ${2:-}" in
       refuse) echo 'fixture: apply always fails' >&2; exit 27 ;;
       false-ack) echo '{"applied":false,"config_version":1}'; exit 0 ;;
       stale) echo '{"applied":true,"config_version":1}'; exit 0 ;;
-      success|stubborn|no-effect) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":2}' ;;
+      success|stubborn|no-effect|stale-generation) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":2}' ;;
       *) exit 2 ;;
     esac ;;
   *) echo "unexpected admin call: $*" >&2; exit 2 ;;
@@ -157,7 +163,7 @@ run_driver() {
   done
   wait "$child"
 }
-for scenario in refuse false-ack stale no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null delete-still-listed exited success stubborn; do
+for scenario in refuse false-ack stale stale-generation no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null delete-still-listed exited success stubborn; do
   export CALLER_CASE=$scenario CALLER_STATE="$WORK/$scenario.applied"
   if run_driver >"$WORK/$scenario.log" 2>&1; then
     [[ "$scenario" = success || "$scenario" = stubborn ]] || { cat "$WORK/$scenario.log"; echo "$scenario passed unexpectedly" >&2; exit 1; }
@@ -179,7 +185,7 @@ for scenario in refuse false-ack stale no-effect no-credential unchanged-credent
     no-token)
       grep -q 'keys create returned no signed token' "$WORK/$scenario.log" ;;
     no-pools-null)
-      grep -q 'FAIL: keys create --no-pools produced allowed_pools=null' "$WORK/$scenario.log" ;;
+      grep -q 'FAIL: keys create --no-pools produced grants=' "$WORK/$scenario.log" ;;
     delete-still-listed)
       grep -q 'FAIL: deleted key still appears in the list' "$WORK/$scenario.log" ;;
   esac

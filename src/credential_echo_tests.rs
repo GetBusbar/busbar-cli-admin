@@ -64,7 +64,7 @@ fn a_mint_body_that_fails_to_decode_never_echoes_the_token() {
     );
     let req = CreateKeyReq {
         name: "n",
-        allowed_pools: None,
+        grants: Default::default(),
         group: None,
         parent: None,
         expires_in: None,
@@ -140,7 +140,7 @@ fn error_responses_never_echo_credentials_or_terminal_controls() {
 fn mint_request() -> CreateKeyReq<'static> {
     CreateKeyReq {
         name: "n",
-        allowed_pools: None,
+        grants: Default::default(),
         group: None,
         parent: None,
         expires_in: None,

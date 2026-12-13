@@ -805,30 +805,62 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
     }
 
     // Evaluate [sources], [licenses], [bans].deny/wrappers/features/multiple-versions on the
-    // exact resolved active dependency graph for BOTH default and FIPS-only feature sets.
+    // exact compiled dependency graph (via `cargo tree --edges normal,build`, which excludes
+    // unactivated weak optional deps such as `rustls-webpki`'s `ring?/alloc`) paired with
+    // `cargo metadata --locked` for BOTH default and FIPS-only feature sets.
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let feature_sets: &[&[&str]] = &[
-        &["metadata", "--locked", "--format-version", "1"],
-        &[
-            "metadata",
+    let feature_sets: &[&[&str]] = &[&[], &["--no-default-features", "--features", "fips"]];
+    for extra in feature_sets {
+        let mut tree_args = vec![
+            "tree",
             "--locked",
-            "--format-version",
-            "1",
-            "--no-default-features",
-            "--features",
-            "fips",
-        ],
-    ];
-    for args in feature_sets {
+            "--target",
+            "all",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ];
+        tree_args.extend_from_slice(extra);
+        let tree_out = std::process::Command::new(&cargo)
+            .args(&tree_args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(
+            tree_out.status.success(),
+            "cargo {:?} failed: {}",
+            tree_args,
+            String::from_utf8_lossy(&tree_out.stderr)
+        );
+        let mut compiled: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        for line in String::from_utf8_lossy(&tree_out.stdout).lines() {
+            let mut parts = line.split_whitespace();
+            let Some(name) = parts.next() else {
+                continue;
+            };
+            let Some(ver_raw) = parts.next() else {
+                continue;
+            };
+            let ver = ver_raw.strip_prefix('v').unwrap_or(ver_raw);
+            compiled.insert((name.to_string(), ver.to_string()));
+        }
+        assert!(!compiled.is_empty(), "cargo tree returned no packages");
+
+        let mut meta_args = vec!["metadata", "--locked", "--format-version", "1"];
+        meta_args.extend_from_slice(extra);
         let out = std::process::Command::new(&cargo)
-            .args(*args)
+            .args(&meta_args)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .output()
             .unwrap();
         assert!(
             out.status.success(),
             "cargo {:?} failed: {}",
-            args,
+            meta_args,
             String::from_utf8_lossy(&out.stderr)
         );
         let meta: serde_json::Value =
@@ -839,6 +871,18 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
             .iter()
             .map(|p| (p["id"].as_str().expect("pkg id"), p))
             .collect();
+        let pkg_by_nv: std::collections::BTreeMap<(&str, &str), &str> = packages
+            .iter()
+            .map(|(&id, p)| {
+                (
+                    (
+                        p["name"].as_str().expect("pkg name"),
+                        p["version"].as_str().expect("pkg version"),
+                    ),
+                    id,
+                )
+            })
+            .collect();
         let resolve = &meta["resolve"];
         let root_id = resolve["root"].as_str().expect("resolve.root");
         let nodes: std::collections::BTreeMap<&str, &serde_json::Value> = resolve["nodes"]
@@ -848,21 +892,23 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
             .map(|n| (n["id"].as_str().expect("node id"), n))
             .collect();
 
-        // BFS from root_id to collect active packages and direct parent names.
-        let mut active: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let active: std::collections::BTreeSet<&str> = compiled
+            .iter()
+            .map(|(n, v)| {
+                *pkg_by_nv
+                    .get(&(n.as_str(), v.as_str()))
+                    .unwrap_or_else(|| panic!("compiled crate {n}@{v} missing from cargo metadata"))
+            })
+            .collect();
         let mut parents: std::collections::BTreeMap<&str, Vec<&str>> =
             std::collections::BTreeMap::new();
-        let mut queue = std::collections::VecDeque::new();
-        active.insert(root_id);
-        queue.push_back(root_id);
-        while let Some(id) = queue.pop_front() {
+        for &id in &active {
             let parent_name = packages[id]["name"].as_str().expect("pkg name");
             if let Some(deps) = nodes[id]["dependencies"].as_array() {
                 for dep in deps {
                     let dep_id = dep.as_str().expect("dep id");
-                    parents.entry(dep_id).or_default().push(parent_name);
-                    if active.insert(dep_id) {
-                        queue.push_back(dep_id);
+                    if active.contains(dep_id) {
+                        parents.entry(dep_id).or_default().push(parent_name);
                     }
                 }
             }
@@ -897,7 +943,7 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
                         .is_none_or(|p| version_matches_prefix(version, p))
                 {
                     if wrappers.is_empty() {
-                        panic!("banned crate {name}@{version} present in active graph ({args:?})");
+                        panic!("banned crate {name}@{version} present in active graph ({extra:?})");
                     }
                     let direct_parents = parents.get(id).map(Vec::as_slice).unwrap_or(&[]);
                     for &parent in direct_parents {
@@ -919,7 +965,7 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
                     for feat in denied_feats {
                         assert!(
                             !enabled.contains(&feat.as_str()),
-                            "crate {name}@{version} enabled denied feature `{feat}` ({args:?})"
+                            "crate {name}@{version} enabled denied feature `{feat}` ({extra:?})"
                         );
                     }
                 }
@@ -943,7 +989,7 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
                     .collect();
                 assert!(
                     unskipped.len() <= 1,
-                    "duplicate crate `{name}` versions {vers:?} not covered by deny.toml skip ({args:?})"
+                    "duplicate crate `{name}` versions {vers:?} not covered by deny.toml skip ({extra:?})"
                 );
             }
         }
@@ -1014,7 +1060,7 @@ fn plane_grant_fields_stops_on_repeated_cursor() {
     let requests = Arc::new(AtomicUsize::new(0));
     let requests_bg = Arc::clone(&requests);
     let worker = std::thread::spawn(move || {
-        let body = r#"{"items":[{"grant_field":"allowed_models"}],"next_cursor":"stuck"}"#;
+        let body = r#"{"items":[{"kind":"llm","category":"plane","grant_field":"allowed_models"}],"next_cursor":"stuck"}"#;
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),

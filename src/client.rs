@@ -22,13 +22,35 @@ use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+fn open_regular_nonblocking(path: &std::path::Path, label: &str) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(OFlag::O_NONBLOCK.bits());
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("opening {label} {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("inspecting {label} {}", path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "{label} {} must be a regular file",
+        path.display()
+    );
+    Ok(file)
+}
+
 pub(crate) fn read_local(
     path: &std::path::Path,
     limit: u64,
     label: &str,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("opening {label} {}", path.display()))?;
+    let file = open_regular_nonblocking(path, label)?;
     let hint = size_hint(&file, limit + 1);
     let bytes = read_bounded(file, limit + 1, hint).with_context(|| format!("reading {label}"))?;
     anyhow::ensure!(
@@ -81,25 +103,15 @@ fn size_hint(file: &std::fs::File, cap: u64) -> usize {
         .unwrap_or(0)
 }
 
-/// The proxy variables reqwest consults (via hyper-util's env matcher).
-const PROXY_ENV: [&str; 6] = [
-    "ALL_PROXY",
-    "all_proxy",
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-];
-
 /// Whether the client can be built without loading the platform's root store.
 ///
 /// Loading the native roots is nearly the whole cost of a run (~170–770 ms on macOS, measured;
 /// the request itself is single-digit ms), yet a plain-`http` endpoint never handshakes: redirects
-/// are refused, so no request can hop to `https`. The one TLS session an `http` request could
-/// still need is to an `https://` proxy, so the roots are skipped only when no proxy variable is
-/// set at all. `--ca-cert` / `--insecure` / mTLS inputs are still read and validated as before.
+/// are refused and proxies are disabled for loopback `http://`, so no request can hop to `https`
+/// or an `https://` proxy. `--ca-cert` / `--insecure` / mTLS inputs are still read and validated
+/// as before.
 fn skip_built_in_roots(scheme: &str) -> bool {
-    scheme == "http" && PROXY_ENV.iter().all(|v| std::env::var_os(v).is_none())
+    scheme == "http"
 }
 
 /// Bytes of tarball read per base64 step: a multiple of 3, so no chunk but the last is padded.
@@ -127,8 +139,7 @@ pub(crate) fn plugin_upload_body(
     const PREFIX: &[u8] = b"{\"file\":";
     const MIDDLE: &[u8] = b",\"tarball_b64\":\"";
     const SUFFIX: &[u8] = b"\"}";
-    let reader = std::fs::File::open(tarball)
-        .with_context(|| format!("opening {label} {}", tarball.display()))?;
+    let reader = open_regular_nonblocking(tarball, label)?;
     let (mut body, max_body_len) = if let Some(name) = file {
         // Size the body from the escaped name so it can hold the full payload without growing.
         let name = serde_json::to_vec(name).context("encoding the plugin file name")?;
@@ -306,6 +317,11 @@ impl Client {
             }
         }
 
+        if parsed.scheme() == "http" {
+            // Cleartext http:// is permitted only for loopback endpoints; disable inherited proxy
+            // settings so admin credentials can never be forwarded off-host over cleartext HTTP.
+            builder = builder.no_proxy();
+        }
         if skip_built_in_roots(parsed.scheme()) {
             builder = builder.tls_built_in_root_certs(false);
         }

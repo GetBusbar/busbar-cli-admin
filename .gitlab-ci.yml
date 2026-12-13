@@ -47,13 +47,32 @@ rust-check:
     - cargo fmt --check
     - cargo clippy --locked --all-targets -- -D warnings # clippy checks every target; cargo test compiles and runs them
     - cargo test --locked
-    - cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings
-    - cargo test --locked --no-default-features --features fips
     - bash scripts/tests/qualify-artifacts.sh
     - bash scripts/tests/release-retry.sh
     - bash scripts/tests/release-staged.sh
     - bash scripts/tests/integration.sh
     - bash scripts/tests/release-upstream.sh
+
+# Real FIPS-only build & provider test gate (runs on Linux where cmake/go for aws-lc-fips-sys live).
+rust-fips-check:
+  tags: ["linux${BUSBAR_POOL_SUFFIX}"]
+  variables:
+    DISPATCH_JOB_SIZE: M
+  cache:
+    key:
+      prefix: cargo-fips
+      files: [Cargo.lock]
+    paths:
+      - .cargo-home/registry/index/
+      - .cargo-home/registry/cache/
+      - .cargo-home/git/db/
+  before_script:
+    - . scripts/ci/rust-setup.sh
+  stage: check
+  script:
+    - rustc --version
+    - cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings
+    - cargo test --locked --no-default-features --features fips
 
 # Protected-ref pipelines (dev, main, qa, tags) must take protected runners: GitLab hands a protected job to
 # an unprotected runner that merge request code shares. BUSBAR_POOL_SUFFIX is a protected group variable

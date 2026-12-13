@@ -874,7 +874,7 @@ fn config_apply_missing_config_version_fails_decode_instead_of_fabricating_zero(
     let error = cmd_config_apply(&client, &file, false).unwrap_err();
     let msg = format!("{error:#}");
     assert!(
-        msg.contains("decoding the gateway response") && msg.contains("mutation"),
+        msg.contains("decoding the gateway response") && msg.contains("acknowledged the operation"),
         "missing config_version must surface the mutation decode error instead of version 0: {msg}"
     );
 }

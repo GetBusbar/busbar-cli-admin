@@ -71,7 +71,6 @@ fn a_mint_body_that_fails_to_decode_never_echoes_the_token() {
         expires_at: None,
         labels: Default::default(),
         issue: vec![],
-        issue_aws_credential: false,
     };
     let e = client(&ep).create_key(&req).unwrap_err();
     assert_no_canary("create_key decode error", &e);
@@ -148,7 +147,6 @@ fn mint_request() -> CreateKeyReq<'static> {
         expires_at: None,
         labels: Default::default(),
         issue: vec![],
-        issue_aws_credential: false,
     }
 }
 

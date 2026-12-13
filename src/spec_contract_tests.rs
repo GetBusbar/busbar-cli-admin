@@ -7,13 +7,162 @@ use std::sync::OnceLock;
 /// that core marks required will fail the test — the point is that dropping a required field
 /// becomes a recorded decision instead of a silent one.
 const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
-    // `GET /hooks` is a definition listing; the live desired-vs-reported settings comparison is
-    // `GET /hooks/{name}/status`, a separate endpoint this CLI does not surface yet. The key
-    // NAMES are modelled anyway (cheap, and it keeps the rename arm honest), so this entry is
-    // currently empty — kept as the documented seam for the next one.
+    // InfoView: warnings and crypto posture are surfaced on dedicated status/readiness checks
+    // rather than the concise `busbar-admin info` summary.
+    ("InfoView", "warnings", "not rendered in concise info view"),
+    ("InfoView", "crypto", "not rendered in concise info view"),
+    // BuildInfo: arch and plugins_loaded are build diagnostics omitted from the summary table.
+    ("BuildInfo", "arch", "not rendered in concise info view"),
+    (
+        "BuildInfo",
+        "plugins_loaded",
+        "not rendered in concise info view",
+    ),
+    // Key views (KeyView / CreatedKeyView / RotatedKeyView): audit/ETag/lifecycle metadata is
+    // intentionally omitted from the compact CLI key tables and views.
+    (
+        "KeyView",
+        "expires_at",
+        "expiry is shown on mint/rotate; table focuses on state/group/pools",
+    ),
+    (
+        "KeyView",
+        "etag",
+        "optimistic concurrency token not rendered",
+    ),
+    ("KeyView", "minted_by", "audit provenance not rendered"),
+    ("KeyView", "minted_via", "audit provenance not rendered"),
+    (
+        "KeyView",
+        "idp_subject",
+        "IdP subject metadata not rendered",
+    ),
+    (
+        "KeyView",
+        "binding_mode",
+        "binding mode metadata not rendered",
+    ),
+    ("KeyView", "admin", "admin-scope metadata not rendered"),
+    ("KeyView", "revocation", "revocation detail not rendered"),
+    ("KeyView", "deleted_at", "tombstone timestamp not rendered"),
+    ("KeyView", "rotation", "rotation metadata not rendered"),
+    (
+        "KeyView",
+        "credentials",
+        "credential inventory not rendered",
+    ),
+    ("KeyView", "origin", "origin metadata not rendered"),
+    (
+        "CreatedKeyView",
+        "etag",
+        "optimistic concurrency token not rendered",
+    ),
+    (
+        "CreatedKeyView",
+        "minted_by",
+        "audit provenance not rendered",
+    ),
+    (
+        "CreatedKeyView",
+        "minted_via",
+        "audit provenance not rendered",
+    ),
+    (
+        "CreatedKeyView",
+        "idp_subject",
+        "IdP subject metadata not rendered",
+    ),
+    (
+        "CreatedKeyView",
+        "binding_mode",
+        "binding mode metadata not rendered",
+    ),
+    (
+        "CreatedKeyView",
+        "admin",
+        "admin-scope metadata not rendered",
+    ),
+    (
+        "CreatedKeyView",
+        "revocation",
+        "revocation detail not rendered",
+    ),
+    (
+        "CreatedKeyView",
+        "deleted_at",
+        "tombstone timestamp not rendered",
+    ),
+    (
+        "CreatedKeyView",
+        "rotation",
+        "rotation metadata not rendered",
+    ),
+    (
+        "CreatedKeyView",
+        "credentials",
+        "credential inventory not rendered",
+    ),
+    ("CreatedKeyView", "origin", "origin metadata not rendered"),
+    (
+        "RotatedKeyView",
+        "etag",
+        "optimistic concurrency token not rendered",
+    ),
+    (
+        "RotatedKeyView",
+        "minted_by",
+        "audit provenance not rendered",
+    ),
+    (
+        "RotatedKeyView",
+        "minted_via",
+        "audit provenance not rendered",
+    ),
+    (
+        "RotatedKeyView",
+        "idp_subject",
+        "IdP subject metadata not rendered",
+    ),
+    (
+        "RotatedKeyView",
+        "binding_mode",
+        "binding mode metadata not rendered",
+    ),
+    (
+        "RotatedKeyView",
+        "admin",
+        "admin-scope metadata not rendered",
+    ),
+    (
+        "RotatedKeyView",
+        "revocation",
+        "revocation detail not rendered",
+    ),
+    (
+        "RotatedKeyView",
+        "deleted_at",
+        "tombstone timestamp not rendered",
+    ),
+    (
+        "RotatedKeyView",
+        "rotation",
+        "rotation metadata not rendered",
+    ),
+    (
+        "RotatedKeyView",
+        "credentials",
+        "credential inventory not rendered",
+    ),
+    ("RotatedKeyView", "origin", "origin metadata not rendered"),
+    // HookView: per-scope attachment details are omitted from the compact `hooks list` table.
+    (
+        "HookView",
+        "attachments",
+        "attachment details not rendered in hooks list table",
+    ),
 ];
 
-fn spec() -> &'static serde_json::Value {
+pub(crate) fn spec() -> &'static serde_json::Value {
     static SPEC: OnceLock<serde_json::Value> = OnceLock::new();
     SPEC.get_or_init(|| {
         let path = std::env::var("BUSBAR_SPEC")
@@ -25,10 +174,24 @@ fn spec() -> &'static serde_json::Value {
     })
 }
 
+fn pattern_matches(pattern: &str, key: &str) -> bool {
+    match pattern {
+        "^allowed_[a-z][a-z0-9_]*$" => key.strip_prefix("allowed_").is_some_and(|rest| {
+            let mut chars = rest.chars();
+            chars.next().is_some_and(|c| c.is_ascii_lowercase())
+                && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        }),
+        r"^allowed_[\s\S]+$" => key
+            .strip_prefix("allowed_")
+            .is_some_and(|rest| !rest.is_empty()),
+        other => panic!("unhandled patternProperties regex {other}"),
+    }
+}
+
 fn schema_fields<'a>(
     spec: &'a serde_json::Value,
     name: &str,
-) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+) -> (BTreeSet<&'a str>, BTreeSet<&'a str>, Vec<&'a str>) {
     let s = spec
         .pointer(&format!("/components/schemas/{name}"))
         .unwrap_or_else(|| panic!("schema {name} is absent from the OpenAPI document"));
@@ -42,7 +205,12 @@ fn schema_fields<'a>(
         .and_then(|r| r.as_array())
         .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
         .unwrap_or_default();
-    (props, required)
+    let patterns = s
+        .get("patternProperties")
+        .and_then(|p| p.as_object())
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    (props, required, patterns)
 }
 
 fn schema_accepts(
@@ -93,19 +261,47 @@ fn schema_accepts(
             })
         }),
         Some("object") => value.as_object().is_some_and(|values| {
+            let additional_allowed = schema
+                .get("additionalProperties")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             values.iter().all(|(key, v)| {
-                schema
+                if let Some(property) = schema
                     .get("properties")
                     .and_then(|properties| properties.get(key))
-                    .or_else(|| schema.get("additionalProperties").filter(|s| s.is_object()))
-                    .is_none_or(|property| schema_accepts(spec, property, v))
+                {
+                    return schema_accepts(spec, property, v);
+                }
+                if let Some(patterns) = schema.get("patternProperties").and_then(Value::as_object) {
+                    let mut matched = false;
+                    for (pat, prop_schema) in patterns {
+                        if pattern_matches(pat, key) {
+                            matched = true;
+                            if !schema_accepts(spec, prop_schema, v) {
+                                return false;
+                            }
+                        }
+                    }
+                    if matched {
+                        return true;
+                    }
+                }
+                match schema.get("additionalProperties") {
+                    Some(property) if property.is_object() => schema_accepts(spec, property, v),
+                    Some(Value::Bool(false)) => false,
+                    _ => additional_allowed,
+                }
             })
         }),
         Some(kind) => panic!("unhandled schema type {kind}"),
     }
 }
 
-fn assert_request_matches<T: Serialize>(spec: &serde_json::Value, schema: &str, instance: &T) {
+pub(crate) fn assert_request_matches<T: Serialize>(
+    spec: &serde_json::Value,
+    schema: &str,
+    instance: &T,
+) {
     let wire = serde_json::to_value(instance).expect("a contract struct must serialize");
     assert_fields_match(spec, schema, &wire);
     assert!(
@@ -122,9 +318,15 @@ fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json
         .keys()
         .map(String::as_str)
         .collect();
-    let (props, required) = schema_fields(spec, schema);
+    let (props, required, patterns) = schema_fields(spec, schema);
 
-    let phantom: Vec<_> = modelled.difference(&props).copied().collect();
+    let phantom: Vec<_> = modelled
+        .iter()
+        .copied()
+        .filter(|field| {
+            !props.contains(field) && !patterns.iter().any(|pat| pattern_matches(pat, field))
+        })
+        .collect();
     assert!(
         phantom.is_empty(),
         "{schema}: this client models {phantom:?}, which the spec does NOT have — a renamed \
@@ -319,30 +521,29 @@ fn info_shapes_match_the_spec() {
         spec,
         "InfoView",
         &InfoView {
-            version: "1.5.2".into(),
-            api_revision: None,
+            version: "1.6.0".into(),
+            api_revision: Some(1),
             build: BuildInfo {
                 auth_modules: vec![],
                 hook_plugins: vec![],
                 weighted_floor: false,
             },
-            uptime_seconds: Some(0),
-            started_at: Some(0),
-            started_at_ms: None,
-            process_boot_nonce: Some("0123456789abcdef0123456789abcdef".into()),
-            incarnation: None,
-            node_id: None,
-            deployment_id: None,
-            topology: Some(TopologyInfo {
-                pools: 0,
-                models: 0,
-                providers: 0,
-            }),
+            uptime_seconds: None,
+            started_at: None,
+            started_at_ms: Some(0),
+            process_boot_nonce: None,
+            incarnation: Some("0123456789abcdef0123456789abcdef".into()),
+            node_id: Some("node_1".into()),
+            deployment_id: Some("dep_1".into()),
+            topology: None,
             config_persistence: false,
             config_version: 0,
-            config_generation: None,
-            config_digest: None,
-            readiness: None,
+            config_generation: Some(0),
+            config_digest: Some("a".repeat(64)),
+            readiness: Some(InfoReadiness {
+                ready: true,
+                reasons: vec![],
+            }),
         },
     );
     assert_matches(
@@ -352,15 +553,6 @@ fn info_shapes_match_the_spec() {
             auth_modules: vec![],
             hook_plugins: vec![],
             weighted_floor: false,
-        },
-    );
-    assert_matches(
-        spec,
-        "TopologyInfo",
-        &TopologyInfo {
-            pools: 0,
-            models: 0,
-            providers: 0,
         },
     );
 }
@@ -377,9 +569,21 @@ pub(super) fn assert_create_key_request_matches(spec: &serde_json::Value) {
             expires_in: Some("7d"),
             expires_at: Some(0),
             labels: [("k", "v")].into_iter().collect(),
-            issue: vec![],
-            issue_aws_credential: true,
+            issue: vec!["sigv4"],
         },
+    );
+}
+
+#[test]
+fn create_key_request_rejects_retired_issue_aws_credential_field() {
+    let retired = serde_json::json!({"name": "svc", "issue_aws_credential": true});
+    assert!(
+        !schema_accepts(
+            spec(),
+            &spec()["components"]["schemas"]["CreateKeyReq"],
+            &retired,
+        ),
+        "1.6.0 CreateKeyReq schema must reject retired issue_aws_credential field"
     );
 }
 
@@ -413,7 +617,11 @@ fn key_shapes_match_the_spec() {
             group_provisioned: false,
             aws_access_key_id: None,
             aws_secret_access_key: None,
-            issued: vec![],
+            issued: vec![IssuedCredentialView {
+                kind: "sigv4".into(),
+                public_id: "AKIA1".into(),
+                secret: "sec".into(),
+            }],
         },
     );
     assert_matches(
@@ -442,6 +650,15 @@ fn key_shapes_match_the_spec() {
     );
 }
 
+fn sample_plugin_trust() -> PluginTrustView {
+    PluginTrustView {
+        signature_present: true,
+        key_fingerprint: Some("SHA256:abc".into()),
+        verdict: "trusted".into(),
+        keys_doc_version: Some(1),
+    }
+}
+
 fn sample_plugin_view() -> PluginView {
     PluginView {
         name: "p".into(),
@@ -454,7 +671,7 @@ fn sample_plugin_view() -> PluginView {
         interface_version: Some(1),
         version: Some("1.0.0".into()),
         publisher: Some("acme".into()),
-        trust: Some("trusted".into()),
+        trust: Some(PluginTrust::Structured(sample_plugin_trust())),
         valid: Some(true),
         error: None,
         has_schema: true,
@@ -464,6 +681,7 @@ fn sample_plugin_view() -> PluginView {
 #[test]
 fn plugin_shapes_match_the_spec() {
     let spec = spec();
+    assert_matches(spec, "PluginTrustView", &sample_plugin_trust());
     assert_matches(spec, "PluginView", &sample_plugin_view());
     assert_matches(
         spec,
@@ -498,7 +716,7 @@ fn plugin_shapes_match_the_spec() {
             interface_version: Some(1),
             version: Some("1.0.0".into()),
             publisher: Some("acme".into()),
-            trust: "trusted".into(),
+            trust: PluginTrust::Structured(sample_plugin_trust()),
             note: String::new(),
         },
     );
@@ -509,7 +727,7 @@ fn plugin_shapes_match_the_spec() {
             name: "p".into(),
             version: Some("1.0.0".into()),
             kind: Some("store".into()),
-            trust: "trusted".into(),
+            trust: PluginTrust::Structured(sample_plugin_trust()),
             source: "installed_archive".into(),
             file: Some("p.tar.gz".into()),
             archive_sha256: Some("a".repeat(64)),

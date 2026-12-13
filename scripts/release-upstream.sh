@@ -8,7 +8,8 @@ CORE=${2:?path to the paired core checkout}
   echo "core release tag must be vX.Y.Z: $CORE_TAG" >&2; exit 1;
 }
 CORE_VER=${CORE_TAG#v}
-ROOT=$(pwd)
+CORE=$(cd "$CORE" && pwd -P)
+ROOT=$(pwd -P)
 # The caller must provide exclusive write access for this entire run, from
 # before these checks through completion or failure: release/qualification
 # inputs (including paired-core inputs), this index, HEAD/branch and release
@@ -30,40 +31,111 @@ untracked_inputs=$(git -C "$ROOT" ls-files --others --exclude=/target/)
 [ -z "$untracked_inputs" ] || {
   echo "untracked inputs outside /target/ must be preserved outside the release checkout before releasing" >&2; exit 1;
 }
+ALLOWED_SIGNERS=${BUSBAR_ALLOWED_SIGNERS:-$CORE/release/allowed_signers}
+[ -f "$ALLOWED_SIGNERS" ] && [ -s "$ALLOWED_SIGNERS" ] || {
+  echo "authorized signers file is missing or empty: $ALLOWED_SIGNERS" >&2; exit 1;
+}
 candidate_commit=$(git -C "$ROOT" rev-parse HEAD)
 fresh_dir=$(mktemp -d)
 fresh="$fresh_dir/openapi.json"
-trap 'rm -f "$fresh"; rmdir "$fresh_dir"' EXIT
-gh release download "$CORE_TAG" --repo GetBusbar/busbar \
-  --pattern "busbar-openapi-v${CORE_VER}.json" --output "$fresh"
-[ "$(jq -er .info.version "$fresh")" = "$CORE_VER" ] || {
-  echo "downloaded spec does not match $CORE_TAG" >&2; exit 1;
+orig_dir="$fresh_dir/orig"
+mkdir -p "$orig_dir"
+mutated=0
+committed=0
+cleanup() {
+  local ec=$?
+  trap - EXIT
+  if [ "$committed" -eq 0 ] && [ "$mutated" -eq 1 ]; then
+    git -C "$ROOT" reset -q HEAD -- openapi.json .busbar-core Cargo.toml Cargo.lock 2>/dev/null || true
+    for file in openapi.json .busbar-core Cargo.toml Cargo.lock; do
+      if [ -f "$orig_dir/$file" ]; then
+        cp "$orig_dir/$file" "$ROOT/$file"
+      else
+        rm -f "$ROOT/$file"
+      fi
+    done
+  fi
+  rm -rf "$fresh_dir"
+  exit "$ec"
 }
-mv "$fresh" openapi.json
-printf '%s\n' "$CORE_VER" > .busbar-core
+trap cleanup EXIT
+
+bump_manifest_version() {
+  local version=$1
+  local tmp="$fresh_dir/Cargo.toml.new"
+  awk -v ver="$version" '
+    BEGIN { in_pkg = 0; replaced = 0 }
+    /^\[/ { in_pkg = ($0 == "[package]") }
+    in_pkg && !replaced && /^version = "[^"]*"/ {
+      print "version = \"" ver "\""
+      replaced = 1
+      next
+    }
+    { print }
+    END { if (!replaced) exit 1 }
+  ' "$ROOT/Cargo.toml" > "$tmp" || {
+    echo "failed to update [package].version in Cargo.toml" >&2; return 1;
+  }
+  mv "$tmp" "$ROOT/Cargo.toml"
+}
+
+verify_release_tag() {
+  local release=$1
+  local release_commit=$2
+  local tag_type tag_target
+  tag_type=$(git -C "$ROOT" cat-file -t "refs/tags/$release" 2>/dev/null || true)
+  [ "$tag_type" = "tag" ] || {
+    echo "$release must be a signed annotated tag object (got: ${tag_type:-missing})" >&2; return 1;
+  }
+  tag_target=$(git -C "$ROOT" rev-parse "refs/tags/$release^{commit}" 2>/dev/null || true)
+  [ "$tag_target" = "$release_commit" ] || {
+    echo "$release already points to a different revision" >&2; return 1;
+  }
+  git -C "$ROOT" -c gpg.program=false -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" \
+    verify-tag "refs/tags/$release" >/dev/null 2>&1 || {
+    echo "$release failed signature verification against authorized signers ($ALLOWED_SIGNERS)" >&2; return 1;
+  }
+}
+
 publish_release() {
   local release=$1
   local release_commit=$2
   local release_tag_object
   if git -C "$ROOT" rev-parse -q --verify "refs/tags/$release" >/dev/null; then
-    [ "$(git -C "$ROOT" rev-parse "refs/tags/$release^{commit}")" = "$release_commit" ] || {
-      echo "$release already points to a different revision" >&2; exit 1;
-    }
+    verify_release_tag "$release" "$release_commit" || exit 1
   else
-    git -C "$ROOT" tag "$release" "$release_commit"
+    git -C "$ROOT" -c gpg.format=ssh tag -s -m "release: $release" "$release" "$release_commit"
+    if ! verify_release_tag "$release" "$release_commit"; then
+      git -C "$ROOT" tag -d "$release" >/dev/null 2>&1 || true
+      exit 1
+    fi
   fi
   release_tag_object=$(git -C "$ROOT" rev-parse "refs/tags/$release")
   git -C "$ROOT" push --atomic origin \
     "$release_commit:refs/heads/main" \
     "$release_tag_object:refs/tags/$release"
 }
+
+gh release download "$CORE_TAG" --repo GetBusbar/busbar \
+  --pattern "busbar-openapi-v${CORE_VER}.json" --output "$fresh"
+[ "$(jq -er .info.version "$fresh")" = "$CORE_VER" ] || {
+  echo "downloaded spec does not match $CORE_TAG" >&2; exit 1;
+}
+for file in openapi.json .busbar-core Cargo.toml Cargo.lock; do
+  [ ! -f "$ROOT/$file" ] || cp "$ROOT/$file" "$orig_dir/$file"
+done
+mutated=1
+mv "$fresh" "$ROOT/openapi.json"
+printf '%s\n' "$CORE_VER" > "$ROOT/.busbar-core"
+
 if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   current=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"/v\1/p' Cargo.toml | head -n1)
   if [ -n "$current" ] && [ "$(git -C "$ROOT" log -1 --format=%s)" = "release: $current — refresh openapi.json to busbar $CORE_TAG" ]; then
-    bash scripts/qualify-release.sh "$CORE"
+    bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
     [ "$(git -C "$ROOT" rev-parse HEAD)" = "$candidate_commit" ] || {
       echo "HEAD moved during release qualification" >&2; exit 1;
     }
+    committed=1
     publish_release "$current" "$candidate_commit"
     echo "::notice::ensured publication of $current"
   else
@@ -72,7 +144,7 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   exit 0
 fi
 
-bash scripts/qualify-release.sh "$CORE"
+bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
 
 latest=
 read -r latest < <(git -C "$ROOT" tag -l 'v*' --sort=-v:refname) || true
@@ -85,7 +157,7 @@ if git -C "$ROOT" rev-parse -q --verify "refs/tags/$next" >/dev/null; then
   exit 0
 fi
 nver=${next#v}
-sed -i -E "s/^version = \"[^\"]*\"/version = \"${nver}\"/" Cargo.toml
+bump_manifest_version "$nver"
 # Re-sync the root package entry in Cargo.lock after the version-only change.
 cargo build
 cargo test --locked
@@ -97,6 +169,7 @@ git -C "$ROOT" diff --cached --quiet -- . ':!openapi.json' ':!.busbar-core' || {
 }
 git -C "$ROOT" add openapi.json .busbar-core Cargo.toml Cargo.lock
 git -C "$ROOT" commit -m "release: $next — refresh openapi.json to busbar $CORE_TAG"
+committed=1
 release_commit=$(git -C "$ROOT" rev-parse HEAD)
 publish_release "$next" "$release_commit"
 echo "::notice::pushed $next — the internal release pipeline qualifies and builds the binaries"

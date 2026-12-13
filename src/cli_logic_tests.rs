@@ -954,3 +954,116 @@ fn output_secret_to_keeps_v1_6_0_issued_secret_off_stdout() {
         assert_eq!(saved["issued"][0]["secret"], CANARY);
     }
 }
+
+#[test]
+fn sigv4_cli_flag_path_emits_contract_valid_create_key_req() {
+    let parsed = Cli::try_parse_from([
+        "busbar-admin",
+        "keys",
+        "create",
+        "my-service",
+        "--group",
+        "team-a",
+        "--expires-in",
+        "30d",
+        "--label",
+        "team=platform",
+        "--allowed-pool",
+        "default",
+        "--issue-aws-credential",
+    ])
+    .expect("README keys create example must parse");
+    let Command::Keys(KeysCmd::Create(args)) = parsed.command else {
+        panic!("expected keys create command");
+    };
+    let mut warnings = Vec::new();
+    let req = build_create_key_req(&args, &mut warnings).expect("build CreateKeyReq");
+    let wire = serde_json::to_value(&req).expect("serialize CreateKeyReq");
+    assert_eq!(wire["issue"], serde_json::json!(["sigv4"]));
+    assert!(
+        wire.get("issue_aws_credential").is_none(),
+        "retired issue_aws_credential must never be emitted: {wire}"
+    );
+    client::spec_contract_tests::assert_request_matches(
+        client::spec_contract_tests::spec(),
+        "CreateKeyReq",
+        &req,
+    );
+}
+
+#[test]
+fn config_apply_forwards_exact_bytes_without_corrupting_serde_internal_keys() {
+    use std::io::Read as _;
+
+    let payload = br#"{"config":{"settings":{"$serde_json::private::Number":"123"},"exact":9007199254740993,"dec":2.50},"providers":{}}"#;
+    let file = tmp("config-apply-verbatim.json");
+    std::fs::write(&file, payload).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let n = socket.read(&mut chunk).unwrap();
+            assert!(n > 0, "request ended before headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+        let content_len: usize = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .expect("content-length header")
+            .trim()
+            .parse()
+            .unwrap();
+        while buf.len() - header_end < content_len {
+            let n = socket.read(&mut chunk).unwrap();
+            assert!(n > 0, "request ended before body completed");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = br#"{"applied":true,"config_version":4}"#;
+        let _ = write!(
+            socket,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(body);
+        buf[header_end..header_end + content_len].to_vec()
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    cmd_config_apply(&client, &file, true).unwrap();
+    let received = worker.join().unwrap();
+    assert_eq!(
+        received, payload,
+        "config apply must forward the exact validated JSON bytes without mutating opaque objects"
+    );
+
+    // Invalid JSON must still be refused locally before contacting the gateway.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let no_connect_client = Client::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "token",
+        Tls::default(),
+    )
+    .unwrap();
+    for bad in [br#"{"broken":"#.as_slice(), br#"{} trailing"#.as_slice()] {
+        let bad_file = tmp("config-apply-bad.json");
+        std::fs::write(&bad_file, bad).unwrap();
+        let err = cmd_config_apply(&no_connect_client, &bad_file, true).unwrap_err();
+        assert!(err.to_string().contains("as JSON"), "{err:#}");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}

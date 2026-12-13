@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Cargo's reported artifacts are authoritative across custom targets and core layouts.
+# Cargo's reported artifacts are authoritative across custom targets and core layouts,
+# and qualification must establish the exact paired core release tag and clean inputs first.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
@@ -10,6 +11,15 @@ cp "$ROOT/scripts/qualify-release.sh" "$WORK/client/scripts/"
 printf '1.6.0\n' > "$WORK/client/.busbar-core"
 printf '{"info":{"version":"1.6.0"}}\n' > "$WORK/client/openapi.json"
 cp "$WORK/client/openapi.json" "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json"
+
+git -C "$WORK/core" init -q
+git -C "$WORK/core" config core.hooksPath /dev/null
+git -C "$WORK/core" config user.email fixture@example.invalid
+git -C "$WORK/core" config user.name Fixture
+git -C "$WORK/core" add .
+git -C "$WORK/core" commit -qm "core 1.6.0"
+git -C "$WORK/core" tag v1.6.0
+
 cat > "$WORK/bin/cargo" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -35,21 +45,81 @@ printf 'integration\n' >> "$ARTIFACT_WORK/calls"
 SH
 chmod +x "$WORK/bin/cargo"
 export PATH="$WORK/bin:$PATH"
+
+# H1 negative controls: mismatched HEAD, dirty tracked/staged edits, untracked build inputs, and
+# missing release tag in paired core must all be refused BEFORE any cargo or integration call.
+export ARTIFACT_BINARY=busbar-admin ARTIFACT_CASE=valid
+
+# 1. Extra commit past v1.6.0 with the same spec version 1.6.0
+printf 'drift\n' > "$WORK/core/drift.txt"
+git -C "$WORK/core" add drift.txt
+git -C "$WORK/core" commit -qm "untagged drift"
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+  echo "qualify-release accepted core HEAD diverging from v1.6.0" >&2; exit 1
+fi
+grep -q 'does not match v1.6.0' "$WORK/output"
+[ ! -s "$WORK/calls" ]
+git -C "$WORK/core" reset -q --hard v1.6.0
+
+# 2. Unstaged tracked modification in paired core
+printf '{"info":{"version":"1.6.0"},"extra":true}\n' > "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json"
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+  echo "qualify-release accepted dirty tracked paired core" >&2; exit 1
+fi
+grep -q 'unstaged tracked changes' "$WORK/output"
+[ ! -s "$WORK/calls" ]
+
+# 3. Staged change in paired core
+git -C "$WORK/core" add crates/busbar-core-admin/src/v1/json/openapi.json
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+  echo "qualify-release accepted staged change in paired core" >&2; exit 1
+fi
+grep -q 'staged changes' "$WORK/output"
+[ ! -s "$WORK/calls" ]
+git -C "$WORK/core" reset -q --hard v1.6.0
+
+# 4. Untracked build input outside target/ in paired core
+printf 'sneaky\n' > "$WORK/core/untracked.rs"
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+  echo "qualify-release accepted untracked input in paired core" >&2; exit 1
+fi
+grep -q 'untracked build inputs' "$WORK/output"
+[ ! -s "$WORK/calls" ]
+rm -f "$WORK/core/untracked.rs"
+
+# 5. Missing release tag in paired core
+git -C "$WORK/core" tag -d v1.6.0 >/dev/null
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+  echo "qualify-release accepted paired core missing v1.6.0 tag" >&2; exit 1
+fi
+grep -q 'missing release tag v1.6.0' "$WORK/output"
+[ ! -s "$WORK/calls" ]
+git -C "$WORK/core" tag v1.6.0
+
 for layout in root dist; do
   if [ "$layout" = dist ]; then
     mkdir -p "$WORK/core/dist/default"
     touch "$WORK/core/dist/default/Cargo.toml"
+    git -C "$WORK/core" add dist/default/Cargo.toml
+    git -C "$WORK/core" commit -qm "add dist layout"
+    git -C "$WORK/core" tag -f v1.6.0 >/dev/null
   fi
   for binary in busbar-admin busbar; do
   export ARTIFACT_BINARY=$binary
   for scenario in valid missing ambiguous failed; do
     export ARTIFACT_CASE=$scenario
     : > "$WORK/calls"
-    if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core") > "$WORK/output" 2>&1; then
+    if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
       [ "$scenario" = valid ] || { echo "$scenario accepted" >&2; exit 1; }
       grep -qx integration "$WORK/calls"
+      grep -Fq -- 'test --locked --no-default-features --features fips tls::tests' "$WORK/calls"
       [ "$(grep -c ': build ' "$WORK/calls")" = 2 ]
-      if [ "$layout" = dist ]; then core_dir="$WORK/core/dist/default"; else core_dir="$WORK/core"; fi
+      if [ "$layout" = dist ]; then core_dir="$(cd "$WORK/core" && pwd -P)/dist/default"; else core_dir="$(cd "$WORK/core" && pwd -P)"; fi
       grep -Fxq "$core_dir: build --release --locked --bin busbar --message-format=json" "$WORK/calls"
     else
       [ "$scenario" != valid ] || { cat "$WORK/output"; exit 1; }

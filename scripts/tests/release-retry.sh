@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
-# Retry an interrupted publication without invoking cargo or a remote service.
+# Retry an interrupted publication without invoking cargo or a remote service, verifying branch
+# preflight and cryptographic tag signature + authorized signer enforcement on every path.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/bin" "$WORK/client/scripts" "$WORK/core"
+export RETRY_WORK="$WORK" REAL_GIT
+REAL_GIT=$(command -v git)
+mkdir -p "$WORK/bin" "$WORK/client/scripts" "$WORK/core/release"
 cp "$ROOT/scripts/release-upstream.sh" "$WORK/client/scripts/"
-printf '[package]\nversion = "0.2.4"\n' > "$WORK/client/Cargo.toml"
 printf '{"info":{"version":"1.6.0"}}\n' > "$WORK/spec.json"
-export RETRY_WORK="$WORK"
+
+# Generate authorized (k1) and unauthorized (k2) SSH signing keys.
+ssh-keygen -q -t ed25519 -N "" -f "$WORK/k1"
+ssh-keygen -q -t ed25519 -N "" -f "$WORK/k2"
+printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k1.pub")" > "$WORK/core/release/allowed_signers"
+
 cat > "$WORK/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 while [ "$#" -gt 0 ]; do
@@ -19,36 +26,129 @@ exit 2
 EOF
 cat > "$WORK/bin/git" <<'EOF'
 #!/usr/bin/env bash
-[ "$1" != -C ] || shift 2
-printf '%s\n' "$*" >> "$RETRY_WORK/calls"
-case "$1" in
-  diff|ls-files) exit 0 ;;
-  log) echo 'release: v0.2.4 — refresh openapi.json to busbar v1.6.0' ;;
-  rev-parse)
-    case "$2" in
-      -q) [ "${RETRY_CASE:-}" = mismatch ] ;;
-      HEAD|refs/tags/v0.2.4) echo 1111111111111111111111111111111111111111 ;;
-      'refs/tags/v0.2.4^{commit}') echo 2222222222222222222222222222222222222222 ;;
-      *) exit 2 ;;
-    esac ;;
-  tag|push) exit 0 ;;
-  *) exit 2 ;;
-esac
+set -euo pipefail
+args=("$@")
+sub=""
+i=0
+while [ "$i" -lt "${#args[@]}" ]; do
+  a="${args[$i]}"
+  case "$a" in
+    -C|-c) i=$((i + 2)) ;;
+    -*) i=$((i + 1)) ;;
+    *) sub="$a"; break ;;
+  esac
+done
+if [ "$sub" = push ]; then
+  printf 'push %s\n' "${args[*]:$((i + 1))}" >> "$RETRY_WORK/calls"
+  exit 0
+fi
+exec "$REAL_GIT" "${args[@]}"
 EOF
 cat > "$WORK/client/scripts/qualify-release.sh" <<'EOF'
 #!/usr/bin/env bash
-echo qualified >> "$RETRY_WORK/calls"
+printf 'qualified %s\n' "$*" >> "$RETRY_WORK/calls"
 EOF
 chmod +x "$WORK/bin/gh" "$WORK/bin/git"
 export PATH="$WORK/bin:$PATH"
-(cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core")
-grep -qx 'qualified' "$WORK/calls"
-grep -qx 'tag v0.2.4 1111111111111111111111111111111111111111' "$WORK/calls"
-grep -qx 'push --atomic origin 1111111111111111111111111111111111111111:refs/heads/main 1111111111111111111111111111111111111111:refs/tags/v0.2.4' "$WORK/calls"
-# An existing tag at a different revision is refused before anything is pushed.
+
+# Set up a real Git repository on main with a prior commit and an unpushed release commit.
+git -C "$WORK/client" init -q
+git -C "$WORK/client" symbolic-ref HEAD refs/heads/main
+git -C "$WORK/client" config core.hooksPath /dev/null
+git -C "$WORK/client" config user.email fixture@example.invalid
+git -C "$WORK/client" config user.name Fixture
+git -C "$WORK/client" config gpg.format ssh
+git -C "$WORK/client" config user.signingkey "$WORK/k1"
+printf '[package]\nversion = "0.2.3"\n' > "$WORK/client/Cargo.toml"
+printf 'lock\n' > "$WORK/client/Cargo.lock"
+printf '1.5.0\n' > "$WORK/client/.busbar-core"
+printf '{"info":{"version":"1.5.0"}}\n' > "$WORK/client/openapi.json"
+git -C "$WORK/client" add .
+git -C "$WORK/client" commit -qm "initial"
+prev_commit=$(git -C "$WORK/client" rev-parse HEAD)
+
+printf '[package]\nversion = "0.2.4"\n' > "$WORK/client/Cargo.toml"
+printf '1.6.0\n' > "$WORK/client/.busbar-core"
+cp "$WORK/spec.json" "$WORK/client/openapi.json"
+git -C "$WORK/client" add Cargo.toml .busbar-core openapi.json
+git -C "$WORK/client" commit -qm "release: v0.2.4 — refresh openapi.json to busbar v1.6.0"
+release_commit=$(git -C "$WORK/client" rev-parse HEAD)
+
+# 1. Non-main branch is refused before qualification.
+git -C "$WORK/client" checkout -qb dev
 : > "$WORK/calls"
-if (cd "$WORK/client" && RETRY_CASE=mismatch bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/mismatch.log" 2>&1; then
+if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/branch.log" 2>&1; then
+  echo 'release accepted non-main branch' >&2; exit 1
+fi
+grep -q 'must run from main' "$WORK/branch.log"
+[ ! -s "$WORK/calls" ]
+git -C "$WORK/client" checkout -q main
+git -C "$WORK/client" branch -D dev >/dev/null
+
+# 2. Retry with no existing tag creates a signed annotated tag, verifies it, and pushes atomically.
+: > "$WORK/calls"
+(cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core")
+tag_obj=$(git -C "$WORK/client" rev-parse refs/tags/v0.2.4)
+[ "$(git -C "$WORK/client" cat-file -t refs/tags/v0.2.4)" = "tag" ]
+[ "$tag_obj" != "$release_commit" ]
+grep -q '^qualified ' "$WORK/calls"
+grep -qx "push --atomic origin ${release_commit}:refs/heads/main ${tag_obj}:refs/tags/v0.2.4" "$WORK/calls"
+
+# 3. Retry with an already-signed authorized tag at release_commit verifies and pushes atomically.
+: > "$WORK/calls"
+(cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core")
+grep -qx "push --atomic origin ${release_commit}:refs/heads/main ${tag_obj}:refs/tags/v0.2.4" "$WORK/calls"
+
+# 4. Existing tag pointing to a different revision is refused before push.
+git -C "$WORK/client" tag -d v0.2.4 >/dev/null
+git -C "$WORK/client" -c gpg.format=ssh -c user.signingkey="$WORK/k1" tag -s -m "wrong" v0.2.4 "$prev_commit"
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/mismatch.log" 2>&1; then
   echo 'retry accepted a tag at a different revision' >&2; exit 1
 fi
-grep 'already points to a different revision' "$WORK/mismatch.log" >/dev/null
-if grep '^push' "$WORK/calls" >/dev/null; then echo 'mismatched retry pushed' >&2; exit 1; fi
+grep -q 'already points to a different revision' "$WORK/mismatch.log"
+if grep -q '^push' "$WORK/calls"; then echo 'mismatched retry pushed' >&2; exit 1; fi
+
+# 5. Existing lightweight (unsigned) tag at release_commit is refused before push.
+git -C "$WORK/client" tag -d v0.2.4 >/dev/null
+git -C "$WORK/client" tag v0.2.4 "$release_commit"
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/lightweight.log" 2>&1; then
+  echo 'retry accepted a lightweight unsigned tag' >&2; exit 1
+fi
+grep -q 'must be a signed annotated tag object' "$WORK/lightweight.log"
+if grep -q '^push' "$WORK/calls"; then echo 'lightweight retry pushed' >&2; exit 1; fi
+
+# 6. Existing unsigned annotated tag at release_commit is refused before push.
+git -C "$WORK/client" tag -d v0.2.4 >/dev/null
+git -C "$WORK/client" tag -a -m "unsigned" v0.2.4 "$release_commit"
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unsigned.log" 2>&1; then
+  echo 'retry accepted an unsigned annotated tag' >&2; exit 1
+fi
+grep -q 'failed signature verification' "$WORK/unsigned.log"
+if grep -q '^push' "$WORK/calls"; then echo 'unsigned annotated retry pushed' >&2; exit 1; fi
+
+# 7. Existing tag signed by an unauthorized key (k2) is refused before push.
+git -C "$WORK/client" tag -d v0.2.4 >/dev/null
+git -C "$WORK/client" -c gpg.format=ssh -c user.signingkey="$WORK/k2" tag -s -m "unauthorized" v0.2.4 "$release_commit"
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unauth.log" 2>&1; then
+  echo 'retry accepted a tag signed by an unauthorized key' >&2; exit 1
+fi
+grep -q 'failed signature verification' "$WORK/unauth.log"
+if grep -q '^push' "$WORK/calls"; then echo 'unauthorized retry pushed' >&2; exit 1; fi
+
+# 8. Creating a new tag with an unauthorized signing key fails verification, cleans up the local
+# tag, and never pushes.
+git -C "$WORK/client" tag -d v0.2.4 >/dev/null
+git -C "$WORK/client" config user.signingkey "$WORK/k2"
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unauth-create.log" 2>&1; then
+  echo 'publisher accepted creating a tag with an unauthorized key' >&2; exit 1
+fi
+grep -q 'failed signature verification' "$WORK/unauth-create.log"
+if git -C "$WORK/client" rev-parse -q --verify refs/tags/v0.2.4 >/dev/null; then
+  echo 'failed new tag was not cleaned up' >&2; exit 1
+fi
+if grep -q '^push' "$WORK/calls"; then echo 'unauthorized new tag pushed' >&2; exit 1; fi

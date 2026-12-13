@@ -9,10 +9,16 @@ export REAL_CARGO
 REAL_CARGO=$(command -v cargo)
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 export RELEASE_CALLS="$WORK/calls"
-mkdir -p "$WORK/bin" "$WORK/client" "$WORK/core/crates/busbar-core-admin/src/v1/json"
+export RELEASE_CORE
+mkdir -p "$WORK/bin" "$WORK/client" "$WORK/core/crates/busbar-core-admin/src/v1/json" "$WORK/core/release"
+RELEASE_CORE=$(cd "$WORK/core" && pwd -P)
+printf 'busbar-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockFixtureKeyForPreflightOnly fixture\n' \
+  > "$WORK/core/release/allowed_signers"
 cp "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/rust-toolchain.toml" \
   "$ROOT/.busbar-core" "$ROOT/openapi.json" "$WORK/client/"
 cp -R "$ROOT/src" "$ROOT/scripts" "$WORK/client/"
+orig_core_ver=$(tr -d ' \t\r\n' < "$ROOT/.busbar-core")
+
 cat > "$WORK/bin/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -28,16 +34,36 @@ SH
 cat > "$WORK/bin/git" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-[ "$1" != -C ] || shift 2
+repo=""
+if [ "${1:-}" = -C ]; then
+  repo=$2
+  shift 2
+fi
 printf 'git %s\n' "$*" >> "$RELEASE_CALLS"
+if [ "$repo" = "$RELEASE_CORE" ]; then
+  case "$1" in
+    rev-parse)
+      case "${2:-}" in
+        --show-toplevel) echo "$RELEASE_CORE" ;;
+        -q) echo 9999999999999999999999999999999999999999 ;;
+        *) exit 2 ;;
+      esac ;;
+    diff|ls-files) exit 0 ;;
+    *) exit 2 ;;
+  esac
+  exit 0
+fi
 case "$1" in
+  symbolic-ref) echo main ;;
   diff)
-    [ "${2:-}" = --cached ] && exit 0
-    [ "$*" = 'diff --quiet -- . :!openapi.json :!.busbar-core' ] && exit 0
+    if [ "${2:-}" = --cached ] || [ "$*" = 'diff --quiet' ] || [ "$*" = 'diff --quiet -- . :!openapi.json :!.busbar-core' ]; then
+      exit 0
+    fi
     exit 1 ;;
-  ls-files) exit 0 ;;
+  ls-files|reset) exit 0 ;;
   rev-parse) [ "${2:-}" != HEAD ] || echo 1111111111111111111111111111111111111111 ;;
   tag) echo v0.2.3 ;;
+  *) exit 2 ;;
 esac
 SH
 cat > "$WORK/bin/cargo" <<'SH'
@@ -62,19 +88,17 @@ export RELEASE_SPEC="$WORK/download.json"
 for scenario in downloaded-field-removed paired-field-removed integration-refusal; do
   export RELEASE_CASE=$scenario
   : > "$RELEASE_CALLS"
-  python3 - "$ROOT/openapi.json" "$RELEASE_SPEC" "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json" "$scenario" <<'PY'
-import copy, json, pathlib, sys
-source, download, paired, scenario = sys.argv[1:]
-spec = json.load(open(source))
-spec['info']['version'] = '99.0.1'
-core = copy.deepcopy(spec)
-if scenario == 'downloaded-field-removed':
-    del spec['components']['schemas']['ConfigApplyView']['properties']['applied']
-if scenario == 'paired-field-removed':
-    del core['components']['schemas']['ConfigApplyView']['properties']['applied']
-pathlib.Path(download).write_text(json.dumps(spec))
-pathlib.Path(paired).write_text(json.dumps(core))
-PY
+  jq '.info.version = "99.0.1"' "$ROOT/openapi.json" > "$WORK/base.json"
+  if [ "$scenario" = downloaded-field-removed ]; then
+    jq 'del(.components.schemas.ConfigApplyView.properties.applied)' "$WORK/base.json" > "$RELEASE_SPEC"
+    cp "$WORK/base.json" "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json"
+  elif [ "$scenario" = paired-field-removed ]; then
+    cp "$WORK/base.json" "$RELEASE_SPEC"
+    jq 'del(.components.schemas.ConfigApplyView.properties.applied)' "$WORK/base.json" > "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json"
+  else
+    cp "$WORK/base.json" "$RELEASE_SPEC"
+    cp "$WORK/base.json" "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json"
+  fi
   if [ "$scenario" = integration-refusal ]; then
     cat > "$WORK/client/scripts/integration.sh" <<'SH'
 #!/usr/bin/env bash
@@ -92,9 +116,9 @@ SH
       cat "$WORK/$scenario.log"; echo 'failure was not the actual removed-field contract' >&2; exit 1;
     }
   fi
-  # The refreshed files must agree even when qualification refuses the candidate.
-  [ "$(cat "$WORK/client/.busbar-core")" = 99.0.1 ]
-  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["info"]["version"])' "$WORK/client/openapi.json")" = 99.0.1 ]
+  # Pre-commit refusal rolls back refreshed files to pre-run HEAD so they stay in sync and retryable.
+  [ "$(cat "$WORK/client/.busbar-core")" = "$orig_core_ver" ]
+  [ "$(jq -er '.info.version' "$WORK/client/openapi.json")" = "$orig_core_ver" ]
   if grep -Eq '^git (tag|push|commit|add)( |$)' "$RELEASE_CALLS"; then
     cat "$RELEASE_CALLS"; echo 'release mutation reached after qualification refusal' >&2; exit 1
   fi

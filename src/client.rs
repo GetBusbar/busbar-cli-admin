@@ -733,6 +733,10 @@ impl From<&str> for Secret {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// `GET /info` — mirrors `contract::InfoView` (supports both Busbar 1.6.0 and 1.5.x shapes).
 #[derive(Debug, Deserialize, Serialize)]
 pub struct InfoView {
@@ -741,15 +745,15 @@ pub struct InfoView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_revision: Option<u32>,
     pub build: BuildInfo,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uptime_seconds: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
     /// Process start time in epoch milliseconds (Busbar 1.6.0; absent on 1.5.x servers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
     /// Opaque identity of this process, stable across reload and absent on older servers.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_boot_nonce: Option<String>,
     /// Random 128-bit process incarnation (Busbar 1.6.0; replaces `process_boot_nonce`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -763,9 +767,9 @@ pub struct InfoView {
     /// 1.5.x topology counts; removed in Busbar 1.6.0 (`GET /kinds` reports counts instead).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<TopologyInfo>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub config_persistence: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub config_version: u64,
     /// Store-backed durable config generation (Busbar 1.6.0; monotonic across restarts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -868,10 +872,6 @@ pub struct CreateKeyReq<'a> {
     /// 1.6.0 issued credential kinds to mint beside the token (e.g. `["sigv4"]`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub issue: Vec<&'a str>,
-    /// Legacy 1.5.5 flag (rejected by Busbar 1.6.0 under `deny_unknown_fields`); kept false on
-    /// live 1.6.0 requests, which use `issue` instead.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub issue_aws_credential: bool,
 }
 
 /// One credential returned in `CreatedKeyView.issued` (Busbar 1.6.0).
@@ -911,9 +911,9 @@ pub struct CreatedKeyView {
     /// Whether this mint auto-provisioned its bound group leaf.
     #[serde(default)]
     pub group_provisioned: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws_access_key_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aws_secret_access_key: Option<Secret>,
     /// 1.6.0 credentials issued beside the token when the mint named `issue`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -952,6 +952,46 @@ pub struct RevokeView {
     pub revoked: String,
 }
 
+/// Signed admin image trust evidence (Busbar 1.6.0 `PluginTrustView`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PluginTrustView {
+    pub signature_present: bool,
+    #[serde(default)]
+    pub key_fingerprint: Option<String>,
+    pub verdict: String,
+    #[serde(default)]
+    pub keys_doc_version: Option<u64>,
+}
+
+/// Plugin trust field across Busbar 1.6.0 (structured [`PluginTrustView`]) and 1.5.x (bare verdict string).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum PluginTrust {
+    Structured(PluginTrustView),
+    Legacy(String),
+}
+
+impl PluginTrust {
+    pub fn verdict(&self) -> &str {
+        match self {
+            Self::Structured(v) => &v.verdict,
+            Self::Legacy(s) => s,
+        }
+    }
+}
+
+impl Default for PluginTrust {
+    fn default() -> Self {
+        Self::Legacy(String::new())
+    }
+}
+
+impl std::fmt::Display for PluginTrust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.verdict())
+    }
+}
+
 /// One plugin catalog row (`GET /plugins?type=` item; `contract::PluginView`). Only the fields
 /// busbar-admin renders are modelled; the contract is additive-only.
 #[derive(Debug, Deserialize, Serialize)]
@@ -980,9 +1020,9 @@ pub struct PluginView {
     pub version: Option<String>,
     #[serde(default)]
     pub publisher: Option<String>,
-    /// `trusted` | `unverified` | `rejected` (dynamic-library plugins only).
+    /// Structured trust evidence (1.6.0) or legacy trust verdict string (1.5.x).
     #[serde(default)]
-    pub trust: Option<String>,
+    pub trust: Option<PluginTrust>,
     #[serde(default)]
     pub valid: Option<bool>,
     #[serde(default)]
@@ -1026,7 +1066,7 @@ pub struct PluginInstallView {
     #[serde(default)]
     pub publisher: Option<String>,
     #[serde(default)]
-    pub trust: String,
+    pub trust: PluginTrust,
     #[serde(default)]
     pub note: String,
 }
@@ -1055,8 +1095,8 @@ pub struct InspectView {
     /// cannot be resolved to a manifest.
     #[serde(default)]
     pub kind: Option<String>,
-    /// `trusted` | `unverified` | `rejected` (the plugin-catalog trust vocabulary).
-    pub trust: String,
+    /// Structured trust evidence (1.6.0) or legacy trust verdict string (1.5.x).
+    pub trust: PluginTrust,
     /// Server-reported provenance: describe, statement, manifest, or installed_archive.
     #[serde(default)]
     pub source: String,
@@ -1165,7 +1205,7 @@ pub struct HookPage {
 /// `BUSBAR_SPEC` to the paired core document and repeats the checks.
 #[cfg(test)]
 #[path = "spec_contract_tests.rs"]
-mod spec_contract_tests;
+pub(crate) mod spec_contract_tests;
 
 #[cfg(test)]
 #[path = "spec_shape_tests.rs"]

@@ -56,7 +56,6 @@ fn create_key_req_omits_none_fields_and_never_sends_legacy_budget() {
         expires_at: None,
         labels: Default::default(),
         issue: vec![],
-        issue_aws_credential: false,
     };
     let v: serde_json::Value = serde_json::to_value(&req).unwrap();
     let obj = v.as_object().unwrap();
@@ -92,7 +91,6 @@ fn create_key_req_empty_allowed_pools_serializes_as_empty_array() {
         expires_at: None,
         labels: Default::default(),
         issue: vec![],
-        issue_aws_credential: false,
     };
     let v: serde_json::Value = serde_json::to_value(&req).unwrap();
     assert_eq!(v["allowed_pools"], serde_json::json!([]));
@@ -122,7 +120,7 @@ fn inspect_view_carries_manifest_preview_shape() {
     assert_eq!(v.name, "acme-store");
     assert_eq!(v.version.as_deref(), Some("1.2.3"));
     assert_eq!(v.kind.as_deref(), Some("store"));
-    assert_eq!(v.trust, "unverified");
+    assert_eq!(v.trust.verdict(), "unverified");
     assert_eq!(v.restart_required_default, Some(true));
     assert!(v.schema.is_some());
     assert_eq!(v.schema_error, None);
@@ -139,7 +137,7 @@ fn inspect_view_tolerates_null_kind_and_absent_version() {
     .expect("a rejected/unresolvable candidate must still decode");
     assert_eq!(v.kind, None);
     assert_eq!(v.version, None);
-    assert_eq!(v.trust, "rejected");
+    assert_eq!(v.trust.verdict(), "rejected");
     assert_eq!(
         v.schema_error.as_deref(),
         Some("settings_schema is not valid JSON")
@@ -228,21 +226,24 @@ fn response_probes_omit_each_optional_property_individually() {
 fn create_request_contract_checks_allowed_pool_item_types() {
     let mut document = serde_json::json!({"components": {"schemas": {"CreateKeyReq": {
         "type": "object",
+        "additionalProperties": false,
+        "patternProperties": {
+            "^allowed_[a-z][a-z0-9_]*$": {"type": ["array", "null"], "items": {"type": "string"}}
+        },
         "properties": {
             "name": {"type": "string"},
-            "allowed_pools": {"type": "array", "items": {"type": "string"}},
             "group": {"type": "string"},
             "parent": {"type": "string"},
             "expires_in": {"type": "string"},
             "expires_at": {"type": "integer"},
             "labels": {"type": "object", "additionalProperties": {"type": "string"}},
-            "issue_aws_credential": {"type": "boolean"}
+            "issue": {"type": "array", "items": {"type": "string"}}
         },
         "required": ["name"]
     }}}});
     super::spec_contract_tests::assert_create_key_request_matches(&document);
-    document["components"]["schemas"]["CreateKeyReq"]["properties"]["allowed_pools"]["items"] =
-        serde_json::json!({"type": "integer"});
+    document["components"]["schemas"]["CreateKeyReq"]["patternProperties"]
+        ["^allowed_[a-z][a-z0-9_]*$"]["items"] = serde_json::json!({"type": "integer"});
     assert!(std::panic::catch_unwind(|| {
         super::spec_contract_tests::assert_create_key_request_matches(&document);
     })
@@ -298,7 +299,6 @@ fn create_key_req_and_view_support_v1_6_0_issued_credentials() {
         expires_at: None,
         labels: Default::default(),
         issue: vec!["sigv4"],
-        issue_aws_credential: false,
     };
     let wire = serde_json::to_value(&req).unwrap();
     assert_eq!(wire, serde_json::json!({"name": "svc", "issue": ["sigv4"]}));

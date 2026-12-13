@@ -46,6 +46,14 @@ export BUSBAR_ENDPOINT="http://127.0.0.1:${ADMIN_PORT}"
 export BUSBAR_CONFIG="$WORK/config.yaml"
 export BUSBAR_PROVIDERS="$WORK/providers.yaml"
 
+sha256_hex() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  else
+    shasum -a 256 | awk '{print $1}'
+  fi
+}
+
 cat > "$BUSBAR_PROVIDERS" <<EOF
 mock:
   protocol: anthropic
@@ -72,28 +80,33 @@ fi
 write_config() { # $1 = grammar: v1.6.0 | modern (1.5.3-1.5.5)
   # JSON is also YAML. Keep the ORIGINAL operator document available for config apply: the
   # redacted GET /config view is a topology projection, never a round-trippable deploy config.
-  python3 - "$1" "$WORK" "$PORT" "$ADMIN_PORT" "$BUSBAR_CONFIG" <<'PY'
-import json, pathlib, sys
-grammar, work, port, admin_port, target = sys.argv[1:]
-config = {
-    'listen': f'127.0.0.1:{port}',
-    'admin_listen': f'127.0.0.1:{admin_port}',
-    'auth': {'chain': ['keys'], 'signing_key': {'file': f'{work}/signing.key'}},
-    'providers': {'mock': {'api_key': {'env': 'MOCK_KEY'}}},
-    'models': {'m': {'provider': 'mock'}},
-}
-token = {'token': {'env': 'BUSBAR_ADMIN_TOKEN'}}
-config['identity-providers'] = {'admin-tokens': {'module': 'admin-tokens', **token}}
-config['auth']['admin_auth'] = ['admin-tokens']
-config['store'] = {'module': 'memory'}
-pathlib.Path(target).write_text(json.dumps(config))
-# A visible topology change proves the returned acknowledgement was actually installed.
-config['models']['apply-proof'] = {'provider': 'mock'}
-providers = {'mock': {'protocol': 'anthropic', 'base_url': 'http://127.0.0.1:9',
-                      **({'api_key': {'env': 'MOCK_KEY'}} if grammar == 'v1.6.0' else
-                         {'api_key_env': 'MOCK_KEY'})}}
-pathlib.Path(work, 'apply.json').write_text(json.dumps({'config': config, 'providers': providers}))
-PY
+  local grammar=$1
+  jq -n \
+    --arg listen "127.0.0.1:${PORT}" \
+    --arg admin_listen "127.0.0.1:${ADMIN_PORT}" \
+    --arg signing_key "${WORK}/signing.key" \
+    '{
+      listen: $listen,
+      admin_listen: $admin_listen,
+      auth: {chain: ["keys"], signing_key: {file: $signing_key}, admin_auth: ["admin-tokens"]},
+      providers: {mock: {api_key: {env: "MOCK_KEY"}}},
+      models: {m: {provider: "mock"}},
+      "identity-providers": {"admin-tokens": {module: "admin-tokens", token: {env: "BUSBAR_ADMIN_TOKEN"}}},
+      store: {module: "memory"}
+    }' > "$BUSBAR_CONFIG"
+  # A visible topology change proves the returned acknowledgement was actually installed.
+  jq -n \
+    --slurpfile cfg "$BUSBAR_CONFIG" \
+    --arg grammar "$grammar" \
+    '{
+      config: ($cfg[0] | .models["apply-proof"] = {provider: "mock"}),
+      providers: {
+        mock: (
+          {protocol: "anthropic", base_url: "http://127.0.0.1:9"} +
+          (if $grammar == "v1.6.0" then {api_key: {env: "MOCK_KEY"}} else {api_key_env: "MOCK_KEY"} end)
+        )
+      }
+    }' > "$WORK/apply.json"
 }
 
 # ── Which grammar: picked from the core's REPORTED version ─────────────────────────────────────
@@ -155,53 +168,55 @@ pass "info"
 
 # ── keys: create → get → list → rotate → revoke ────────────────────────────────────────────────
 # Retain only the ID and a digest, never the once-shown token itself.
-KID=$("$ADM" keys create svc-b --json | python3 -c '
-import hashlib, json, sys
-value = json.load(sys.stdin)
-token = value.get("token")
-if not isinstance(token, str) or not token.strip():
-    sys.exit("keys create returned no signed token")
-with open(sys.argv[1], "w") as target:
-    json.dump({"id": value["id"], "digest": hashlib.sha256(token.encode()).hexdigest()}, target)
-print(value["id"])
-' "$WORK/created-key.json")
+"$ADM" keys create svc-b --json > "$WORK/create-resp.json"
+if ! jq -e '(.token | type == "string") and ((.token | gsub("^[ \t\r\n]+|[ \t\r\n]+$"; "") | length) > 0)' "$WORK/create-resp.json" >/dev/null; then
+  rm -f "$WORK/create-resp.json"
+  echo "keys create returned no signed token" >&2
+  exit 1
+fi
+KID=$(jq -er '.id' "$WORK/create-resp.json")
+created_digest=$(jq -j '.token' "$WORK/create-resp.json" | sha256_hex)
+rm -f "$WORK/create-resp.json"
+jq -n --arg id "$KID" --arg digest "$created_digest" '{id: $id, digest: $digest}' > "$WORK/created-key.json"
+unset created_digest
 [ -n "$KID" ] || fail "keys create returned no id"
 pass "keys create ($KID)"
 
-"$ADM" keys get "$KID" --json | python3 -c "import sys,json;assert json.load(sys.stdin)['state']=='active'" \
+"$ADM" keys get "$KID" --json | jq -e '.state == "active"' >/dev/null \
   || fail "keys get: new key is not active"
 pass "keys get (active)"
 
 # The --no-pools fail-open-on-privilege fix: an explicit empty allow-list must survive as [] (NO
 # pools), NEVER collapse to all-pools. This is the whole reason the flag exists.
-NP=$("$ADM" keys create audit-only --no-pools --json | python3 -c "import sys,json;print(json.dumps(json.load(sys.stdin).get('allowed_pools')))")
+NP=$("$ADM" keys create audit-only --no-pools --json | jq -c '.allowed_pools')
 [ "$NP" = "[]" ] || fail "keys create --no-pools produced allowed_pools=$NP (expected [] — a NON-empty/null value is a privilege fail-open)"
 pass "keys create --no-pools (allowed_pools=[])"
 
-"$ADM" keys list --json | python3 -c "import sys,json;ids=[k['id'] for k in json.load(sys.stdin)['items']];assert sys.argv[1] in ids" "$KID" \
+"$ADM" keys list --json | jq -e --arg id "$KID" 'any(.items[]; .id == $id)' >/dev/null \
   || fail "keys list did not contain the created key"
 pass "keys list"
 
-"$ADM" keys rotate "$KID" --json | python3 -c '
-import hashlib, json, sys
-value = json.load(sys.stdin)
-with open(sys.argv[1]) as source:
-    created = json.load(source)
-token = value.get("token")
-sys.exit(0 if isinstance(token, str) and token.strip()
-         and hashlib.sha256(token.encode()).hexdigest() != created["digest"] else 1)
-' "$WORK/created-key.json" || fail "keys rotate did not return a fresh credential"
+"$ADM" keys rotate "$KID" --json > "$WORK/rotate-resp.json"
+if ! jq -e '(.token | type == "string") and ((.token | gsub("^[ \t\r\n]+|[ \t\r\n]+$"; "") | length) > 0)' "$WORK/rotate-resp.json" >/dev/null; then
+  rm -f "$WORK/rotate-resp.json"
+  fail "keys rotate did not return a fresh credential"
+fi
+rotated_digest=$(jq -j '.token' "$WORK/rotate-resp.json" | sha256_hex)
+rm -f "$WORK/rotate-resp.json"
+created_digest=$(jq -er '.digest' "$WORK/created-key.json")
+[ "$rotated_digest" != "$created_digest" ] || fail "keys rotate did not return a fresh credential"
+unset rotated_digest created_digest
 pass "keys rotate"
 
 "$ADM" keys revoke "$KID" | grep -i "revoked" >/dev/null || fail "keys revoke did not confirm"
-"$ADM" keys get "$KID" --json | python3 -c "import sys,json;assert json.load(sys.stdin)['state']=='revoked'" \
+"$ADM" keys get "$KID" --json | jq -e '.state == "revoked"' >/dev/null \
   || fail "keys revoke: key is not revoked"
 pass "keys revoke (revoked state persisted)"
 
 # ── keys delete (tombstone) ────────────────────────────────────────────────────────────────────
-TID=$("$ADM" keys create throwaway --json | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
+TID=$("$ADM" keys create throwaway --json | jq -er '.id')
 "$ADM" keys delete "$TID" | grep -i "tombstone" >/dev/null || fail "keys delete did not confirm a tombstone"
-"$ADM" keys list --json | python3 -c "import sys,json;ids=[k['id'] for k in json.load(sys.stdin)['items']];assert sys.argv[1] not in ids" "$TID" \
+"$ADM" keys list --json | jq -e --arg id "$TID" 'all(.items[]; .id != $id)' >/dev/null \
   || fail "deleted key still appears in the list"
 pass "keys delete (tombstoned, hidden from list)"
 
@@ -221,31 +236,31 @@ pass "config version + show"
 # a nonzero exit, never a silent "applied").
 "$ADM" config version --json > "$WORK/version-before.json"
 "$ADM" config show --json > "$WORK/config-before.json"
-python3 - "$WORK/config-before.json" <<'PY'
-import json, sys
-assert all(m['model'] != 'apply-proof' for m in json.load(open(sys.argv[1]))['models'])
-PY
+jq -e 'all(.models[]; .model != "apply-proof")' "$WORK/config-before.json" >/dev/null \
+  || fail "apply-proof model was already present before config apply"
 if ! "$ADM" config apply "$WORK/apply.json" --json >"$WORK/applied.json" 2>"$WORK/apply.err"; then
   cat "$WORK/apply.err" >&2
   fail "config apply failed"
 fi
 "$ADM" config version --json > "$WORK/version-after.json"
 "$ADM" config show --json > "$WORK/config-after.json"
-python3 - "$WORK" <<'PY'
-import json, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-def read(name):
-    return json.loads((root / name).read_text())
-before = read('version-before.json')['config_version']
-applied = read('applied.json')
-after = read('version-after.json')['config_version']
-config = read('config-after.json')
-assert applied['applied'] is True, 'config apply did not acknowledge applied=true'
-assert applied['config_version'] > before, 'config apply did not advance the generation'
-assert after == applied['config_version'] == config['version'], 'applied generation is not live'
-assert any(m['model'] == 'apply-proof' and m['provider'] == 'mock' for m in config['models']), \
-    'the applied model is absent from the running config'
-PY
+jq -e '.applied == true' "$WORK/applied.json" >/dev/null \
+  || fail "config apply did not acknowledge applied=true"
+jq -en \
+  --slurpfile before "$WORK/version-before.json" \
+  --slurpfile applied "$WORK/applied.json" \
+  --slurpfile after "$WORK/version-after.json" \
+  --slurpfile config "$WORK/config-after.json" \
+  '($before[0].config_version | type == "number") and
+   ($applied[0].config_version | type == "number") and
+   ($after[0].config_version | type == "number") and
+   ($config[0].version | type == "number") and
+   ($applied[0].config_version > $before[0].config_version) and
+   ($after[0].config_version == $applied[0].config_version) and
+   ($config[0].version == $applied[0].config_version)' >/dev/null \
+  || fail "config apply did not advance and install the new generation"
+jq -e 'any(.models[]; .model == "apply-proof" and .provider == "mock")' "$WORK/config-after.json" >/dev/null \
+  || fail "the applied model is absent from the running config"
 pass "config apply (applied=true, version advanced, model installed)"
 
 echo "INTEGRATION OK: keys, inspection, and config apply drove a real busbar ${BUSBAR_BIN##*/} end to end"

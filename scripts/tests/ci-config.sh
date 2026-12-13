@@ -35,5 +35,10 @@ grep -q 'CI_COMMIT_TAG' "$CI" || refuse "no pipeline for tags"
 # dev, qa, main and the merge train (archive/* tags and feature-branch pushes get no pipeline).
 grep -Fq -- "- if: '\$CI_COMMIT_TAG && \$CI_COMMIT_TAG !~ /^v[0-9]/'" "$CI" || refuse "workflow lacks the never-guard for non-release tags"
 grep -Fq -- "- if: '\$CI_PIPELINE_SOURCE == \"push\" && \$CI_COMMIT_BRANCH && \$CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\\/.+)\$/'" "$CI" || refuse "workflow lacks the never-guard for pushes to other branches"
+grep -Fq -- "- if: '\$CI_COMMIT_BRANCH =~ /^train\\/.+\$/'" "$CI" || refuse "workflow lacks an acceptance rule for train/* merge-train branches"
+
+# FIPS positive gate: CI must compile and test the real FIPS-only feature set.
+grep -Fq -- "cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings" "$CI" || refuse "CI does not run clippy on the FIPS-only feature set"
+grep -Fq -- "cargo test --locked --no-default-features --features fips" "$CI" || refuse "CI does not run tests on the FIPS-only feature set"
 
 exit "$fail"

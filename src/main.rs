@@ -100,12 +100,8 @@ fn resolve_plane_grants(
     }
 
     if no_pools {
-        if declared_fields.iter().any(|f| f == "allowed_pools") {
-            grants.insert("allowed_pools".to_string(), Vec::new());
-        } else {
-            for field in declared_fields {
-                grants.insert(field.clone(), Vec::new());
-            }
+        for field in declared_fields {
+            grants.insert(field.clone(), Vec::new());
         }
         return Ok(grants);
     }
@@ -345,7 +341,7 @@ enum HooksCmd {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// Show the current config version (and persistence flag).
+    /// Show the durable config generation and digest (or legacy config_version + persistence on 1.5.x).
     Version,
     /// Show the effective running config (GET /config).
     Show,
@@ -1839,11 +1835,15 @@ fn cmd_config_version(c: &Client, json: bool) -> Result<()> {
 
 /// Pretty-print an already-validated UTF-8 RFC 8259 JSON document without deserializing through
 /// `serde_json::Value`, preserving opaque object keys (including `$serde_json::private::Number`)
-/// and exact numeric tokens verbatim.
+/// and exact numeric tokens verbatim while writing contiguous slices.
 fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
     fn write_indent(out: &mut dyn Write, depth: usize) -> std::io::Result<()> {
-        for _ in 0..depth {
-            out.write_all(b"  ")?;
+        const SPACES: &[u8] = b"                                ";
+        let mut remaining = depth * 2;
+        while remaining > 0 {
+            let chunk = remaining.min(SPACES.len());
+            out.write_all(&SPACES[..chunk])?;
+            remaining -= chunk;
         }
         Ok(())
     }
@@ -1851,39 +1851,35 @@ fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
 
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            out.write_all(&[b])?;
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
+        match bytes[i] {
             b' ' | b'\t' | b'\r' | b'\n' => {
                 i += 1;
             }
             b'"' => {
-                in_string = true;
-                out.write_all(b"\"")?;
+                let start = i;
                 i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.write_all(&bytes[start..i])?;
             }
             b'{' | b'[' => {
-                out.write_all(&[b])?;
+                let open = bytes[i];
+                out.write_all(&[open])?;
                 let mut j = i + 1;
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
                     j += 1;
                 }
-                let closing = if b == b'{' { b'}' } else { b']' };
+                let closing = if open == b'{' { b'}' } else { b']' };
                 if j < bytes.len() && bytes[j] == closing {
                     out.write_all(&[closing])?;
                     i = j + 1;
@@ -1898,7 +1894,7 @@ fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
                 depth = depth.saturating_sub(1);
                 out.write_all(b"\n")?;
                 write_indent(out, depth)?;
-                out.write_all(&[b])?;
+                out.write_all(&[bytes[i]])?;
                 i += 1;
             }
             b',' => {
@@ -1911,8 +1907,25 @@ fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
                 i += 1;
             }
             _ => {
-                out.write_all(&[b])?;
-                i += 1;
+                let start = i;
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t'
+                            | b'\r'
+                            | b'\n'
+                            | b'"'
+                            | b'{'
+                            | b'}'
+                            | b'['
+                            | b']'
+                            | b','
+                            | b':'
+                    )
+                {
+                    i += 1;
+                }
+                out.write_all(&bytes[start..i])?;
             }
         }
     }
@@ -1922,8 +1935,11 @@ fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
 
 fn cmd_config_show(c: &Client) -> Result<()> {
     let cfg = c.config()?;
-    // The effective config is a rich nested doc; pretty-print verbatim (it carries no secrets).
-    write_pretty_raw_json(&cfg, &mut std::io::stdout().lock())
+    // The effective config is a rich nested doc; pretty-print verbatim through a 64 KiB buffer.
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+    write_pretty_raw_json(&cfg, &mut out)?;
+    out.flush()?;
+    Ok(())
 }
 
 fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()> {

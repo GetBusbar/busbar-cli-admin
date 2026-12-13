@@ -187,7 +187,7 @@ pass "keys create ($KID)"
 pass "keys get (active)"
 
 # The --no-pools fail-open-on-privilege fix: an explicit empty allow-list must survive as []
-# (no items granted), NEVER as null or a non-empty/wildcard grant.
+# (no items granted) on mint AND on subsequent GET/list readback, NEVER as null or non-empty.
 "$ADM" keys create audit-only --no-pools --json > "$WORK/no-pools.json"
 if ! jq -e '
   [to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] as $grants |
@@ -197,8 +197,19 @@ if ! jq -e '
   rm -f "$WORK/no-pools.json"
   fail "keys create --no-pools produced grants=$NP (expected explicit empty [] allow-lists — non-empty/null is a privilege fail-open)"
 fi
+NP_ID=$(jq -er '.id' "$WORK/no-pools.json")
 rm -f "$WORK/no-pools.json"
-pass "keys create --no-pools (explicit empty allow-lists)"
+"$ADM" keys get "$NP_ID" --json | jq -e '
+  [to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] as $grants |
+  ($grants | length > 0) and all($grants[]; .value == [])
+' >/dev/null || fail "keys get for --no-pools key lost explicit empty allow-lists"
+"$ADM" keys list --json | jq -e --arg id "$NP_ID" '
+  (.items | map(select(.id == $id)) | first) as $k |
+  ($k != null) and
+  ([$k | to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] as $grants |
+   ($grants | length > 0) and all($grants[]; .value == []))
+' >/dev/null || fail "keys list for --no-pools key lost explicit empty allow-lists"
+pass "keys create --no-pools (explicit empty allow-lists persisted on mint, get, and list)"
 
 "$ADM" keys list --json | jq -e --arg id "$KID" 'any(.items[]; .id == $id)' >/dev/null \
   || fail "keys list did not contain the created key"

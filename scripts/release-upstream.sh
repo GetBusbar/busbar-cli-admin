@@ -35,6 +35,10 @@ ALLOWED_SIGNERS=${BUSBAR_ALLOWED_SIGNERS:-$ROOT/release/allowed_signers}
 [ -f "$ALLOWED_SIGNERS" ] && [ -s "$ALLOWED_SIGNERS" ] || {
   echo "authorized signers file is missing or empty: $ALLOWED_SIGNERS" >&2; exit 1;
 }
+SSH_KEYGEN=$(command -v ssh-keygen || true)
+[ -n "$SSH_KEYGEN" ] && [ -x "$SSH_KEYGEN" ] || {
+  echo "ssh-keygen is required to sign and verify release tags" >&2; exit 1;
+}
 candidate_commit=$(git -C "$ROOT" rev-parse HEAD)
 fresh_dir=$(mktemp -d)
 fresh="$fresh_dir/openapi.json"
@@ -115,6 +119,7 @@ verify_release_tag() {
     -c gpg.program=false \
     -c gpg.openpgp.program=false \
     -c gpg.x509.program=false \
+    -c "gpg.ssh.program=$SSH_KEYGEN" \
     -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" \
     verify-tag "refs/tags/$release" >/dev/null 2>&1 || {
     echo "$release failed signature verification against authorized signers ($ALLOWED_SIGNERS)" >&2; return 1;
@@ -128,7 +133,7 @@ publish_release() {
   if git -C "$ROOT" rev-parse -q --verify "refs/tags/$release" >/dev/null; then
     verify_release_tag "$release" "$release_commit" || exit 1
   else
-    git -C "$ROOT" -c gpg.format=ssh tag -s -m "release: $release" "$release" "$release_commit"
+    git -C "$ROOT" -c gpg.format=ssh -c "gpg.ssh.program=$SSH_KEYGEN" tag -s -m "release: $release" "$release" "$release_commit"
     if ! verify_release_tag "$release" "$release_commit"; then
       git -C "$ROOT" tag -d "$release" >/dev/null 2>&1 || true
       exit 1

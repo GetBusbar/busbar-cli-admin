@@ -67,11 +67,11 @@ busbar-admin info
 
 ```
 busbar 1.6.0
-  uptime:           1m 12s
-  config version:   0
-  config persist:   off (mutations locked)
-  topology:         0 pools, 1 models, 1 providers
-  auth modules:     tokens
+  api revision:     1
+  config gen:       1
+  config digest:    0123456789abcdef...
+  readiness:        ready
+  auth modules:     admin-tokens, keys
   hook plugins:     (none)
   weighted floor:   true
 ```
@@ -134,7 +134,7 @@ artifact before committing to `plugins install`.
 ### `config` — running config
 
 ```sh
-busbar-admin config version          # current config_version + persistence flag
+busbar-admin config version          # durable config_generation + config_digest (1.6.0; legacy config_version + persistence on 1.5.x)
 busbar-admin config show             # the effective running config (redacted, no secrets)
 busbar-admin config apply cfg.json   # POST /api/v1/admin/config/apply
 ```

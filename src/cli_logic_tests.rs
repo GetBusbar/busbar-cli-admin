@@ -36,11 +36,17 @@ fn plane_grants_follow_v1_6_0_semantics_and_declared_fields() {
     assert_eq!(all_grants.get("allowed_models"), Some(&vec!["*".into()]));
     assert_eq!(all_grants.get("allowed_tools"), Some(&vec!["*".into()]));
 
-    // --no-pools sends explicit [] on declared plane grant fields without inventing undeclared names.
+    // --no-pools sends explicit [] on ALL declared plane grant fields (even when allowed_pools is
+    // one of multiple declared fields), without inventing undeclared names.
     let none_grants = resolve_plane_grants(false, true, &[], &[], &declared).unwrap();
     assert_eq!(none_grants.get("allowed_models"), Some(&vec![]));
     assert_eq!(none_grants.get("allowed_tools"), Some(&vec![]));
     assert!(!none_grants.contains_key("allowed_pools"));
+
+    let mixed_declared = vec!["allowed_pools".to_string(), "allowed_tools".to_string()];
+    let none_mixed = resolve_plane_grants(false, true, &[], &[], &mixed_declared).unwrap();
+    assert_eq!(none_mixed.get("allowed_pools"), Some(&vec![]));
+    assert_eq!(none_mixed.get("allowed_tools"), Some(&vec![]));
 
     // --grant FIELD=ITEM validates against declared fields and rejects undeclared fields.
     let raw = vec![
@@ -853,6 +859,24 @@ fn config_apply_not_applied_is_an_error() {
         assert!(error.to_string().contains("did NOT apply"), "{error:#}");
         assert!(error.to_string().contains("locked"), "{error:#}");
     }
+}
+
+#[test]
+fn config_apply_missing_config_version_fails_decode_instead_of_fabricating_zero() {
+    let file = tmp("missing-version-apply.json");
+    std::fs::write(&file, r#"{"config":{},"providers":{}}"#).unwrap();
+    let client = Client::new(
+        &serve_json_once(r#"{"applied":true}"#),
+        "token",
+        Tls::default(),
+    )
+    .unwrap();
+    let error = cmd_config_apply(&client, &file, false).unwrap_err();
+    let msg = format!("{error:#}");
+    assert!(
+        msg.contains("decoding the gateway response") && msg.contains("acknowledged the operation"),
+        "missing config_version must surface the mutation decode error instead of version 0: {msg}"
+    );
 }
 
 #[test]

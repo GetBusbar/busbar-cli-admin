@@ -19,6 +19,10 @@ ALLOWED_SIGNERS=${BUSBAR_ALLOWED_SIGNERS:-$ROOT/release/allowed_signers}
 [ -f "$ALLOWED_SIGNERS" ] && [ -s "$ALLOWED_SIGNERS" ] || {
   echo "authorized signers file is missing or empty: $ALLOWED_SIGNERS" >&2; exit 1;
 }
+SSH_KEYGEN=$(command -v ssh-keygen || true)
+[ -n "$SSH_KEYGEN" ] && [ -x "$SSH_KEYGEN" ] || {
+  echo "ssh-keygen is required to verify signed release tags" >&2; exit 1;
+}
 
 verify_ssh_signed_tag() {
   local repo=$1 tag=$2 expected_commit=$3 signers=$4
@@ -53,6 +57,7 @@ verify_ssh_signed_tag() {
     -c gpg.program=false \
     -c gpg.openpgp.program=false \
     -c gpg.x509.program=false \
+    -c "gpg.ssh.program=$SSH_KEYGEN" \
     -c "gpg.ssh.allowedSignersFile=$signers" \
     verify-tag "refs/tags/$tag" >/dev/null 2>&1 || {
     echo "$tag failed signature verification against authorized signers ($signers)" >&2; return 1;

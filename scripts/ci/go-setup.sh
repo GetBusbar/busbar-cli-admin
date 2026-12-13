@@ -1,5 +1,5 @@
 # Sourced (". scripts/ci/go-setup.sh") by rust-fips-check's before_script so a pinned,
-# sha256-verified Go toolchain is on PATH for aws-lc-fips-sys's FIPS module build.
+# sha256-verified Go toolchain is extracted cleanly on every run for aws-lc-fips-sys.
 _go_version="go1.27.5"
 case "$(uname -s)-$(uname -m)" in
   Linux-aarch64|Linux-arm64)
@@ -16,17 +16,15 @@ case "$(uname -s)-$(uname -m)" in
     ;;
 esac
 _go_dir="${CI_PROJECT_DIR:-$PWD}/.go"
-_go_stamp="$_go_dir/.verified-sha256"
-if [ ! -x "$_go_dir/go/bin/go" ] || [ ! -f "$_go_stamp" ] || [ "$(cat "$_go_stamp")" != "$_go_sha256" ]; then
-  rm -rf "$_go_dir"
-  mkdir -p "$_go_dir"
-  _go_tgz="$_go_dir/$_go_file"
+_go_tgz="$_go_dir/$_go_file"
+mkdir -p "$_go_dir"
+if [ ! -f "$_go_tgz" ] || ! printf '%s  %s\n' "$_go_sha256" "$_go_tgz" | sha256sum -c - >/dev/null 2>&1; then
+  rm -f "$_go_tgz"
   curl -fsSL -m 600 --proto =https --retry 3 -o "$_go_tgz" "https://go.dev/dl/$_go_file" || return 1
   printf '%s  %s\n' "$_go_sha256" "$_go_tgz" | sha256sum -c - || { rm -f "$_go_tgz"; return 1; }
-  tar -xzf "$_go_tgz" -C "$_go_dir" || { rm -f "$_go_tgz"; return 1; }
-  rm -f "$_go_tgz"
-  printf '%s\n' "$_go_sha256" > "$_go_stamp"
 fi
+rm -rf "$_go_dir/go"
+tar -xzf "$_go_tgz" -C "$_go_dir" || return 1
 export PATH="$_go_dir/go/bin:$PATH"
 case "$(go version)" in
   "go version ${_go_version} "*) ;;
@@ -35,4 +33,4 @@ case "$(go version)" in
     return 1
     ;;
 esac
-unset _go_version _go_file _go_sha256 _go_dir _go_stamp _go_tgz
+unset _go_version _go_file _go_sha256 _go_dir _go_tgz

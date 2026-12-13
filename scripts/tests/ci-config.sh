@@ -52,13 +52,15 @@ for sample in \
   "job:\n  tags: ['native']\n" \
   'job:\n  tags: [foo, "x86"]\n' \
   'job:\n  tags:\n    - "nix"\n' \
-  'job:\n  tags: [linux]\n'; do
+  'job:\n  tags: [linux]\n' \
+  'job:\n  tags: [\n    "linux"\n  ]\n' \
+  "job:\n  tags: [\n    \"foo\",\n    'native' # inline comment\n  ]\n"; do
   printf '%b' "$sample" > "$tmp_ci/bad.yml"
   if bash "$ROOT/scripts/ci/check-pool-tags.sh" "$tmp_ci/bad.yml" >/dev/null 2>&1; then
     refuse "check-pool-tags.sh failed to reject unprotected tag fixture: $sample"
   fi
 done
-printf 'job:\n  tags: ["linux${BUSBAR_POOL_SUFFIX}", "native-protected"]\n' > "$tmp_ci/good.yml"
-bash "$ROOT/scripts/ci/check-pool-tags.sh" "$tmp_ci/good.yml" || refuse "check-pool-tags.sh rejected valid protected tag fixture"
+printf 'job:\n  tags: [\n    "linux${BUSBAR_POOL_SUFFIX}", # protected\n    "native-protected"\n  ]\n' > "$tmp_ci/good.yml"
+bash "$ROOT/scripts/ci/check-pool-tags.sh" "$tmp_ci/good.yml" || refuse "check-pool-tags.sh rejected valid multiline protected tag fixture"
 
 exit "$fail"

@@ -65,13 +65,18 @@ case "$1 ${2:-}" in
         printf '{"id":"key'\''1","token":"fixture-original-credential"}\n' ;;
     esac ;;
   'keys get')
-    if [ -f "$CALLER_STATE.revoked" ]; then echo '{"state":"revoked"}';
+    if [ "${3:-}" = audit ]; then
+      if [ "$CALLER_CASE" = get-lost-grants ]; then echo '{"id":"audit","state":"active"}';
+      else echo '{"id":"audit","state":"active","allowed_models":[]}'; fi
+    elif [ -f "$CALLER_STATE.revoked" ]; then echo '{"state":"revoked"}';
     else echo '{"state":"active"}'; fi ;;
   'keys list')
+    audit_item='{"id":"audit","allowed_models":[]}'
+    [ "$CALLER_CASE" != list-lost-grants ] || audit_item='{"id":"audit"}'
     if [ "$CALLER_CASE" = delete-still-listed ]; then
-      printf '{"items":[{"id":"key'\''1"},{"id":"key2"}]}\n'
+      printf '{"items":[{"id":"key'\''1"},%s,{"id":"key2"}]}\n' "$audit_item"
     else
-      printf '{"items":[{"id":"key'\''1"}]}\n'
+      printf '{"items":[{"id":"key'\''1"},%s]}\n' "$audit_item"
     fi ;;
   'keys rotate')
     if [ "$CALLER_CASE" = no-credential ]; then echo '{"token":"","secret":null}';
@@ -93,7 +98,7 @@ case "$1 ${2:-}" in
     # Real 1.6.0 EffectiveConfigView: plane-owned models under .planes (no top-level .models).
     version=1; gen=10; extra=''
     if [ -f "$CALLER_STATE" ]; then
-      version=2
+      [ "$CALLER_CASE" = stale ] || version=2
       [ "$CALLER_CASE" = stale-generation ] || gen=11
       [ "$CALLER_CASE" = no-effect ] || extra=',"apply-proof":{"provider":"mock"}'
     fi
@@ -114,7 +119,7 @@ case "$1 ${2:-}" in
     case "$CALLER_CASE" in
       refuse) echo 'fixture: apply always fails' >&2; exit 27 ;;
       false-ack) echo '{"applied":false,"config_version":1}'; exit 0 ;;
-      stale) echo '{"applied":true,"config_version":1}'; exit 0 ;;
+      stale) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":1}'; exit 0 ;;
       success|stubborn|no-effect|stale-generation) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":2}' ;;
       *) exit 2 ;;
     esac ;;
@@ -163,7 +168,7 @@ run_driver() {
   done
   wait "$child"
 }
-for scenario in refuse false-ack stale stale-generation no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null delete-still-listed exited success stubborn; do
+for scenario in refuse false-ack stale stale-generation no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null get-lost-grants list-lost-grants delete-still-listed exited success stubborn; do
   export CALLER_CASE=$scenario CALLER_STATE="$WORK/$scenario.applied"
   if run_driver >"$WORK/$scenario.log" 2>&1; then
     [[ "$scenario" = success || "$scenario" = stubborn ]] || { cat "$WORK/$scenario.log"; echo "$scenario passed unexpectedly" >&2; exit 1; }
@@ -186,10 +191,14 @@ for scenario in refuse false-ack stale stale-generation no-effect no-credential 
       grep -q 'keys create returned no signed token' "$WORK/$scenario.log" ;;
     no-pools-null)
       grep -q 'FAIL: keys create --no-pools produced grants=' "$WORK/$scenario.log" ;;
+    get-lost-grants)
+      grep -q 'FAIL: keys get for --no-pools key lost explicit empty allow-lists' "$WORK/$scenario.log" ;;
+    list-lost-grants)
+      grep -q 'FAIL: keys list for --no-pools key lost explicit empty allow-lists' "$WORK/$scenario.log" ;;
     delete-still-listed)
       grep -q 'FAIL: deleted key still appears in the list' "$WORK/$scenario.log" ;;
   esac
-  if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != no-token && "$scenario" != no-pools-null && "$scenario" != delete-still-listed && "$scenario" != exited ]]; then
+  if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != no-token && "$scenario" != no-pools-null && "$scenario" != get-lost-grants && "$scenario" != list-lost-grants && "$scenario" != delete-still-listed && "$scenario" != exited ]]; then
     [ -f "$CALLER_STATE.invoked" ] || { cat "$WORK/$scenario.log"; echo 'apply was never exercised' >&2; exit 1; }
   else
     [ ! -f "$CALLER_STATE.invoked" ] || { echo "$scenario unexpectedly reached apply" >&2; exit 1; }

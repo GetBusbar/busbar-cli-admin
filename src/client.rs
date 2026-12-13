@@ -751,7 +751,6 @@ pub struct ConfigApplyView {
     pub applied: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reload_to_apply: Vec<String>,
-    #[serde(default)]
     pub config_version: u64,
     #[serde(default)]
     pub note: String,

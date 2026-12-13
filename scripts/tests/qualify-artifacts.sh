@@ -79,15 +79,17 @@ fi
 grep -q 'must be a signed annotated tag object' "$WORK/output"
 [ ! -s "$WORK/calls" ]
 
-# 3. Core tag signed by unauthorized key k2
+# 3. Core tag signed by unauthorized key k2 (even with a poisoned repo-local gpg.ssh.program=true)
 git -C "$WORK/core" tag -d v1.6.0 >/dev/null
 git -C "$WORK/core" -c user.signingkey="$WORK/k2" tag -s -m "forged" v1.6.0 HEAD
+git -C "$WORK/core" config gpg.ssh.program true
 : > "$WORK/calls"
 if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
   echo "qualify-release accepted core tag signed by unauthorized key" >&2; exit 1
 fi
 grep -q 'failed signature verification' "$WORK/output"
 [ ! -s "$WORK/calls" ]
+git -C "$WORK/core" config --unset gpg.ssh.program
 
 # 4. Replayed tag object: valid k1-signed v1.5.0 tag assigned to refs/tags/v1.6.0
 git -C "$WORK/core" tag -d v1.6.0 >/dev/null

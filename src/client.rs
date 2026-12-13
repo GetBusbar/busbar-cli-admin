@@ -225,8 +225,9 @@ pub struct Client {
     endpoint: String,
 }
 
-/// TCP + TLS connect deadline so dead or blackholed gateways fail fast.
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// TCP + TLS connect deadline so dead or blackholed gateways fail predictably without starving
+/// TLS setup on busy hosts.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default total request timeout for ordinary metadata, key, and status calls.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Extended transfer timeout for large JSON uploads (plugin tarballs up to 128 MiB / ~171 MiB

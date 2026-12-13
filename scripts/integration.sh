@@ -186,11 +186,19 @@ pass "keys create ($KID)"
   || fail "keys get: new key is not active"
 pass "keys get (active)"
 
-# The --no-pools fail-open-on-privilege fix: an explicit empty allow-list must survive as [] (NO
-# pools), NEVER collapse to all-pools. This is the whole reason the flag exists.
-NP=$("$ADM" keys create audit-only --no-pools --json | jq -c '.allowed_pools')
-[ "$NP" = "[]" ] || fail "keys create --no-pools produced allowed_pools=$NP (expected [] — a NON-empty/null value is a privilege fail-open)"
-pass "keys create --no-pools (allowed_pools=[])"
+# The --no-pools fail-open-on-privilege fix: an explicit empty allow-list must survive as []
+# (no items granted), NEVER as null or a non-empty/wildcard grant.
+"$ADM" keys create audit-only --no-pools --json > "$WORK/no-pools.json"
+if ! jq -e '
+  [to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] as $grants |
+  ($grants | length > 0) and all($grants[]; .value == [])
+' "$WORK/no-pools.json" >/dev/null; then
+  NP=$(jq -c '[to_entries[] | select(.key | test("^allowed_[a-z][a-z0-9_]*$"))] | from_entries' "$WORK/no-pools.json")
+  rm -f "$WORK/no-pools.json"
+  fail "keys create --no-pools produced grants=$NP (expected explicit empty [] allow-lists — non-empty/null is a privilege fail-open)"
+fi
+rm -f "$WORK/no-pools.json"
+pass "keys create --no-pools (explicit empty allow-lists)"
 
 "$ADM" keys list --json | jq -e --arg id "$KID" 'any(.items[]; .id == $id)' >/dev/null \
   || fail "keys list did not contain the created key"
@@ -236,8 +244,24 @@ pass "config version + show"
 # a nonzero exit, never a silent "applied").
 "$ADM" config version --json > "$WORK/version-before.json"
 "$ADM" config show --json > "$WORK/config-before.json"
-jq -e 'all(.models[]; .model != "apply-proof")' "$WORK/config-before.json" >/dev/null \
-  || fail "apply-proof model was already present before config apply"
+if [ "$GRAMMAR" = "v1.6.0" ]; then
+  jq -e '
+    def has_apply_proof:
+      (.planes | type == "object") and
+      any(.planes[];
+        if (.models | type) == "object" then
+          (.models["apply-proof"].provider? == "mock")
+        elif (.models | type) == "array" then
+          any(.models[]; .model == "apply-proof" and .provider == "mock")
+        else false end
+      );
+    (.planes | type == "object") and (has_apply_proof | not)
+  ' "$WORK/config-before.json" >/dev/null \
+    || fail "apply-proof model was already present (or planes missing) before config apply"
+else
+  jq -e '(.models | type == "array") and all(.models[]; .model != "apply-proof")' "$WORK/config-before.json" >/dev/null \
+    || fail "apply-proof model was already present before config apply"
+fi
 if ! "$ADM" config apply "$WORK/apply.json" --json >"$WORK/applied.json" 2>"$WORK/apply.err"; then
   cat "$WORK/apply.err" >&2
   fail "config apply failed"
@@ -246,21 +270,57 @@ fi
 "$ADM" config show --json > "$WORK/config-after.json"
 jq -e '.applied == true' "$WORK/applied.json" >/dev/null \
   || fail "config apply did not acknowledge applied=true"
-jq -en \
-  --slurpfile before "$WORK/version-before.json" \
-  --slurpfile applied "$WORK/applied.json" \
-  --slurpfile after "$WORK/version-after.json" \
-  --slurpfile config "$WORK/config-after.json" \
-  '($before[0].config_version | type == "number") and
-   ($applied[0].config_version | type == "number") and
-   ($after[0].config_version | type == "number") and
-   ($config[0].version | type == "number") and
-   ($applied[0].config_version > $before[0].config_version) and
-   ($after[0].config_version == $applied[0].config_version) and
-   ($config[0].version == $applied[0].config_version)' >/dev/null \
-  || fail "config apply did not advance and install the new generation"
-jq -e 'any(.models[]; .model == "apply-proof" and .provider == "mock")' "$WORK/config-after.json" >/dev/null \
-  || fail "the applied model is absent from the running config"
+
+if [ "$GRAMMAR" = "v1.6.0" ]; then
+  # 1.6.0 separates durable config_generation (from /info and GET /config) from the process-local
+  # config_version counter (from POST /config/apply and GET /config.version); verify each independently.
+  jq -en \
+    --slurpfile vbefore "$WORK/version-before.json" \
+    --slurpfile cbefore "$WORK/config-before.json" \
+    --slurpfile applied "$WORK/applied.json" \
+    --slurpfile vafter "$WORK/version-after.json" \
+    --slurpfile cafter "$WORK/config-after.json" \
+    '($vbefore[0].config_generation | type == "number") and
+     ($cbefore[0].config_generation | type == "number") and
+     ($cbefore[0].version | type == "number") and
+     ($applied[0].config_version | type == "number") and
+     ($vafter[0].config_generation | type == "number") and
+     ($cafter[0].config_generation | type == "number") and
+     ($cafter[0].version | type == "number") and
+     ($cbefore[0].config_generation == $vbefore[0].config_generation) and
+     ($vafter[0].config_generation > $vbefore[0].config_generation) and
+     ($cafter[0].config_generation == $vafter[0].config_generation) and
+     ($applied[0].config_version > $cbefore[0].version) and
+     ($cafter[0].version == $applied[0].config_version)' >/dev/null \
+    || fail "config apply did not advance and install the new durable generation and process version"
+  jq -e '
+    (.planes | type == "object") and
+    any(.planes[];
+      if (.models | type) == "object" then
+        (.models["apply-proof"].provider? == "mock")
+      elif (.models | type) == "array" then
+        any(.models[]; .model == "apply-proof" and .provider == "mock")
+      else false end
+    )
+  ' "$WORK/config-after.json" >/dev/null \
+    || fail "the applied model is absent from the running planes config"
+else
+  jq -en \
+    --slurpfile before "$WORK/version-before.json" \
+    --slurpfile applied "$WORK/applied.json" \
+    --slurpfile after "$WORK/version-after.json" \
+    --slurpfile config "$WORK/config-after.json" \
+    '($before[0].config_version | type == "number") and
+     ($applied[0].config_version | type == "number") and
+     ($after[0].config_version | type == "number") and
+     ($config[0].version | type == "number") and
+     ($applied[0].config_version > $before[0].config_version) and
+     ($after[0].config_version == $applied[0].config_version) and
+     ($config[0].version == $applied[0].config_version)' >/dev/null \
+    || fail "config apply did not advance and install the new generation"
+  jq -e '(.models | type == "array") and any(.models[]; .model == "apply-proof" and .provider == "mock")' "$WORK/config-after.json" >/dev/null \
+    || fail "the applied model is absent from the running config"
+fi
 pass "config apply (applied=true, version advanced, model installed)"
 
 echo "INTEGRATION OK: keys, inspection, and config apply drove a real busbar ${BUSBAR_BIN##*/} end to end"

@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # Retry an interrupted publication without invoking cargo or a remote service, verifying branch
-# preflight and cryptographic tag signature + authorized signer enforcement on every path.
+# preflight and cryptographic SSH tag signature + authorized signer enforcement on every path.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 export RETRY_WORK="$WORK" REAL_GIT
 REAL_GIT=$(command -v git)
-mkdir -p "$WORK/bin" "$WORK/client/scripts" "$WORK/core/release"
+mkdir -p "$WORK/bin" "$WORK/client/scripts" "$WORK/client/release" "$WORK/core"
 cp "$ROOT/scripts/release-upstream.sh" "$WORK/client/scripts/"
 printf '{"info":{"version":"1.6.0"}}\n' > "$WORK/spec.json"
 
 # Generate authorized (k1) and unauthorized (k2) SSH signing keys.
 ssh-keygen -q -t ed25519 -N "" -f "$WORK/k1"
 ssh-keygen -q -t ed25519 -N "" -f "$WORK/k2"
-printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k1.pub")" > "$WORK/core/release/allowed_signers"
+printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k1.pub")" > "$WORK/client/release/allowed_signers"
 
 cat > "$WORK/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -126,10 +126,40 @@ git -C "$WORK/client" tag -a -m "unsigned" v0.2.4 "$release_commit"
 if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unsigned.log" 2>&1; then
   echo 'retry accepted an unsigned annotated tag' >&2; exit 1
 fi
-grep -q 'failed signature verification' "$WORK/unsigned.log"
+grep -q 'failed SSH tag format or header verification' "$WORK/unsigned.log"
 if grep -q '^push' "$WORK/calls"; then echo 'unsigned annotated retry pushed' >&2; exit 1; fi
 
-# 7. Existing tag signed by an unauthorized key (k2) is refused before push.
+# 7. Existing X.509/CMS-formatted tag at release_commit is refused even if gpg.x509.program would
+# otherwise accept it (R2-M3 negative control).
+git -C "$WORK/client" tag -d v0.2.4 >/dev/null
+x509_obj=$(
+  printf 'object %s\ntype commit\ntag v0.2.4\ntagger Fixture <fixture@example.invalid> 1700000000 +0000\n\nrelease: v0.2.4\n-----BEGIN SIGNED MESSAGE-----\nfake-cms\n-----END SIGNED MESSAGE-----\n' "$release_commit" |
+    git -C "$WORK/client" hash-object -t tag -w --stdin
+)
+git -C "$WORK/client" update-ref refs/tags/v0.2.4 "$x509_obj"
+git -C "$WORK/client" config gpg.x509.program true
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/x509.log" 2>&1; then
+  echo 'retry accepted an X.509-formatted tag outside SSH allowed_signers' >&2; exit 1
+fi
+grep -q 'failed SSH tag format or header verification' "$WORK/x509.log"
+if grep -q '^push' "$WORK/calls"; then echo 'x509 retry pushed' >&2; exit 1; fi
+git -C "$WORK/client" config --unset gpg.x509.program
+
+# 8. Replayed tag object: k1-signed v0.2.3 tag pointed to by refs/tags/v0.2.4 is refused.
+git -C "$WORK/client" tag -d v0.2.4 >/dev/null
+git -C "$WORK/client" -c gpg.format=ssh -c user.signingkey="$WORK/k1" tag -s -m "release: v0.2.3" v0.2.3 "$release_commit"
+v023_obj=$(git -C "$WORK/client" rev-parse refs/tags/v0.2.3)
+git -C "$WORK/client" update-ref refs/tags/v0.2.4 "$v023_obj"
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/replay.log" 2>&1; then
+  echo 'retry accepted a replayed tag object with mismatched tag header' >&2; exit 1
+fi
+grep -q 'failed SSH tag format or header verification' "$WORK/replay.log"
+if grep -q '^push' "$WORK/calls"; then echo 'replayed retry pushed' >&2; exit 1; fi
+git -C "$WORK/client" tag -d v0.2.3 >/dev/null
+
+# 9. Existing tag signed by an unauthorized key (k2) is refused before push.
 git -C "$WORK/client" tag -d v0.2.4 >/dev/null
 git -C "$WORK/client" -c gpg.format=ssh -c user.signingkey="$WORK/k2" tag -s -m "unauthorized" v0.2.4 "$release_commit"
 : > "$WORK/calls"
@@ -139,7 +169,7 @@ fi
 grep -q 'failed signature verification' "$WORK/unauth.log"
 if grep -q '^push' "$WORK/calls"; then echo 'unauthorized retry pushed' >&2; exit 1; fi
 
-# 8. Creating a new tag with an unauthorized signing key fails verification, cleans up the local
+# 10. Creating a new tag with an unauthorized signing key fails verification, cleans up the local
 # tag, and never pushes.
 git -C "$WORK/client" tag -d v0.2.4 >/dev/null
 git -C "$WORK/client" config user.signingkey "$WORK/k2"

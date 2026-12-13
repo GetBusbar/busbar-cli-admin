@@ -31,7 +31,7 @@ untracked_inputs=$(git -C "$ROOT" ls-files --others --exclude=/target/)
 [ -z "$untracked_inputs" ] || {
   echo "untracked inputs outside /target/ must be preserved outside the release checkout before releasing" >&2; exit 1;
 }
-ALLOWED_SIGNERS=${BUSBAR_ALLOWED_SIGNERS:-$CORE/release/allowed_signers}
+ALLOWED_SIGNERS=${BUSBAR_ALLOWED_SIGNERS:-$ROOT/release/allowed_signers}
 [ -f "$ALLOWED_SIGNERS" ] && [ -s "$ALLOWED_SIGNERS" ] || {
   echo "authorized signers file is missing or empty: $ALLOWED_SIGNERS" >&2; exit 1;
 }
@@ -82,7 +82,7 @@ bump_manifest_version() {
 verify_release_tag() {
   local release=$1
   local release_commit=$2
-  local tag_type tag_target
+  local tag_type tag_target tag_raw
   tag_type=$(git -C "$ROOT" cat-file -t "refs/tags/$release" 2>/dev/null || true)
   [ "$tag_type" = "tag" ] || {
     echo "$release must be a signed annotated tag object (got: ${tag_type:-missing})" >&2; return 1;
@@ -91,7 +91,31 @@ verify_release_tag() {
   [ "$tag_target" = "$release_commit" ] || {
     echo "$release already points to a different revision" >&2; return 1;
   }
-  git -C "$ROOT" -c gpg.program=false -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" \
+  tag_raw=$(git -C "$ROOT" cat-file tag "refs/tags/$release") || {
+    echo "could not read tag object $release" >&2; return 1;
+  }
+  # Require exact tag header and an SSH signature block (rejecting unsigned, X.509/CMS, OpenPGP,
+  # and renamed/replayed tag objects before invoking verify-tag).
+  printf '%s\n' "$tag_raw" | awk -v obj="$release_commit" -v tname="$release" '
+    BEGIN { in_hdr = 1; got_obj = 0; got_type = 0; got_tag = 0; got_ssh = 0; bad_sig = 0 }
+    in_hdr && $0 == "" { in_hdr = 0; next }
+    in_hdr {
+      if ($0 == "object " obj) got_obj = 1
+      if ($0 == "type commit") got_type = 1
+      if ($0 == "tag " tname) got_tag = 1
+      next
+    }
+    /^-----BEGIN SSH SIGNATURE-----$/ { got_ssh = 1 }
+    /^-----BEGIN (SIGNED MESSAGE|PGP SIGNATURE|PKCS7)-----$/ { bad_sig = 1 }
+    END { exit (got_obj && got_type && got_tag && got_ssh && !bad_sig) ? 0 : 1 }
+  ' || {
+    echo "$release failed SSH tag format or header verification (unsigned, non-SSH, or replayed tag)" >&2; return 1;
+  }
+  git -C "$ROOT" \
+    -c gpg.program=false \
+    -c gpg.openpgp.program=false \
+    -c gpg.x509.program=false \
+    -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" \
     verify-tag "refs/tags/$release" >/dev/null 2>&1 || {
     echo "$release failed signature verification against authorized signers ($ALLOWED_SIGNERS)" >&2; return 1;
   }
@@ -131,7 +155,7 @@ printf '%s\n' "$CORE_VER" > "$ROOT/.busbar-core"
 if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   current=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"/v\1/p' Cargo.toml | head -n1)
   if [ -n "$current" ] && [ "$(git -C "$ROOT" log -1 --format=%s)" = "release: $current — refresh openapi.json to busbar $CORE_TAG" ]; then
-    bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
+    BUSBAR_ALLOWED_SIGNERS="$ALLOWED_SIGNERS" bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
     [ "$(git -C "$ROOT" rev-parse HEAD)" = "$candidate_commit" ] || {
       echo "HEAD moved during release qualification" >&2; exit 1;
     }
@@ -144,7 +168,7 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   exit 0
 fi
 
-bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
+BUSBAR_ALLOWED_SIGNERS="$ALLOWED_SIGNERS" bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
 
 latest=
 read -r latest < <(git -C "$ROOT" tag -l 'v*' --sort=-v:refname) || true

@@ -22,14 +22,15 @@ cargo install --path .
 Prebuilt binaries and Homebrew updates are published through the internal release pipeline.
 GitHub is a public source mirror; it runs no release workflow.
 
-Run `scripts/release-upstream.sh` in a dedicated, clean, exclusively owned release checkout.
-Only the refreshed `openapi.json` and `.busbar-core` may have tracked changes; untracked files
-must be absent outside the root `target/` build-output directory, which remains ignored.
-Throughout the run, keep its qualification inputs (including the paired core), index,
-HEAD/branch, and release tags unchanged by other writers, including other worktrees and Git
-hooks. The script checks for unrelated staged changes, other tracked edits, and untracked
-inputs outside `target/`, but those checks do not lock out other Git commands. Publication uses
-fixed commit and tag object IDs.
+Run `scripts/release-upstream.sh` from a dedicated, clean, exclusively owned `main` release
+checkout. Both the index and working tree — including `openapi.json` and `.busbar-core` — must be
+completely clean and unstaged at invocation; untracked files must be absent outside the root
+`target/` build-output directory, which remains ignored. Throughout the run, keep its
+qualification inputs (including the paired core checkout and `release/allowed_signers`), index,
+HEAD/branch, and release tags unchanged by other writers, including other worktrees and Git hooks.
+The script checks for staged changes, tracked edits, and untracked inputs outside `target/`, but
+those checks do not lock out other Git commands. Publication verifies SSH-signed release tags
+against `release/allowed_signers` and pushes fixed commit and tag object IDs atomically.
 
 ## Configuration
 
@@ -82,7 +83,7 @@ busbar-admin keys list
 busbar-admin keys create my-service \
   --group team-a --expires-in 30d \
   --label team=platform \
-  --allowed-pool default --issue-aws-credential
+  --grant allowed_models=* --issue-aws-credential
 busbar-admin keys get vk_0123456789abcdef       # metadata + state (never the secret)
 busbar-admin keys rotate vk_0123456789abcdef    # fresh credential in place, shown once
 busbar-admin keys revoke vk_0123456789abcdef    # denylist; the record stays for audit
@@ -92,13 +93,15 @@ busbar-admin keys delete vk_0123456789abcdef    # revoke AND forget (tombstone)
 As of busbar 1.5.0, keys are **pure auth**: a minted key is a busbar-signed expiring
 token, and budgets/rate limits flow through the bound `--group` (a `groups:` bucket)
 rather than per-key `--budget-cents`/`--rpm`/`--tpm` flags. `keys create` prints the
-signed token (and any AWS SigV4 secret) **once** — it is never retrievable again.
-Store it immediately.
+signed token (and any issued credential such as AWS SigV4) **once** — it is never
+retrievable again. Store it immediately.
 
-Pool access is three-state. Omitting `--allowed-pool` allows **all** pools; one or more
-`--allowed-pool` flags restrict the key to exactly those; and `--no-pools` mints a key
-allowed on **no** pool at all (an explicit empty allow-list — e.g. a placeholder or
-audit-only credential). `--no-pools` and `--allowed-pool` are mutually exclusive.
+In busbar 1.6.0, plane access is least-privilege by default: omitting grant flags grants **no**
+plane items (absent or `[]` = none). Pass `--grant FIELD=ITEM` (repeatable, e.g.
+`--grant allowed_models=gpt-4` or `--grant allowed_models=*`) for specific plane grants declared by
+`GET /api/v1/admin/kinds?category=plane`, `--allow-all` to grant `["*"]` on every declared plane
+grant field, or `--no-pools` to send explicit empty allow-lists (`[]`). `--allowed-pool <ITEM>`
+maps onto `allowed_pools` when declared or onto the sole declared plane grant field.
 
 ### `hooks` — hook registry
 

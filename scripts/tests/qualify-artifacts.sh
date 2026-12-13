@@ -1,24 +1,31 @@
 #!/usr/bin/env bash
 # Cargo's reported artifacts are authoritative across custom targets and core layouts,
-# and qualification must establish the exact paired core release tag and clean inputs first.
+# and qualification must establish the exact cryptographically authenticated paired core
+# release tag and clean build inputs first.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 export ARTIFACT_WORK="$WORK"
-mkdir -p "$WORK/bin" "$WORK/client/scripts" "$WORK/core/crates/busbar-core-admin/src/v1/json"
+mkdir -p "$WORK/bin" "$WORK/client/scripts" "$WORK/client/release" "$WORK/core/crates/busbar-core-admin/src/v1/json"
 cp "$ROOT/scripts/qualify-release.sh" "$WORK/client/scripts/"
 printf '1.6.0\n' > "$WORK/client/.busbar-core"
 printf '{"info":{"version":"1.6.0"}}\n' > "$WORK/client/openapi.json"
 cp "$WORK/client/openapi.json" "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json"
 
+ssh-keygen -q -t ed25519 -N "" -f "$WORK/k1"
+ssh-keygen -q -t ed25519 -N "" -f "$WORK/k2"
+printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k1.pub")" > "$WORK/client/release/allowed_signers"
+
 git -C "$WORK/core" init -q
 git -C "$WORK/core" config core.hooksPath /dev/null
 git -C "$WORK/core" config user.email fixture@example.invalid
 git -C "$WORK/core" config user.name Fixture
+git -C "$WORK/core" config gpg.format ssh
+git -C "$WORK/core" config user.signingkey "$WORK/k1"
 git -C "$WORK/core" add .
 git -C "$WORK/core" commit -qm "core 1.6.0"
-git -C "$WORK/core" tag v1.6.0
+git -C "$WORK/core" tag -s -m "release: v1.6.0" v1.6.0
 
 cat > "$WORK/bin/cargo" <<'SH'
 #!/usr/bin/env bash
@@ -46,8 +53,8 @@ SH
 chmod +x "$WORK/bin/cargo"
 export PATH="$WORK/bin:$PATH"
 
-# H1 negative controls: mismatched HEAD, dirty tracked/staged edits, untracked build inputs, and
-# missing release tag in paired core must all be refused BEFORE any cargo or integration call.
+# Negative controls: mismatched HEAD, unsigned/forged/replayed core tag, dirty tracked/staged edits,
+# untracked build inputs, and missing release tag must all be refused BEFORE any cargo call.
 export ARTIFACT_BINARY=busbar-admin ARTIFACT_CASE=valid
 
 # 1. Extra commit past v1.6.0 with the same spec version 1.6.0
@@ -62,7 +69,41 @@ grep -q 'does not match v1.6.0' "$WORK/output"
 [ ! -s "$WORK/calls" ]
 git -C "$WORK/core" reset -q --hard v1.6.0
 
-# 2. Unstaged tracked modification in paired core
+# 2. Locally assigned unsigned lightweight v1.6.0 tag at HEAD
+git -C "$WORK/core" tag -d v1.6.0 >/dev/null
+git -C "$WORK/core" tag v1.6.0 HEAD
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+  echo "qualify-release accepted unsigned lightweight core tag" >&2; exit 1
+fi
+grep -q 'must be a signed annotated tag object' "$WORK/output"
+[ ! -s "$WORK/calls" ]
+
+# 3. Core tag signed by unauthorized key k2
+git -C "$WORK/core" tag -d v1.6.0 >/dev/null
+git -C "$WORK/core" -c user.signingkey="$WORK/k2" tag -s -m "forged" v1.6.0 HEAD
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+  echo "qualify-release accepted core tag signed by unauthorized key" >&2; exit 1
+fi
+grep -q 'failed signature verification' "$WORK/output"
+[ ! -s "$WORK/calls" ]
+
+# 4. Replayed tag object: valid k1-signed v1.5.0 tag assigned to refs/tags/v1.6.0
+git -C "$WORK/core" tag -d v1.6.0 >/dev/null
+git -C "$WORK/core" -c user.signingkey="$WORK/k1" tag -s -m "release: v1.5.0" v1.5.0 HEAD
+v150_obj=$(git -C "$WORK/core" rev-parse refs/tags/v1.5.0)
+git -C "$WORK/core" update-ref refs/tags/v1.6.0 "$v150_obj"
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+  echo "qualify-release accepted replayed v1.5.0 tag object as v1.6.0" >&2; exit 1
+fi
+grep -q 'failed SSH tag format or header verification' "$WORK/output"
+[ ! -s "$WORK/calls" ]
+git -C "$WORK/core" tag -d v1.5.0 v1.6.0 >/dev/null
+git -C "$WORK/core" -c user.signingkey="$WORK/k1" tag -s -m "release: v1.6.0" v1.6.0 HEAD
+
+# 5. Unstaged tracked modification in paired core
 printf '{"info":{"version":"1.6.0"},"extra":true}\n' > "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json"
 : > "$WORK/calls"
 if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
@@ -71,7 +112,7 @@ fi
 grep -q 'unstaged tracked changes' "$WORK/output"
 [ ! -s "$WORK/calls" ]
 
-# 3. Staged change in paired core
+# 6. Staged change in paired core
 git -C "$WORK/core" add crates/busbar-core-admin/src/v1/json/openapi.json
 : > "$WORK/calls"
 if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
@@ -81,7 +122,7 @@ grep -q 'staged changes' "$WORK/output"
 [ ! -s "$WORK/calls" ]
 git -C "$WORK/core" reset -q --hard v1.6.0
 
-# 4. Untracked build input outside target/ in paired core
+# 7. Untracked build input outside target/ in paired core
 printf 'sneaky\n' > "$WORK/core/untracked.rs"
 : > "$WORK/calls"
 if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
@@ -91,7 +132,7 @@ grep -q 'untracked build inputs' "$WORK/output"
 [ ! -s "$WORK/calls" ]
 rm -f "$WORK/core/untracked.rs"
 
-# 5. Missing release tag in paired core
+# 8. Missing release tag in paired core
 git -C "$WORK/core" tag -d v1.6.0 >/dev/null
 : > "$WORK/calls"
 if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
@@ -99,7 +140,7 @@ if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > 
 fi
 grep -q 'missing release tag v1.6.0' "$WORK/output"
 [ ! -s "$WORK/calls" ]
-git -C "$WORK/core" tag v1.6.0
+git -C "$WORK/core" -c user.signingkey="$WORK/k1" tag -s -m "release: v1.6.0" v1.6.0 HEAD
 
 for layout in root dist; do
   if [ "$layout" = dist ]; then
@@ -107,7 +148,8 @@ for layout in root dist; do
     touch "$WORK/core/dist/default/Cargo.toml"
     git -C "$WORK/core" add dist/default/Cargo.toml
     git -C "$WORK/core" commit -qm "add dist layout"
-    git -C "$WORK/core" tag -f v1.6.0 >/dev/null
+    git -C "$WORK/core" tag -d v1.6.0 >/dev/null
+    git -C "$WORK/core" -c user.signingkey="$WORK/k1" tag -s -m "release: v1.6.0" v1.6.0 HEAD
   fi
   for binary in busbar-admin busbar; do
   export ARTIFACT_BINARY=$binary
@@ -117,7 +159,8 @@ for layout in root dist; do
     if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
       [ "$scenario" = valid ] || { echo "$scenario accepted" >&2; exit 1; }
       grep -qx integration "$WORK/calls"
-      grep -Fq -- 'test --locked --no-default-features --features fips tls::tests' "$WORK/calls"
+      grep -Fq -- 'clippy --locked --no-default-features --features fips --all-targets -- -D warnings' "$WORK/calls"
+      grep -Fq -- 'test --locked --no-default-features --features fips' "$WORK/calls"
       [ "$(grep -c ': build ' "$WORK/calls")" = 2 ]
       if [ "$layout" = dist ]; then core_dir="$(cd "$WORK/core" && pwd -P)/dist/default"; else core_dir="$(cd "$WORK/core" && pwd -P)"; fi
       grep -Fxq "$core_dir: build --release --locked --bin busbar --message-format=json" "$WORK/calls"

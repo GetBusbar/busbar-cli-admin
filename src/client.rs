@@ -671,9 +671,69 @@ impl Client {
         self.get("/hooks")
     }
 
-    /// `GET /api/v1/admin/config` — the effective running config (carries `version`).
-    pub fn config(&self) -> Result<serde_json::Value> {
-        self.get("/config")
+    /// `GET /api/v1/admin/kinds?category=plane` — discover every declared plane's `grant_field`
+    /// (`allowed_<root term>`), paginating across all pages.
+    pub fn plane_grant_fields(&self) -> Result<Vec<String>> {
+        let mut fields = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            anyhow::ensure!(pages < 100, "GET /kinds pagination exceeded 100 pages");
+            pages += 1;
+            let mut req = self
+                .http
+                .get(self.url("/kinds"))
+                .query(&[("category", "plane")]);
+            if let Some(ref c) = cursor {
+                req = req.query(&[("cursor", c.as_str())]);
+            }
+            let resp = self.execute(req, false, "/kinds")?;
+            let page: KindsPage = Self::decode(resp)?;
+            for item in page.items {
+                if let Some(field) = item.grant_field {
+                    if is_plane_grant_field(&field) && !fields.contains(&field) {
+                        fields.push(field);
+                    }
+                }
+            }
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+        Ok(fields)
+    }
+
+    /// `GET /api/v1/admin/config` — the effective running config as validated raw UTF-8 JSON.
+    ///
+    /// Returned verbatim (without `serde_json::Value` round-tripping) so opaque plane settings
+    /// (including keys colliding with `serde_json`'s `arbitrary_precision` internals) and exact
+    /// numeric tokens are preserved unchanged.
+    pub fn config(&self) -> Result<String> {
+        let resp = self.execute(self.http.get(self.url("/config")), false, "/config")?;
+        let body = Self::read_body(resp)?;
+        let text = std::str::from_utf8(&body).map_err(|_| {
+            anyhow!(
+                "decoding the gateway response: invalid UTF-8 ({} bytes)",
+                body.len()
+            )
+        })?;
+        serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|e| {
+            let class = match e.classify() {
+                serde_json::error::Category::Io => "an I/O error",
+                serde_json::error::Category::Syntax => "invalid JSON",
+                serde_json::error::Category::Data => "an unexpected shape",
+                serde_json::error::Category::Eof => "a truncated body",
+            };
+            anyhow!(
+                "decoding the gateway response: {class} at line {} column {} ({} bytes; the body \
+                 is withheld because it may carry a credential)",
+                e.line(),
+                e.column(),
+                body.len()
+            )
+        })?;
+        Ok(text.to_owned())
     }
 
     /// `POST /api/v1/admin/config/apply` — apply a full config carried in the body.
@@ -815,15 +875,112 @@ pub struct TopologyInfo {
     pub providers: usize,
 }
 
+/// True iff `field` matches the Busbar 1.6.0 plane grant field grammar (`^allowed_[a-z][a-z0-9_]*$`).
+pub fn is_plane_grant_field(field: &str) -> bool {
+    field.strip_prefix("allowed_").is_some_and(|rest| {
+        let mut chars = rest.chars();
+        chars.next().is_some_and(|c| c.is_ascii_lowercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    })
+}
+
+/// Plane grant map (`allowed_<root term>` -> `Option<Vec<String>>`) captured via `#[serde(flatten)]`
+/// without rejecting unrelated additive fields on key views.
+///
+/// In Busbar 1.6.0, `["*"]` grants every item of that plane, while `[]`, `null`, or absent grants
+/// none.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PlaneGrants(pub std::collections::BTreeMap<String, Option<Vec<String>>>);
+
+impl PlaneGrants {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> std::collections::btree_map::Iter<'_, String, Option<Vec<String>>> {
+        self.0.iter()
+    }
+
+    pub fn get(&self, field: &str) -> Option<&Option<Vec<String>>> {
+        self.0.get(field)
+    }
+
+    pub fn insert(&mut self, field: String, items: Option<Vec<String>>) {
+        self.0.insert(field, items);
+    }
+}
+
+impl Serialize for PlaneGrants {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PlaneGrants {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct PlaneGrantsVisitor;
+        impl<'de> serde::de::Visitor<'de> for PlaneGrantsVisitor {
+            type Value = PlaneGrants;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with optional allowed_* plane grants")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut grants = std::collections::BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if is_plane_grant_field(&key) {
+                        let value = map.next_value::<Option<Vec<String>>>()?;
+                        grants.insert(key, value);
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(PlaneGrants(grants))
+            }
+        }
+        deserializer.deserialize_map(PlaneGrantsVisitor)
+    }
+}
+
+/// One row of `GET /api/v1/admin/kinds` (`KindsPage.items[]`).
+#[derive(Debug, Deserialize, Serialize)]
+pub struct KindRow {
+    pub kind: String,
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_term: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served: Option<bool>,
+}
+
+/// `GET /api/v1/admin/kinds` — cursor-paginated kind catalog envelope.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct KindsPage {
+    pub items: Vec<KindRow>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
 /// A virtual-key metadata row (`GET /keys` item, `GET /keys/{id}`; the `key_meta()` shape).
-/// 1.5.0: keys are pure auth — no inline budget/rpm/tpm (enforcement flows through the bound
-/// `group`). `allowed_pools` is `null` = all pools, `[]` = no pools.
+/// Plane grants ride as dynamic `allowed_<root term>` fields (`["*"]` = all, `[]`/absent = none).
 #[derive(Debug, Deserialize, Serialize)]
 pub struct KeyView {
     pub id: String,
     pub name: String,
-    #[serde(default)]
-    pub allowed_pools: Option<Vec<String>>,
     #[serde(default)]
     pub group: Option<String>,
     #[serde(default)]
@@ -835,6 +992,8 @@ pub struct KeyView {
     pub enabled: bool,
     #[serde(default)]
     pub created_at: u64,
+    #[serde(flatten)]
+    pub grants: PlaneGrants,
 }
 
 /// `GET /keys` — the cursor-paginated envelope.
@@ -845,15 +1004,15 @@ pub struct KeyPage {
     pub next_cursor: Option<String>,
 }
 
-/// `POST /keys` request body (1.5.0 `CreateKeyReq`). The server rejects unknown fields
-/// (`deny_unknown_fields`), so the removed 1.4.x budget/rpm/tpm fields must never be sent —
-/// per-key enforcement moved onto the bound `group`. Omitted (`None`) fields are dropped.
+/// `POST /keys` request body (1.6.0 `CreateKeyReq`). The server rejects unknown fields
+/// (`deny_unknown_fields`). Plane grants ride as dynamic `allowed_<root term>` fields declared
+/// by `GET /kinds?category=plane` (`["*"]` = all items, `[]` or absent = none).
 #[derive(Debug, Serialize)]
 pub struct CreateKeyReq<'a> {
     pub name: &'a str,
-    /// Omitted = ALL pools; an explicit `[]` = NO pools.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_pools: Option<&'a [String]>,
+    /// Dynamic plane grant map (`allowed_<root term>` -> item list).
+    #[serde(flatten)]
+    pub grants: std::collections::BTreeMap<String, Vec<String>>,
     /// The `groups:` bucket this key binds to (at most one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<&'a str>,
@@ -890,8 +1049,6 @@ pub struct CreatedKeyView {
     pub id: String,
     pub name: String,
     #[serde(default)]
-    pub allowed_pools: Option<Vec<String>>,
-    #[serde(default)]
     pub group: Option<String>,
     #[serde(default)]
     pub labels: std::collections::BTreeMap<String, String>,
@@ -918,6 +1075,8 @@ pub struct CreatedKeyView {
     /// 1.6.0 credentials issued beside the token when the mint named `issue`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issued: Vec<IssuedCredentialView>,
+    #[serde(flatten)]
+    pub grants: PlaneGrants,
 }
 
 /// `POST /keys/{id}/rotate` response: metadata + the once-shown fresh credential — exactly one
@@ -926,8 +1085,6 @@ pub struct CreatedKeyView {
 pub struct RotatedKeyView {
     pub id: String,
     pub name: String,
-    #[serde(default)]
-    pub allowed_pools: Option<Vec<String>>,
     #[serde(default)]
     pub group: Option<String>,
     #[serde(default)]
@@ -944,6 +1101,8 @@ pub struct RotatedKeyView {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub secret: Option<Secret>,
+    #[serde(flatten)]
+    pub grants: PlaneGrants,
 }
 
 /// `POST /keys/{id}/revoke` response: the id, now durably denylisted.

@@ -22,27 +22,72 @@ fn parse_labels_allows_empty_value() {
     assert_eq!(m.get("k").copied(), Some(""));
 }
 
-// Calls the REAL `resolve_allowed_pools` that `cmd_keys_create` uses, never a copy of it: a
-// test against a duplicated helper is tautological and stays green even when the shipped
-// mapping regresses.
+// Calls the REAL `resolve_plane_grants` that `cmd_keys_create` uses, never a copy of it.
 #[test]
-fn allowed_pools_tristate_no_pools_is_empty_not_none() {
-    assert_eq!(
-        resolve_allowed_pools(true, &[]),
-        Some(&[] as &[String]),
-        "--no-pools => NO pools"
-    );
-    assert_eq!(
-        resolve_allowed_pools(false, &[]),
-        None,
-        "omitted => ALL pools"
-    );
-    let pools = ["p1".to_string()];
-    assert_eq!(
-        resolve_allowed_pools(false, &pools),
-        Some(pools.as_slice()),
-        "a list => exactly those pools"
-    );
+fn plane_grants_follow_v1_6_0_semantics_and_declared_fields() {
+    let declared = vec!["allowed_models".to_string(), "allowed_tools".to_string()];
+
+    // Omitting all grant flags grants nothing (1.6.0 least privilege: absent = none).
+    let default_grants = resolve_plane_grants(false, false, &[], &[], &declared).unwrap();
+    assert!(default_grants.is_empty());
+
+    // --allow-all sends explicit ["*"] on every declared plane grant field.
+    let all_grants = resolve_plane_grants(true, false, &[], &[], &declared).unwrap();
+    assert_eq!(all_grants.get("allowed_models"), Some(&vec!["*".into()]));
+    assert_eq!(all_grants.get("allowed_tools"), Some(&vec!["*".into()]));
+
+    // --no-pools sends explicit [] on declared plane grant fields without inventing undeclared names.
+    let none_grants = resolve_plane_grants(false, true, &[], &[], &declared).unwrap();
+    assert_eq!(none_grants.get("allowed_models"), Some(&vec![]));
+    assert_eq!(none_grants.get("allowed_tools"), Some(&vec![]));
+    assert!(!none_grants.contains_key("allowed_pools"));
+
+    // --grant FIELD=ITEM validates against declared fields and rejects undeclared fields.
+    let raw = vec![
+        "allowed_models=gpt-4".to_string(),
+        "allowed_tools=*".to_string(),
+    ];
+    let explicit = resolve_plane_grants(false, false, &[], &raw, &declared).unwrap();
+    assert_eq!(explicit.get("allowed_models"), Some(&vec!["gpt-4".into()]));
+    assert_eq!(explicit.get("allowed_tools"), Some(&vec!["*".into()]));
+    assert!(resolve_plane_grants(
+        false,
+        false,
+        &[],
+        &["allowed_bogus=x".to_string()],
+        &declared
+    )
+    .is_err());
+
+    // --allowed-pool maps cleanly when a single plane grant field is declared, and refuses ambiguity.
+    let single = vec!["allowed_models".to_string()];
+    let mapped = resolve_plane_grants(false, false, &["m1".to_string()], &[], &single).unwrap();
+    assert_eq!(mapped.get("allowed_models"), Some(&vec!["m1".into()]));
+    assert!(resolve_plane_grants(false, false, &["m1".to_string()], &[], &declared).is_err());
+}
+
+#[test]
+fn key_readback_renders_absent_and_null_grants_as_none_never_all() {
+    let k: KeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"n","state":"active","enabled":true,"created_at":1}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_key_view(&k, false, &mut out).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains("grants:     (none)"), "{rendered}");
+    assert!(!rendered.contains("(all)"), "{rendered}");
+    assert_eq!(grants_summary(&k.grants).to_string(), "(none)");
+
+    let wildcard: KeyView = serde_json::from_str(
+        r#"{"id":"vk_2","name":"all","allowed_models":["*"],"state":"active","enabled":true,"created_at":2}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_key_view(&wildcard, false, &mut out).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains("allowed_models: * (all)"), "{rendered}");
+    assert_eq!(grants_summary(&wildcard.grants).to_string(), "*");
 }
 
 // ── credential output (CREDENTIAL-LOCKDOWN H11) ──────────────────────────────────────────
@@ -530,9 +575,9 @@ fn old_truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn old_pools_summary(pools: &Option<Vec<String>>) -> String {
+fn old_grants_summary(pools: &Option<Vec<String>>) -> String {
     match pools {
-        None => "(all)".into(),
+        None => "(none)".into(),
         Some(p) if p.is_empty() => "(none)".into(),
         Some(p) => old_truncate(&p.join(","), 12),
     }
@@ -578,9 +623,13 @@ fn borrowed_cells_render_exactly_as_the_strings_they_replace() {
         ]),
     ];
     for p in &pools {
+        let mut grants = PlaneGrants::default();
+        if let Some(items) = p {
+            grants.insert("allowed_models".into(), Some(items.clone()));
+        }
         assert_eq!(
-            format!("[{:<12}]", pools_summary(p)),
-            format!("[{:<12}]", old_pools_summary(p))
+            format!("[{:<12}]", grants_summary(&grants)),
+            format!("[{:<12}]", old_grants_summary(p))
         );
     }
     for v in [None, Some(true), Some(false)] {
@@ -731,6 +780,8 @@ fn invalid_secret_destination_prevents_mint_request() {
         expires_in: None,
         expires_at: None,
         labels: Vec::new(),
+        grants: Vec::new(),
+        allow_all: false,
         allowed_pools: Vec::new(),
         no_pools: false,
         issue: Vec::new(),
@@ -977,9 +1028,11 @@ fn sigv4_cli_flag_path_emits_contract_valid_create_key_req() {
         panic!("expected keys create command");
     };
     let mut warnings = Vec::new();
-    let req = build_create_key_req(&args, &mut warnings).expect("build CreateKeyReq");
+    let declared = vec!["allowed_pools".to_string()];
+    let req = build_create_key_req(&args, &declared, &mut warnings).expect("build CreateKeyReq");
     let wire = serde_json::to_value(&req).expect("serialize CreateKeyReq");
     assert_eq!(wire["issue"], serde_json::json!(["sigv4"]));
+    assert_eq!(wire["allowed_pools"], serde_json::json!(["default"]));
     assert!(
         wire.get("issue_aws_credential").is_none(),
         "retired issue_aws_credential must never be emitted: {wire}"
@@ -989,6 +1042,45 @@ fn sigv4_cli_flag_path_emits_contract_valid_create_key_req() {
         "CreateKeyReq",
         &req,
     );
+}
+
+#[test]
+fn config_version_json_preserves_durable_generation_without_conflating_process_version() {
+    let v160: InfoView = serde_json::from_value(serde_json::json!({
+        "version": "1.6.0",
+        "api_revision": 1,
+        "build": { "auth_modules": ["keys"], "hook_plugins": [], "weighted_floor": false },
+        "started_at_ms": 1_700_000_000_000_u64,
+        "config_generation": 17_u64,
+        "config_digest": "abcd"
+    }))
+    .unwrap();
+    let mut out = Vec::new();
+    write_config_version(&v160, true, &mut out).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(doc["config_generation"], 17);
+    assert_eq!(doc["config_digest"], "abcd");
+    assert!(
+        doc.get("config_version").is_none(),
+        "1.6.0 config version --json must not alias durable config_generation as process-local config_version: {doc}"
+    );
+}
+
+#[test]
+fn config_show_preserves_opaque_serde_internal_keys_and_exact_numbers() {
+    let raw = r#"{"version":2,"config_generation":11,"planes":{"custom":{"settings":{"$serde_json::private::Number":"123"},"exact":9007199254740993,"dec":2.50}}}"#;
+    let client = Client::new(&serve_json_once(raw), "token", Tls::default()).unwrap();
+    let fetched = client.config().unwrap();
+    let mut rendered = Vec::new();
+    write_pretty_raw_json(&fetched, &mut rendered).unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    assert!(
+        text.contains(r#""$serde_json::private::Number": "123""#),
+        "config show collapsed opaque object into number:\n{text}"
+    );
+    assert!(text.contains("9007199254740993"), "{text}");
+    assert!(text.contains("2.50"), "{text}");
+    assert!(serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok());
 }
 
 #[test]
@@ -1056,11 +1148,15 @@ fn config_apply_forwards_exact_bytes_without_corrupting_serde_internal_keys() {
         Tls::default(),
     )
     .unwrap();
-    for bad in [br#"{"broken":"#.as_slice(), br#"{} trailing"#.as_slice()] {
+    for bad in [
+        br#"{"broken":"#.as_slice(),
+        br#"{} trailing"#.as_slice(),
+        b"{\"bad_utf8\":\"\xff\"}".as_slice(),
+    ] {
         let bad_file = tmp("config-apply-bad.json");
         std::fs::write(&bad_file, bad).unwrap();
         let err = cmd_config_apply(&no_connect_client, &bad_file, true).unwrap_err();
-        assert!(err.to_string().contains("as JSON"), "{err:#}");
+        assert!(err.to_string().contains("JSON"), "{err:#}");
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock

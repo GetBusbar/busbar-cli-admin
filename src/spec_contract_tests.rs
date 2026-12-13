@@ -502,15 +502,17 @@ fn spec_contract_rejects_changed_type_and_nullability() {
 //    compiler forces this list to track the structs, which is the point.
 
 fn sample_key_view() -> KeyView {
+    let mut grants = PlaneGrants::default();
+    grants.insert("allowed_models".into(), Some(vec!["*".into()]));
     KeyView {
         id: "vk_1".into(),
         name: "n".into(),
-        allowed_pools: None,
         group: None,
         labels: Default::default(),
         state: "active".into(),
         enabled: true,
         created_at: 0,
+        grants,
     }
 }
 
@@ -563,7 +565,9 @@ pub(super) fn assert_create_key_request_matches(spec: &serde_json::Value) {
         "CreateKeyReq",
         &CreateKeyReq {
             name: "svc",
-            allowed_pools: Some(&["pool-a".to_string()]),
+            grants: [("allowed_pools".to_string(), vec!["pool-a".to_string()])]
+                .into_iter()
+                .collect(),
             group: Some("g"),
             parent: Some("p"),
             expires_in: Some("7d"),
@@ -599,6 +603,14 @@ fn key_shapes_match_the_spec() {
             next_cursor: None,
         },
     );
+    assert_matches(
+        spec,
+        "KindsPage",
+        &KindsPage {
+            items: vec![],
+            next_cursor: None,
+        },
+    );
     assert_create_key_request_matches(spec);
     assert_matches(
         spec,
@@ -606,7 +618,6 @@ fn key_shapes_match_the_spec() {
         &CreatedKeyView {
             id: "vk_1".into(),
             name: "n".into(),
-            allowed_pools: None,
             group: None,
             labels: Default::default(),
             state: "active".into(),
@@ -622,6 +633,7 @@ fn key_shapes_match_the_spec() {
                 public_id: "AKIA1".into(),
                 secret: "sec".into(),
             }],
+            grants: PlaneGrants::default(),
         },
     );
     assert_matches(
@@ -630,7 +642,6 @@ fn key_shapes_match_the_spec() {
         &RotatedKeyView {
             id: "vk_1".into(),
             name: "n".into(),
-            allowed_pools: None,
             group: None,
             labels: Default::default(),
             state: "active".into(),
@@ -639,6 +650,7 @@ fn key_shapes_match_the_spec() {
             token: None,
             expires_at: None,
             secret: None,
+            grants: PlaneGrants::default(),
         },
     );
     assert_matches(

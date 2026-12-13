@@ -41,4 +41,24 @@ grep -Fq -- "- if: '\$CI_COMMIT_BRANCH =~ /^train\\/.+\$/'" "$CI" || refuse "wor
 grep -Fq -- "cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings" "$CI" || refuse "CI does not run clippy on the FIPS-only feature set"
 grep -Fq -- "cargo test --locked --no-default-features --features fips" "$CI" || refuse "CI does not run tests on the FIPS-only feature set"
 
+# Protected runner pool guard: must be invoked in CI and catch quoted, unquoted, multi-tag, and
+# block-list literal class tags (R2-M5 negative controls).
+grep -Fq -- "bash scripts/ci/check-pool-tags.sh .gitlab-ci.yml" "$CI" || refuse "ci-pool-tags does not run scripts/ci/check-pool-tags.sh"
+bash "$ROOT/scripts/ci/check-pool-tags.sh" "$CI" || refuse "check-pool-tags.sh rejected the committed .gitlab-ci.yml"
+tmp_ci=$(mktemp -d)
+trap 'rm -rf "$tmp_ci"' EXIT
+for sample in \
+  'job:\n  tags: ["linux"]\n' \
+  "job:\n  tags: ['native']\n" \
+  'job:\n  tags: [foo, "x86"]\n' \
+  'job:\n  tags:\n    - "nix"\n' \
+  'job:\n  tags: [linux]\n'; do
+  printf '%b' "$sample" > "$tmp_ci/bad.yml"
+  if bash "$ROOT/scripts/ci/check-pool-tags.sh" "$tmp_ci/bad.yml" >/dev/null 2>&1; then
+    refuse "check-pool-tags.sh failed to reject unprotected tag fixture: $sample"
+  fi
+done
+printf 'job:\n  tags: ["linux${BUSBAR_POOL_SUFFIX}", "native-protected"]\n' > "$tmp_ci/good.yml"
+bash "$ROOT/scripts/ci/check-pool-tags.sh" "$tmp_ci/good.yml" || refuse "check-pool-tags.sh rejected valid protected tag fixture"
+
 exit "$fail"

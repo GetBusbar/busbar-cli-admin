@@ -60,27 +60,94 @@ use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use client::{
-    Client, CreateKeyReq, CreatedKeyView, InfoView, KeyView, PluginView, RotatedKeyView, Secret,
-    Tls,
+    Client, CreateKeyReq, CreatedKeyView, InfoView, KeyView, PlaneGrants, PluginView,
+    RotatedKeyView, Secret, Tls,
 };
 
 const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
 const MAX_CONFIG_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PLUGIN_TARBALL_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Resolve the three distinct `allowed_pools` states the server understands: omitted (`None`) =
-/// ALL pools; an explicit empty list (`--no-pools`) = NO pools; a non-empty list = exactly those.
-/// A shared function so `cmd_keys_create` and its test exercise the SAME mapping — collapsing
-/// `--no-pools` into `None` would mint an all-pools key when no-pools was asked for (fail-open on
-/// privilege).
-fn resolve_allowed_pools(no_pools: bool, pools: &[String]) -> Option<&[String]> {
-    if no_pools {
-        Some(&[])
-    } else if pools.is_empty() {
-        None
-    } else {
-        Some(pools)
+/// Resolve 1.6.0 plane grants against the `grant_field` names declared by `GET /kinds?category=plane`.
+///
+/// In Busbar 1.6.0, `["*"]` grants every item of a plane, while `[]` or absent grants none.
+/// Omitting all grant flags produces an empty map (least privilege, no plane access).
+fn resolve_plane_grants(
+    allow_all: bool,
+    no_pools: bool,
+    allowed_pools: &[String],
+    raw_grants: &[String],
+    declared_fields: &[String],
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let format_declared = || {
+        if declared_fields.is_empty() {
+            "(none)".to_string()
+        } else {
+            declared_fields.join(", ")
+        }
+    };
+
+    if allow_all {
+        anyhow::ensure!(
+            !declared_fields.is_empty(),
+            "--allow-all requested, but the gateway declared no plane grant fields on GET /kinds?category=plane"
+        );
+        for field in declared_fields {
+            grants.insert(field.clone(), vec!["*".to_string()]);
+        }
+        return Ok(grants);
     }
+
+    if no_pools {
+        if declared_fields.iter().any(|f| f == "allowed_pools") {
+            grants.insert("allowed_pools".to_string(), Vec::new());
+        } else {
+            for field in declared_fields {
+                grants.insert(field.clone(), Vec::new());
+            }
+        }
+        return Ok(grants);
+    }
+
+    if !allowed_pools.is_empty() {
+        let target = if declared_fields.iter().any(|f| f == "allowed_pools") {
+            "allowed_pools"
+        } else if declared_fields.len() == 1 {
+            declared_fields[0].as_str()
+        } else {
+            anyhow::bail!(
+                "--allowed-pool cannot be mapped unambiguously (gateway declared grant fields: {}); use --grant <FIELD>=<ITEM>",
+                format_declared()
+            );
+        };
+        grants.insert(target.to_string(), allowed_pools.to_vec());
+    }
+
+    for entry in raw_grants {
+        let (field, item) = entry
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--grant must be FIELD=ITEM, got {entry:?}"))?;
+        anyhow::ensure!(
+            client::is_plane_grant_field(field),
+            "invalid plane grant field {field:?}: expected allowed_<root_term>"
+        );
+        anyhow::ensure!(
+            !item.is_empty(),
+            "--grant {field}= requires a non-empty item or '*' (use --no-pools for an empty allow-list)"
+        );
+        anyhow::ensure!(
+            declared_fields.iter().any(|f| f == field),
+            "gateway does not declare plane grant field {field:?} (declared: {})",
+            format_declared()
+        );
+        grants
+            .entry(field.to_string())
+            .or_default()
+            .push(item.to_string());
+    }
+
+    Ok(grants)
 }
 
 /// busbar-admin — talk to a busbar gateway's admin API.
@@ -217,12 +284,19 @@ struct KeyCreateArgs {
     /// Mint-time metric label (repeatable): KEY=VALUE.
     #[arg(long = "label", value_name = "KEY=VALUE")]
     labels: Vec<String>,
-    /// Restrict the key to these pools (repeatable). Omit to allow all.
-    #[arg(long = "allowed-pool", value_name = "POOL")]
+    /// Grant access to items on a declared plane grant field (repeatable): FIELD=ITEM or FIELD=*.
+    /// In Busbar 1.6.0, omitting grants grants no plane access; pass --allow-all for ["*"] on all planes.
+    #[arg(long = "grant", value_name = "FIELD=ITEM", conflicts_with_all = ["allow_all", "no_pools"])]
+    grants: Vec<String>,
+    /// Grant wildcard access (`["*"]`) on every plane grant field declared by GET /kinds?category=plane.
+    #[arg(long, conflicts_with_all = ["allowed_pools", "no_pools", "grants"])]
+    allow_all: bool,
+    /// Grant access to these items on the gateway's declared plane grant field (repeatable;
+    /// maps onto `allowed_pools` when declared, or the single declared plane grant field).
+    #[arg(long = "allowed-pool", value_name = "ITEM")]
     allowed_pools: Vec<String>,
-    /// Mint a key allowed on NO pools (an explicit empty allow-list, distinct from omitting
-    /// --allowed-pool which allows ALL pools). Use for a placeholder/audit-only credential.
-    #[arg(long, conflicts_with = "allowed_pools")]
+    /// Mint a key with explicit empty allow-lists (`[]`) on declared plane grant fields (NO access).
+    #[arg(long, conflicts_with_all = ["allowed_pools", "allow_all", "grants"])]
     no_pools: bool,
     /// Also issue a plugin-declared credential kind beside the token (repeatable; e.g. `sigv4`).
     #[arg(long = "issue", value_name = "KIND")]
@@ -567,7 +641,7 @@ fn cmd_keys_list(c: &Client, json: bool) -> Result<()> {
         "NAME",
         "GROUP",
         "STATE",
-        "POOLS"
+        "GRANTS"
     );
     for k in &page.items {
         human_println!(
@@ -576,7 +650,7 @@ fn cmd_keys_list(c: &Client, json: bool) -> Result<()> {
             truncate(&k.name, 20),
             truncate(k.group.as_deref().unwrap_or("-"), 16),
             if k.state.is_empty() { "-" } else { &k.state },
-            pools_summary(&k.allowed_pools),
+            grants_summary(&k.grants),
             k.enabled,
         );
     }
@@ -608,34 +682,48 @@ fn parse_labels<'a>(
     Ok(labels)
 }
 
-/// The POOLS cell: `(all)`, `(none)`, or the comma-joined list cut to 12 characters — streamed
-/// over the list (no joined `String`).
-struct PoolsSummary<'a>(&'a Option<Vec<String>>);
+/// The GRANTS cell in `keys list`: `(none)` when no plane grant grants any item (absent, `null`,
+/// or `[]` in Busbar 1.6.0), `*` for wildcard-only, or the comma-joined items cut to 12 characters.
+struct GrantsSummary<'a>(&'a PlaneGrants);
 
-impl std::fmt::Display for PoolsSummary<'_> {
+impl std::fmt::Display for GrantsSummary<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const MAX: usize = 12;
-        let pools = match self.0 {
-            None => return f.pad("(all)"),
-            Some(p) if p.is_empty() => return f.pad("(none)"),
-            Some(p) => p,
-        };
-        let joined = || {
-            pools
-                .iter()
-                .enumerate()
-                .flat_map(|(i, p)| (i > 0).then_some(',').into_iter().chain(p.chars()))
-        };
-        if joined().nth(MAX).is_none() {
-            f.pad(Cell::whole(joined()).as_str())
+        let non_empty: Vec<(&str, &[String])> = self
+            .0
+            .iter()
+            .filter_map(|(field, items)| {
+                items
+                    .as_deref()
+                    .filter(|list| !list.is_empty())
+                    .map(|list| (field.as_str(), list))
+            })
+            .collect();
+        if non_empty.is_empty() {
+            return f.pad("(none)");
+        }
+        let summary = if non_empty.len() == 1 {
+            non_empty[0].1.join(",")
         } else {
-            f.pad(Cell::cut(joined(), MAX).as_str())
+            non_empty
+                .iter()
+                .map(|(field, items)| {
+                    let short = field.strip_prefix("allowed_").unwrap_or(field);
+                    format!("{short}:{}", items.join(","))
+                })
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        if summary.chars().nth(MAX).is_none() {
+            f.pad(Cell::whole(summary.chars()).as_str())
+        } else {
+            f.pad(Cell::cut(summary.chars(), MAX).as_str())
         }
     }
 }
 
-fn pools_summary(pools: &Option<Vec<String>>) -> PoolsSummary<'_> {
-    PoolsSummary(pools)
+fn grants_summary(grants: &PlaneGrants) -> GrantsSummary<'_> {
+    GrantsSummary(grants)
 }
 
 /// Map `--issue <KIND>` and the legacy `--issue-aws-credential` flag onto the 1.6.0
@@ -651,11 +739,18 @@ fn resolve_issued_kinds(issue: &[String], issue_aws_credential: bool) -> Vec<&st
 
 fn build_create_key_req<'a>(
     a: &'a KeyCreateArgs,
+    declared_grant_fields: &[String],
     warnings: &mut dyn Write,
 ) -> Result<CreateKeyReq<'a>> {
     Ok(CreateKeyReq {
         name: &a.name,
-        allowed_pools: resolve_allowed_pools(a.no_pools, &a.allowed_pools),
+        grants: resolve_plane_grants(
+            a.allow_all,
+            a.no_pools,
+            &a.allowed_pools,
+            &a.grants,
+            declared_grant_fields,
+        )?,
         group: a.group.as_deref(),
         parent: a.parent.as_deref(),
         expires_in: a.expires_in.as_deref(),
@@ -679,7 +774,13 @@ fn cmd_keys_create(
     } else {
         &mut stderr
     };
-    let req = build_create_key_req(a, warnings)?;
+    let declared_grant_fields =
+        if a.allow_all || a.no_pools || !a.allowed_pools.is_empty() || !a.grants.is_empty() {
+            c.plane_grant_fields()?
+        } else {
+            Vec::new()
+        };
+    let req = build_create_key_req(a, &declared_grant_fields, warnings)?;
     let created = c.create_key(&req)?;
     render_created(&created, json, sink.as_mut(), &mut std::io::stdout().lock())
 }
@@ -1381,27 +1482,50 @@ fn write_created(
     Ok(())
 }
 
-fn cmd_keys_get(c: &Client, id: &str, json: bool) -> Result<()> {
-    let k: KeyView = c.get_key(id)?;
+fn write_key_view(k: &KeyView, json: bool, out: &mut dyn Write) -> Result<()> {
     if json {
-        return print_json(&k);
+        return write_json(k, out);
     }
-    human_println!("key {} ({})", k.id, k.name);
-    human_println!(
-        "  state:      {}",
-        if k.state.is_empty() { "-" } else { &k.state }
-    );
-    human_println!("  enabled:    {}", k.enabled);
-    human_println!("  group:      {}", k.group.as_deref().unwrap_or("(none)"));
-    match k.allowed_pools.as_deref() {
-        None => human_println!("  pools:      (all)"),
-        Some(pools) => human_println!("  pools:      {}", CommaList(pools)),
+    write_terminal_line(out, format_args!("key {} ({})", k.id, k.name))?;
+    write_terminal_line(
+        out,
+        format_args!(
+            "  state:      {}",
+            if k.state.is_empty() { "-" } else { &k.state }
+        ),
+    )?;
+    write_terminal_line(out, format_args!("  enabled:    {}", k.enabled))?;
+    write_terminal_line(
+        out,
+        format_args!("  group:      {}", k.group.as_deref().unwrap_or("(none)")),
+    )?;
+    if k.grants.is_empty() {
+        write_terminal_line(out, format_args!("  grants:     (none)"))?;
+    } else {
+        for (field, items) in k.grants.iter() {
+            match items.as_deref() {
+                None | Some([]) => {
+                    write_terminal_line(out, format_args!("  {field}: (none)"))?;
+                }
+                Some(list) if list.len() == 1 && list[0] == "*" => {
+                    write_terminal_line(out, format_args!("  {field}: * (all)"))?;
+                }
+                Some(list) => {
+                    write_terminal_line(out, format_args!("  {field}: {}", CommaList(list)))?;
+                }
+            }
+        }
     }
-    human_println!("  created_at: {}", k.created_at);
+    write_terminal_line(out, format_args!("  created_at: {}", k.created_at))?;
     if !k.labels.is_empty() {
-        human_println!("  labels:     {}", KeyLabels(&k.labels));
+        write_terminal_line(out, format_args!("  labels:     {}", KeyLabels(&k.labels)))?;
     }
     Ok(())
+}
+
+fn cmd_keys_get(c: &Client, id: &str, json: bool) -> Result<()> {
+    let k: KeyView = c.get_key(id)?;
+    write_key_view(&k, json, &mut std::io::stdout().lock())
 }
 
 fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -> Result<()> {
@@ -1666,54 +1790,150 @@ fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_config_version(c: &Client, json: bool) -> Result<()> {
-    // config_generation (1.6.0) / config_version + persistence (1.5.x) come from /info.
-    let info = c.info()?;
+fn write_config_version(info: &InfoView, json: bool, out: &mut dyn Write) -> Result<()> {
     if json {
         if let Some(generation) = info.config_generation {
-            return print_json(&serde_json::json!({
-                "config_generation": generation,
-                "config_digest": info.config_digest,
-                "config_version": generation,
+            return write_json(
+                &serde_json::json!({
+                    "config_generation": generation,
+                    "config_digest": info.config_digest,
+                }),
+                out,
+            );
+        }
+        return write_json(
+            &serde_json::json!({
+                "config_version": info.config_version,
                 "config_persistence": info.config_persistence,
-            }));
-        }
-        return print_json(&serde_json::json!({
-            "config_version": info.config_version,
-            "config_persistence": info.config_persistence,
-        }));
-    }
-    if let Some(generation) = info.config_generation {
-        human_println!("config generation: {generation}");
-        if let Some(digest) = &info.config_digest {
-            human_println!("config digest:     {digest}");
-        }
-    } else {
-        human_println!("config version: {}", info.config_version);
-        human_println!(
-            "persistence:    {}",
-            if info.config_persistence {
-                "on (durable across restart)"
-            } else {
-                "off (mutations locked)"
-            }
+            }),
+            out,
         );
     }
+    if let Some(generation) = info.config_generation {
+        write_terminal_line(out, format_args!("config generation: {generation}"))?;
+        if let Some(digest) = &info.config_digest {
+            write_terminal_line(out, format_args!("config digest:     {digest}"))?;
+        }
+    } else {
+        write_terminal_line(out, format_args!("config version: {}", info.config_version))?;
+        write_terminal_line(
+            out,
+            format_args!(
+                "persistence:    {}",
+                if info.config_persistence {
+                    "on (durable across restart)"
+                } else {
+                    "off (mutations locked)"
+                }
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn cmd_config_version(c: &Client, json: bool) -> Result<()> {
+    // config_generation (1.6.0, durable) / config_version + persistence (1.5.x) come from /info.
+    let info = c.info()?;
+    write_config_version(&info, json, &mut std::io::stdout().lock())
+}
+
+/// Pretty-print an already-validated UTF-8 RFC 8259 JSON document without deserializing through
+/// `serde_json::Value`, preserving opaque object keys (including `$serde_json::private::Number`)
+/// and exact numeric tokens verbatim.
+fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
+    fn write_indent(out: &mut dyn Write, depth: usize) -> std::io::Result<()> {
+        for _ in 0..depth {
+            out.write_all(b"  ")?;
+        }
+        Ok(())
+    }
+
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.write_all(&[b])?;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                i += 1;
+            }
+            b'"' => {
+                in_string = true;
+                out.write_all(b"\"")?;
+                i += 1;
+            }
+            b'{' | b'[' => {
+                out.write_all(&[b])?;
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                let closing = if b == b'{' { b'}' } else { b']' };
+                if j < bytes.len() && bytes[j] == closing {
+                    out.write_all(&[closing])?;
+                    i = j + 1;
+                } else {
+                    depth += 1;
+                    out.write_all(b"\n")?;
+                    write_indent(out, depth)?;
+                    i += 1;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                out.write_all(b"\n")?;
+                write_indent(out, depth)?;
+                out.write_all(&[b])?;
+                i += 1;
+            }
+            b',' => {
+                out.write_all(b",\n")?;
+                write_indent(out, depth)?;
+                i += 1;
+            }
+            b':' => {
+                out.write_all(b": ")?;
+                i += 1;
+            }
+            _ => {
+                out.write_all(&[b])?;
+                i += 1;
+            }
+        }
+    }
+    out.write_all(b"\n")?;
     Ok(())
 }
 
 fn cmd_config_show(c: &Client) -> Result<()> {
     let cfg = c.config()?;
-    // The effective config is a rich nested doc; pretty-print it (it carries no secrets).
-    print_json(&cfg)
+    // The effective config is a rich nested doc; pretty-print verbatim (it carries no secrets).
+    write_pretty_raw_json(&cfg, &mut std::io::stdout().lock())
 }
 
 fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()> {
     let mut encoded = client::read_local(file, MAX_CONFIG_FILE_BYTES, "config file")?;
-    // Validate JSON syntax without building or re-serializing a serde_json::Value so opaque
-    // objects (including keys colliding with serde_json's arbitrary_precision internals) and exact
-    // numeric tokens are forwarded verbatim, and no extra copy of secrets is allocated.
-    serde_json::from_slice::<serde::de::IgnoredAny>(&encoded)
+    // Validate UTF-8 and JSON syntax without building or re-serializing a serde_json::Value so
+    // opaque objects (including keys colliding with serde_json's arbitrary_precision internals)
+    // and exact numeric tokens are forwarded verbatim, and no extra copy of secrets is allocated.
+    let text = std::str::from_utf8(&encoded)
+        .with_context(|| format!("parsing {} as UTF-8 JSON", file.display()))?;
+    serde_json::from_str::<serde::de::IgnoredAny>(text)
         .with_context(|| format!("parsing {} as JSON", file.display()))?;
     let resp = c.config_apply(std::mem::take(&mut *encoded))?;
     if json {

@@ -83,6 +83,7 @@ impl Json {
 }
 
 struct JsonParser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -90,6 +91,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn parse(input: &'a str) -> Result<Json, String> {
         let mut parser = Self {
+            src: input,
             bytes: input.as_bytes(),
             pos: 0,
         };
@@ -261,9 +263,7 @@ impl<'a> JsonParser<'a> {
             if b < 0x20 {
                 return Err(format!("unescaped control byte at offset {}", self.pos));
             }
-            let tail = std::str::from_utf8(&self.bytes[self.pos..])
-                .map_err(|_| format!("invalid utf8 at offset {}", self.pos))?;
-            let ch = tail.chars().next().unwrap();
+            let ch = self.src[self.pos..].chars().next().unwrap();
             out.push(ch);
             self.pos += ch.len_utf8();
         }

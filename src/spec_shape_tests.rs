@@ -7,27 +7,31 @@
 use super::*;
 
 #[test]
-fn key_view_allowed_pools_null_is_all_pools() {
-    // null (or omitted) allowed_pools => None => "all pools". A regression to `Vec<String>`
-    // would fail to deserialize null, or silently decode it as an empty (== NO pools) list.
+fn key_view_captures_dynamic_plane_grants_and_ignores_unrelated_fields() {
     let k: KeyView = serde_json::from_str(
-        r#"{"id":"vk_1","name":"n","allowed_pools":null,"state":"active","enabled":true}"#,
+        r#"{"id":"vk_1","name":"n","allowed_models":["*"],"allowed_tools":["t1"],"allowed_pools":null,"state":"active","enabled":true,"etag":"e1","origin":"api"}"#,
     )
-    .expect("null allowed_pools must decode");
+    .expect("dynamic allowed_* plane grants must decode");
     assert_eq!(
-        k.allowed_pools, None,
-        "null must mean all-pools (None), not []"
+        k.grants.get("allowed_models"),
+        Some(&Some(vec!["*".to_string()]))
     );
+    assert_eq!(
+        k.grants.get("allowed_tools"),
+        Some(&Some(vec!["t1".to_string()]))
+    );
+    assert_eq!(k.grants.get("allowed_pools"), Some(&None));
+    assert!(k.grants.get("etag").is_none());
 }
 
 #[test]
-fn key_view_allowed_pools_empty_is_no_pools() {
+fn key_view_empty_plane_grant_stays_empty_vec() {
     let k: KeyView =
-        serde_json::from_str(r#"{"id":"vk_1","name":"n","allowed_pools":[]}"#).unwrap();
+        serde_json::from_str(r#"{"id":"vk_1","name":"n","allowed_models":[]}"#).unwrap();
     assert_eq!(
-        k.allowed_pools,
-        Some(Vec::new()),
-        "explicit [] must stay a distinct empty list (NO pools), never collapse to None"
+        k.grants.get("allowed_models"),
+        Some(&Some(Vec::new())),
+        "explicit [] must stay an empty list"
     );
 }
 
@@ -49,7 +53,7 @@ fn create_key_req_omits_none_fields_and_never_sends_legacy_budget() {
     // body and fails if a 1.4.x budget/rpm/tpm field is ever reintroduced onto the struct.
     let req = CreateKeyReq {
         name: "svc",
-        allowed_pools: None,
+        grants: Default::default(),
         group: None,
         parent: None,
         expires_in: None,
@@ -80,11 +84,12 @@ fn create_key_req_omits_none_fields_and_never_sends_legacy_budget() {
 }
 
 #[test]
-fn create_key_req_empty_allowed_pools_serializes_as_empty_array() {
-    // The --no-pools path sets Some(&[]); it must reach the wire as `[]`, not be dropped.
+fn create_key_req_empty_plane_grant_serializes_as_empty_array() {
     let req = CreateKeyReq {
         name: "svc",
-        allowed_pools: Some(&[]),
+        grants: [("allowed_models".to_string(), vec![])]
+            .into_iter()
+            .collect(),
         group: None,
         parent: None,
         expires_in: None,
@@ -93,7 +98,7 @@ fn create_key_req_empty_allowed_pools_serializes_as_empty_array() {
         issue: vec![],
     };
     let v: serde_json::Value = serde_json::to_value(&req).unwrap();
-    assert_eq!(v["allowed_pools"], serde_json::json!([]));
+    assert_eq!(v["allowed_models"], serde_json::json!([]));
 }
 
 #[test]
@@ -292,7 +297,7 @@ fn info_view_decodes_v1_6_0_without_topology() {
 fn create_key_req_and_view_support_v1_6_0_issued_credentials() {
     let req = CreateKeyReq {
         name: "svc",
-        allowed_pools: None,
+        grants: Default::default(),
         group: None,
         parent: None,
         expires_in: None,

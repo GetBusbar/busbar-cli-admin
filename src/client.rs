@@ -676,6 +676,7 @@ impl Client {
     pub fn plane_grant_fields(&self) -> Result<Vec<String>> {
         let mut fields = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::BTreeSet::new();
         let mut pages = 0usize;
         loop {
             anyhow::ensure!(pages < 100, "GET /kinds pagination exceeded 100 pages");
@@ -697,7 +698,13 @@ impl Client {
                 }
             }
             match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
+                Some(next) if !next.is_empty() => {
+                    anyhow::ensure!(
+                        seen_cursors.insert(next.clone()),
+                        "GET /kinds pagination repeated cursor `{next}`"
+                    );
+                    cursor = Some(next);
+                }
                 _ => break,
             }
         }

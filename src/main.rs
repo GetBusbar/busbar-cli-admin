@@ -1719,7 +1719,7 @@ fn cmd_plugins_inspect(
     human_println!(
         "  settings schema: {}",
         if preview.schema.is_some() {
-            "present"
+            "present (pass --json to print the full schema)"
         } else {
             "(none)"
         }

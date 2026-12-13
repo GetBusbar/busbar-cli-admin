@@ -15,7 +15,7 @@ CORE_TAG=${2:-v$pin}
 [ "$(jq -er .info.version openapi.json)" = "$pin" ] || {
   echo "openapi.json and .busbar-core disagree" >&2; exit 1;
 }
-ALLOWED_SIGNERS=${BUSBAR_ALLOWED_SIGNERS:-$ROOT/release/allowed_signers}
+ALLOWED_SIGNERS="$ROOT/release/allowed_signers"
 [ -f "$ALLOWED_SIGNERS" ] && [ -s "$ALLOWED_SIGNERS" ] || {
   echo "authorized signers file is missing or empty: $ALLOWED_SIGNERS" >&2; exit 1;
 }

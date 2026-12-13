@@ -118,7 +118,7 @@ busbar-admin hooks list
 ```sh
 busbar-admin plugins list --type store    # auth | hooks | secret | store | export | plane | transport (default: store)
 busbar-admin plugins install ./my-store-plugin.tar.gz
-busbar-admin plugins inspect ./my-store-plugin.tar.gz   # preview WITHOUT installing
+busbar-admin plugins inspect ./my-store-plugin.tar.gz   # preview WITHOUT installing (add --json for full settings schema)
 busbar-admin plugins reload               # re-scan the plugins directory
 ```
 
@@ -127,9 +127,10 @@ signature against its running trust posture (the client is never trusted).
 
 `plugins inspect` (added in busbar 1.5.2) is a **stateless** preview: the gateway verifies
 the tarball's signature and parses its manifest **without installing anything**, reporting
-the plugin's name/version/kind, trust verdict, restart-scoping default, and its settings
-schema. An untrusted or rejected candidate is reported (never refused), so you can vet an
-artifact before committing to `plugins install`.
+the plugin's name/version/kind, trust verdict, restart-scoping default, and whether a
+settings schema is present (pass `--json` to emit the full settings schema verbatim). An
+untrusted or rejected candidate is reported (never refused), so you can vet an artifact
+before committing to `plugins install`.
 
 ### `config` — running config
 

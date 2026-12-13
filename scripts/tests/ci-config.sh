@@ -71,4 +71,29 @@ done
 printf 'job:\n  tags: [\n    "linux${BUSBAR_POOL_SUFFIX}", # protected\n    "native-protected"\n  ]\n' > "$tmp_ci/good.yml"
 bash "$ROOT/scripts/ci/check-pool-tags.sh" "$tmp_ci/good.yml" || refuse "check-pool-tags.sh rejected valid multiline protected tag fixture"
 
+# Protected-ref include must cover EVERY job whose effective tags interpolate BUSBAR_POOL_SUFFIX
+# so protected refs never fall back to shared runners if the group variable is missing.
+GUARD="$ROOT/.gitlab/ci/protected-unix-guard.yml"
+[ -f "$GUARD" ] || refuse "missing .gitlab/ci/protected-unix-guard.yml"
+grep -Fq -- 'local: .gitlab/ci/protected-unix-guard.yml' "$CI" || refuse ".gitlab-ci.yml does not include .gitlab/ci/protected-unix-guard.yml"
+grep -Fq -- '$CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE != "merge_request_event"' "$CI" || refuse "protected-unix-guard.yml include rule missing protected non-MR condition"
+ruby -rpsych -e '
+  ci_doc = Psych.safe_load(File.read(ARGV[0]))
+  guard_doc = Psych.safe_load(File.read(ARGV[1]))
+  reserved = %w[include workflow stages default variables cache services image before_script after_script pages]
+  default_tags = Array(ci_doc.dig("default", "tags")).map(&:to_s)
+  missing = []
+  ci_doc.each do |name, cfg|
+    next if reserved.include?(name) || name.start_with?(".") || !cfg.is_a?(Hash)
+    tags = cfg.key?("tags") ? Array(cfg["tags"]).map(&:to_s) : default_tags
+    next unless tags.any? { |t| t.include?("BUSBAR_POOL_SUFFIX") }
+    val = guard_doc.is_a?(Hash) ? guard_doc.dig(name, "variables", "BUSBAR_POOL_SUFFIX") : nil
+    missing << name unless val == "-protected"
+  end
+  unless missing.empty?
+    warn "FAIL: .gitlab/ci/protected-unix-guard.yml missing BUSBAR_POOL_SUFFIX: \"-protected\" for job(s): #{missing.join(", ")}"
+    exit 1
+  end
+' "$CI" "$GUARD" || fail=1
+
 exit "$fail"

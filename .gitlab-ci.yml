@@ -68,6 +68,7 @@ rust-fips-check:
       - .cargo-home/git/db/
   before_script:
     - . scripts/ci/rust-setup.sh
+    - . scripts/ci/go-setup.sh
   stage: check
   script:
     - rustc --version

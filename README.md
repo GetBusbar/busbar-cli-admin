@@ -190,8 +190,9 @@ and report its location, or its original directory identity if that directory mo
 writes can leave it incomplete, so verify it before using the credential.
 
 Responses and config inputs are limited to 32 MiB, plugin tarballs to 128 MiB,
-PEM inputs to 1 MiB each, and token files to 64 KiB. Endpoints must be HTTP(S)
-without userinfo, query strings or fragments. Tokens cannot contain control characters.
+PEM inputs to 1 MiB each, and token files to 64 KiB. Endpoints must be HTTPS — or cleartext
+HTTP on loopback addresses only (`localhost`, `127.0.0.0/8`, `::1`) — without userinfo, query
+strings or fragments. Tokens cannot contain control characters.
 Human output escapes terminal controls; JSON preserves values through JSON escaping.
 Application-owned credential and private-key buffers are wiped when released; HTTP
 and TLS library internals manage their own copies.

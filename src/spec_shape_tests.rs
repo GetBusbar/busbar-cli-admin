@@ -150,6 +150,18 @@ fn inspect_view_tolerates_null_kind_and_absent_version() {
 }
 
 #[test]
+fn inspect_view_accepts_schema_property_named_like_serde_json_number_marker() {
+    let raw = r#"{"name":"p","trust":{"signature_present":true,"key_fingerprint":"SHA256:x","verdict":"trusted","keys_doc_version":1},"source":"manifest","schema":{"type":"object","properties":{"$serde_json::private::Number":{"type":"string"}}},"schema_error":null}"#;
+    let v: InspectView = serde_json::from_str(raw)
+        .expect("valid JSON Schema property named $serde_json::private::Number must decode");
+    let schema = v.schema.expect("schema present");
+    assert_eq!(
+        schema["properties"]["$serde_json::private::Number"]["type"],
+        "string"
+    );
+}
+
+#[test]
 fn info_view_preserves_process_identity_and_reads_older_servers() {
     let base = serde_json::json!({
         "version": "1.6.0", "build": {},

@@ -268,10 +268,7 @@ fn pre_encoded_json_body_matches_the_json_builder_request() {
         String::from_utf8(request).unwrap().to_ascii_lowercase()
     });
     let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
-    let value: serde_json::Value = serde_json::from_str(r#"{ "a" : [1, 2.50] }"#).unwrap();
-    let view = client
-        .config_apply(serde_json::to_vec(&value).unwrap())
-        .unwrap();
+    let view = client.config_apply(b"{\"a\":[1,2.50]}".to_vec()).unwrap();
     assert!(view.applied);
     assert_eq!(view.config_version, 3);
     let request = worker.join().unwrap();

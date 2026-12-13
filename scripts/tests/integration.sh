@@ -59,20 +59,21 @@ case "$1 ${2:-}" in
     case "$3" in
       throwaway) echo '{"id":"key2"}' ;;
       audit-only)
-        if [ "$CALLER_CASE" = no-pools-null ]; then echo '{"id":"audit","allowed_models":null}';
-        else echo '{"id":"audit","allowed_models":[]}'; fi ;;
+        if [ "$CALLER_CASE" = no-pools-null ]; then echo '{"id":"audit","allowed_models":null,"allowed_tools":[]}';
+        else echo '{"id":"audit","allowed_models":[],"allowed_tools":[]}'; fi ;;
       *) [ "$CALLER_CASE" != no-token ] || { echo '{"id":"key1"}'; exit 0; }
         printf '{"id":"key'\''1","token":"fixture-original-credential"}\n' ;;
     esac ;;
   'keys get')
     if [ "${3:-}" = audit ]; then
-      if [ "$CALLER_CASE" = get-lost-grants ]; then echo '{"id":"audit","state":"active"}';
-      else echo '{"id":"audit","state":"active","allowed_models":[]}'; fi
+      # Drop only one of two explicit grant fields to prove partial loss is caught.
+      if [ "$CALLER_CASE" = get-lost-grants ]; then echo '{"id":"audit","state":"active","allowed_models":[]}';
+      else echo '{"id":"audit","state":"active","allowed_models":[],"allowed_tools":[]}'; fi
     elif [ -f "$CALLER_STATE.revoked" ]; then echo '{"state":"revoked"}';
     else echo '{"state":"active"}'; fi ;;
   'keys list')
-    audit_item='{"id":"audit","allowed_models":[]}'
-    [ "$CALLER_CASE" != list-lost-grants ] || audit_item='{"id":"audit"}'
+    audit_item='{"id":"audit","allowed_models":[],"allowed_tools":[]}'
+    [ "$CALLER_CASE" != list-lost-grants ] || audit_item='{"id":"audit","allowed_models":[]}'
     if [ "$CALLER_CASE" = delete-still-listed ]; then
       printf '{"items":[{"id":"key'\''1"},%s,{"id":"key2"}]}\n' "$audit_item"
     else

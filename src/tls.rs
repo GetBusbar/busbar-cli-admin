@@ -12,6 +12,17 @@
 //! reqwest is built with no provider of its own (`rustls-tls-native-roots-no-provider`): it builds
 //! every TLS config from the process provider, which [`install`] makes this one.
 
+#[cfg(all(feature = "fips", feature = "non-fips"))]
+compile_error!(
+    "features `fips` and `non-fips` are mutually exclusive: build FIPS with `--no-default-features --features fips` so non-FIPS `aws-lc-sys` is not compiled alongside AWS-LC FIPS"
+);
+
+#[cfg(not(any(feature = "fips", feature = "non-fips")))]
+compile_error!(
+    "enable exactly one TLS crypto backend feature: default `non-fips`, or `--no-default-features --features fips`"
+);
+
+#[cfg(any(feature = "fips", feature = "non-fips"))]
 use rustls::crypto::aws_lc_rs::kx_group;
 use rustls::crypto::{
     ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
@@ -24,7 +35,7 @@ use rustls::{NamedGroup, PeerMisbehaved, ProtocolVersion};
 /// X25519MLKEM768 first is the most compatible hybrid: almost every PQ-capable server takes its key
 /// share with no HelloRetryRequest. rustls also sends a plain X25519 share alongside it (the
 /// hybrid's component share), so a classical X25519 server needs no extra round trip either.
-#[cfg(not(feature = "fips"))]
+#[cfg(all(feature = "non-fips", not(feature = "fips")))]
 #[must_use]
 pub(crate) fn provider() -> CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
@@ -43,7 +54,7 @@ pub(crate) fn provider() -> CryptoProvider {
 /// The rustls provider: AWS-LC FIPS with approved suites and groups only (no ChaCha20, no plain
 /// X25519), SecP256r1MLKEM768 first. Its first key share is approved through its ECDH P-256 element
 /// (SP 800-56C rev2 section 2: the first element of a hybrid secret controls approval).
-#[cfg(feature = "fips")]
+#[cfg(all(feature = "fips", not(feature = "non-fips")))]
 #[must_use]
 pub(crate) fn provider() -> CryptoProvider {
     let mut provider = rustls::crypto::default_fips_provider();
@@ -214,14 +225,14 @@ impl ActiveKeyExchange for EcdhMlKemExchange {
 
 /// Ephemeral ECDH on secp521r1 over AWS-LC (rustls's aws-lc-rs provider has P-256 and P-384 only),
 /// as Engine's software backend offers it. Not in the `fips` order (owner ruling, 4 Dec 2026).
-#[cfg(not(feature = "fips"))]
+#[cfg(all(feature = "non-fips", not(feature = "fips")))]
 static SECP521R1: &dyn SupportedKxGroup = &P521;
 
-#[cfg(not(feature = "fips"))]
+#[cfg(all(feature = "non-fips", not(feature = "fips")))]
 #[derive(Debug)]
 struct P521;
 
-#[cfg(not(feature = "fips"))]
+#[cfg(all(feature = "non-fips", not(feature = "fips")))]
 impl SupportedKxGroup for P521 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
         use aws_lc_rs::agreement::{EphemeralPrivateKey, ECDH_P521};
@@ -245,13 +256,13 @@ impl SupportedKxGroup for P521 {
     }
 }
 
-#[cfg(not(feature = "fips"))]
+#[cfg(all(feature = "non-fips", not(feature = "fips")))]
 struct P521Exchange {
     priv_key: aws_lc_rs::agreement::EphemeralPrivateKey,
     pub_key: Vec<u8>,
 }
 
-#[cfg(not(feature = "fips"))]
+#[cfg(all(feature = "non-fips", not(feature = "fips")))]
 impl ActiveKeyExchange for P521Exchange {
     fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, rustls::Error> {
         use aws_lc_rs::agreement::{agree_ephemeral, UnparsedPublicKey, ECDH_P521};
@@ -287,7 +298,7 @@ mod tests {
             .collect()
     }
 
-    #[cfg(not(feature = "fips"))]
+    #[cfg(all(feature = "non-fips", not(feature = "fips")))]
     #[test]
     fn the_default_order_is_engines_hybrids_first() {
         assert_eq!(
@@ -296,7 +307,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "fips")]
+    #[cfg(all(feature = "fips", not(feature = "non-fips")))]
     #[test]
     fn the_fips_order_is_engines_and_wholly_approved() {
         let provider = provider();
@@ -345,7 +356,7 @@ mod tests {
         assert!(client.complete(&[0x04; 97]).is_err());
     }
 
-    #[cfg(not(feature = "fips"))]
+    #[cfg(all(feature = "non-fips", not(feature = "fips")))]
     #[test]
     fn p521_agrees_and_refuses_a_compressed_point() {
         let (ours, theirs) = agree(SECP521R1);

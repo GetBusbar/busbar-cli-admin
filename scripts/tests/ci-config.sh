@@ -31,29 +31,54 @@ grep -E '^  retry:' "$CI" | grep -q 'stuck_or_timeout_failure' && refuse "defaul
 grep -q '"qa"' "$CI" && grep -q '"main"' "$CI" || refuse "no pipeline for pushes to qa/main"
 grep -q 'CI_COMMIT_TAG' "$CI" || refuse "no pipeline for tags"
 
-# Owner directive #50: CI runs only when expected. Verify workflow.rules structurally so both
-# condition AND action (`when: never`) are asserted together on parsed YAML.
+# Owner directive #50: CI runs only when expected. Verify workflow.rules structurally so condition,
+# action (`when: never`), AND GitLab first-match evaluation order are all asserted on parsed YAML.
 ruby -rpsych -e '
+  check_workflow = lambda do |doc|
+    rules = Array(doc.dig("workflow", "rules"))
+    tag_never_idx = rules.index do |r|
+      r.is_a?(Hash) &&
+        r["if"] == "$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v[0-9]/" &&
+        r["when"] == "never"
+    end
+    branch_never_idx = rules.index do |r|
+      r.is_a?(Hash) &&
+        r["if"] == "$CI_PIPELINE_SOURCE == \"push\" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\\/.+)$/" &&
+        r["when"] == "never"
+    end
+    train_accept_idx = rules.index do |r|
+      r.is_a?(Hash) &&
+        r["if"] == "$CI_COMMIT_BRANCH =~ /^train\\/.+$/" &&
+        r["when"] != "never"
+    end
+    return "workflow.rules lacks never-guard (if + when: never) for non-release tags" unless tag_never_idx
+    return "workflow.rules lacks never-guard (if + when: never) for non-protected branch pushes" unless branch_never_idx
+    return "workflow.rules lacks acceptance rule for train/* merge-train branches" unless train_accept_idx
+    rules.each_with_index do |r, idx|
+      next unless r.is_a?(Hash) && r["when"] != "never"
+      cond = r["if"].to_s
+      if cond.include?("CI_COMMIT_TAG") && idx < tag_never_idx
+        return "tag acceptance rule at index #{idx} precedes non-release tag never-guard at index #{tag_never_idx}"
+      end
+      if cond.include?("CI_COMMIT_BRANCH") && idx < branch_never_idx
+        return "branch acceptance rule at index #{idx} precedes branch-push never-guard at index #{branch_never_idx}"
+      end
+    end
+    nil
+  end
+
   doc = Psych.safe_load(File.read(ARGV[0]))
-  rules = Array(doc.dig("workflow", "rules"))
-  has_tag_never = rules.any? do |r|
-    r.is_a?(Hash) &&
-      r["if"] == "$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v[0-9]/" &&
-      r["when"] == "never"
+  if (err = check_workflow.call(doc))
+    abort "FAIL: #{err}"
   end
-  has_branch_never = rules.any? do |r|
-    r.is_a?(Hash) &&
-      r["if"] == "$CI_PIPELINE_SOURCE == \"push\" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\\/.+)$/" &&
-      r["when"] == "never"
-  end
-  has_train_accept = rules.any? do |r|
-    r.is_a?(Hash) &&
-      r["if"] == "$CI_COMMIT_BRANCH =~ /^train\\/.+$/" &&
-      r["when"] != "never"
-  end
-  abort "FAIL: workflow.rules lacks never-guard (if + when: never) for non-release tags" unless has_tag_never
-  abort "FAIL: workflow.rules lacks never-guard (if + when: never) for non-protected branch pushes" unless has_branch_never
-  abort "FAIL: workflow.rules lacks acceptance rule for train/* merge-train branches" unless has_train_accept
+
+  # Negative control: moving the unconditional $CI_COMMIT_TAG acceptance rule before the
+  # non-release tag never-guard must be rejected.
+  reordered = Psych.safe_load(File.read(ARGV[0]))
+  rlist = reordered["workflow"]["rules"]
+  tag_accept = rlist.delete_at(rlist.index { |r| r["if"] == "$CI_COMMIT_TAG" })
+  rlist.unshift(tag_accept)
+  abort "FAIL: workflow rule-order guard failed to reject reordered tag acceptance rule" unless check_workflow.call(reordered)
 ' "$CI" || fail=1
 
 # FIPS positive gate: CI must compile and test the real FIPS-only feature set.
@@ -94,6 +119,7 @@ bash "$ROOT/scripts/ci/check-pool-tags.sh" "$tmp_ci/good.yml" || refuse "check-p
 # so protected refs never fall back to shared runners if the group variable is missing.
 GUARD="$ROOT/.gitlab/ci/protected-unix-guard.yml"
 [ -f "$GUARD" ] || refuse "missing .gitlab/ci/protected-unix-guard.yml"
+bash "$ROOT/scripts/ci/check-pool-tags.sh" "$GUARD" || refuse "check-pool-tags.sh rejected .gitlab/ci/protected-unix-guard.yml"
 grep -Fq -- 'local: .gitlab/ci/protected-unix-guard.yml' "$CI" || refuse ".gitlab-ci.yml does not include .gitlab/ci/protected-unix-guard.yml"
 grep -Fq -- '$CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE != "merge_request_event"' "$CI" || refuse "protected-unix-guard.yml include rule missing protected non-MR condition"
 ruby -rpsych -e '

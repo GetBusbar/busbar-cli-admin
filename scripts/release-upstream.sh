@@ -2,6 +2,8 @@
 # Refresh and qualify the exact upstream release before any commit, push or tag.
 set -euo pipefail
 unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
+# Never honor local refs/replace/* substitutions when authenticating tags or verifying clean trees.
+export GIT_NO_REPLACE_OBJECTS=1
 CORE_TAG=${1:?core release tag}
 CORE=${2:?path to the paired core checkout}
 [[ "$CORE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {

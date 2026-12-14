@@ -159,6 +159,30 @@ if grep -q ': build ' "$WORK/calls" || grep -qx integration "$WORK/calls"; then
 fi
 cp "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json" "$WORK/client/openapi.json"
 
+# 10. Local Git replacement ref (`refs/replace/*`) substituting the signed tag commit with a
+# tampered tree whose worktree matches the replacement must be ignored (GIT_NO_REPLACE_OBJECTS=1)
+# and refused as dirty before any cargo call.
+real_core_commit=$(git -C "$WORK/core" rev-parse HEAD)
+git -C "$WORK/core" checkout -q --detach HEAD
+printf 'substituted-backdoor\n' > "$WORK/core/backdoor.txt"
+git -C "$WORK/core" add backdoor.txt
+git -C "$WORK/core" commit -qm "replacement commit"
+fake_core_commit=$(git -C "$WORK/core" rev-parse HEAD)
+git -C "$WORK/core" checkout -q "$real_core_commit"
+git -C "$WORK/core" replace "$real_core_commit" "$fake_core_commit"
+git -C "$WORK/core" checkout -q --force "$real_core_commit"
+# Sanity: without GIT_NO_REPLACE_OBJECTS, the worktree looks clean while carrying backdoor.txt.
+[ -f "$WORK/core/backdoor.txt" ]
+git -C "$WORK/core" diff --quiet
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+  echo "qualify-release validated a git-replace substituted paired core tree" >&2; exit 1
+fi
+[ ! -s "$WORK/calls" ]
+git -C "$WORK/core" replace -d "$real_core_commit"
+rm -f "$WORK/core/backdoor.txt"
+git -C "$WORK/core" reset -q --hard "$real_core_commit"
+
 for layout in root dist; do
   if [ "$layout" = dist ]; then
     mkdir -p "$WORK/core/dist/default"

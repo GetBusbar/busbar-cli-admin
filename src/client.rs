@@ -716,6 +716,7 @@ impl Client {
     /// (`allowed_<root term>`), paginating across all pages.
     pub fn plane_grant_fields(&self) -> Result<Vec<String>> {
         const MAX_PLANE_GRANT_FIELDS: usize = 4096;
+        const MAX_CURSOR_BYTES: usize = 4096;
         let mut fields = Vec::new();
         let mut seen_fields = std::collections::BTreeSet::new();
         let mut cursor: Option<String> = None;
@@ -746,6 +747,10 @@ impl Client {
             }
             match page.next_cursor {
                 Some(next) if !next.is_empty() => {
+                    anyhow::ensure!(
+                        next.len() <= MAX_CURSOR_BYTES,
+                        "GET /kinds pagination cursor exceeded {MAX_CURSOR_BYTES} bytes"
+                    );
                     anyhow::ensure!(
                         seen_cursors.insert(next.clone()),
                         "GET /kinds pagination repeated cursor `{next}`"

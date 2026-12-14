@@ -3,6 +3,8 @@
 # creates a tag or a draft release. Run from the busbar-admin checkout with the exact core sibling.
 set -euo pipefail
 unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
+# Never honor local refs/replace/* substitutions when authenticating tags or verifying clean trees.
+export GIT_NO_REPLACE_OBJECTS=1
 CORE=${1:?path to the paired busbar checkout}
 CORE=$(cd "$CORE" && pwd -P)
 ROOT=$(pwd -P)

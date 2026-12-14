@@ -141,20 +141,15 @@ done
 for v in $(env | awk -F= '$1 ~ /^(CARGO|CARGO_.*|RUSTC|RUSTC_.*|RUSTDOC|RUSTDOC_.*|RUSTFLAGS|RUSTDOCFLAGS|RUSTUP_TOOLCHAIN)$/ {print $1}'); do
   [ "$v" = CARGO_HOME ] || unset "$v"
 done
-orig_cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 isolated_work=$(mktemp -d)
 trap 'rm -rf "$isolated_work"' EXIT
 isolated_cargo_home="$isolated_work/cargo-home"
 isolated_admin_target="$isolated_work/target-admin"
 isolated_core_target="$isolated_work/target-core"
-# Share only the read-only index/cache archives and git object db, never mutable unpacked
-# `registry/src` or `git/checkouts` trees, so Cargo always unpacks checksum-verified sources.
-mkdir -p "$isolated_cargo_home/registry" "$isolated_cargo_home/git" "$isolated_admin_target" "$isolated_core_target"
-for sub in index cache; do
-  [ -d "$orig_cargo_home/registry/$sub" ] && ln -s "$orig_cargo_home/registry/$sub" "$isolated_cargo_home/registry/$sub"
-done
-[ -d "$orig_cargo_home/git/db" ] && ln -s "$orig_cargo_home/git/db" "$isolated_cargo_home/git/db"
-[ -e "$orig_cargo_home/bin" ] && ln -s "$orig_cargo_home/bin" "$isolated_cargo_home/bin"
+# Use a completely fresh, unshared CARGO_HOME (no symlinked registry/cache, registry/src, or
+# git/db from the invoking user's home) so Cargo fetches and SHA-256 verifies every dependency
+# archive directly against Cargo.lock rather than trusting pre-existing cached archives.
+mkdir -p "$isolated_cargo_home" "$isolated_admin_target" "$isolated_core_target"
 export CARGO_HOME="$isolated_cargo_home"
 export CARGO_TARGET_DIR="$isolated_admin_target"
 

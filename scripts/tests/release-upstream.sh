@@ -8,6 +8,7 @@ trap 'rm -rf "$WORK"' EXIT
 export REAL_CARGO
 REAL_CARGO=$(command -v cargo)
 export TEST_CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+export TEST_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RELEASE_CALLS="$WORK/calls"
 export RELEASE_CORE
 mkdir -p "$WORK/bin" "$WORK/client/release" "$WORK/core/crates/busbar-core-admin/src/v1/json"
@@ -85,7 +86,7 @@ set -euo pipefail
 printf 'cargo %s\n' "$*" >> "$RELEASE_CALLS"
 case "$*" in
   'update --workspace --offline') exec "$REAL_CARGO" "$@" ;;
-  'test --locked spec_contract -- --nocapture') CARGO_TARGET_DIR="$TEST_CARGO_TARGET_DIR" exec "$REAL_CARGO" "$@" ;;
+  'test --locked spec_contract -- --nocapture') CARGO_HOME="$TEST_CARGO_HOME" CARGO_TARGET_DIR="$TEST_CARGO_TARGET_DIR" exec "$REAL_CARGO" "$@" ;;
   'build --release --locked --bin '* )
     [ "$RELEASE_CASE" = integration-refusal ] || exit 28
     printf '{"reason":"compiler-artifact","fresh":false,"target":{"name":"%s","kind":["bin"]},"executable":"/fixture/%s"}\n' "$5" "$5"

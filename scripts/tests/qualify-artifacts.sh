@@ -36,6 +36,8 @@ printf '%s: %s\n' "$PWD" "$*" >> "$ARTIFACT_WORK/calls"
 [ -z "${RUSTC:-}" ] || { echo "inherited RUSTC leaked into cargo: $RUSTC" >&2; exit 9; }
 [ -z "${RUSTUP_TOOLCHAIN:-}" ] || { echo "inherited RUSTUP_TOOLCHAIN leaked into cargo" >&2; exit 9; }
 [ -n "${CARGO_TARGET_DIR:-}" ] || { echo "missing isolated CARGO_TARGET_DIR" >&2; exit 9; }
+[ -n "${CARGO_HOME:-}" ] && [ ! -e "$CARGO_HOME/registry/cache" ] && [ ! -e "$CARGO_HOME/git/db" ] \
+  || { echo "CARGO_HOME reused unverified host cache: $CARGO_HOME" >&2; exit 9; }
 case "$CARGO_TARGET_DIR" in
   "$ARTIFACT_WORK/client"*|"$ARTIFACT_WORK/core"*) echo "unisolated CARGO_TARGET_DIR: $CARGO_TARGET_DIR" >&2; exit 9 ;;
 esac

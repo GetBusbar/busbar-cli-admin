@@ -1231,15 +1231,20 @@ pub struct TopologyInfo {
 /// Maximum byte length of a plane grant field name (`allowed_<root term>`).
 const MAX_PLANE_GRANT_FIELD_BYTES: usize = 128;
 
+/// True iff `field` matches the Busbar 1.6.0 plane grant field syntax (`^allowed_[a-z][a-z0-9_]*$`),
+/// without applying the client-side length bound.
+fn matches_plane_grant_syntax(field: &str) -> bool {
+    field.strip_prefix("allowed_").is_some_and(|rest| {
+        let mut chars = rest.chars();
+        chars.next().is_some_and(|c| c.is_ascii_lowercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    })
+}
+
 /// True iff `field` matches the bounded Busbar 1.6.0 plane grant field grammar
 /// (`^allowed_[a-z][a-z0-9_]*$`, at most 128 bytes).
 pub fn is_plane_grant_field(field: &str) -> bool {
-    field.len() <= MAX_PLANE_GRANT_FIELD_BYTES
-        && field.strip_prefix("allowed_").is_some_and(|rest| {
-            let mut chars = rest.chars();
-            chars.next().is_some_and(|c| c.is_ascii_lowercase())
-                && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        })
+    field.len() <= MAX_PLANE_GRANT_FIELD_BYTES && matches_plane_grant_syntax(field)
 }
 
 /// Plane grant map (`allowed_<root term>` -> `Option<Vec<String>>`) captured via `#[serde(flatten)]`
@@ -1303,6 +1308,10 @@ impl<'de> Deserialize<'de> for PlaneGrants {
                     if is_plane_grant_field(&key) {
                         let value = map.next_value::<Option<Vec<String>>>()?;
                         grants.insert(key, value);
+                    } else if matches_plane_grant_syntax(&key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "plane grant field exceeds {MAX_PLANE_GRANT_FIELD_BYTES} bytes (refusing to drop grant silently)"
+                        )));
                     } else {
                         let _ = map.next_value::<serde::de::IgnoredAny>()?;
                     }

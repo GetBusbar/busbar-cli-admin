@@ -963,7 +963,7 @@ fn cmd_keys_create(
     let summary_out = if shared_stdout {
         None
     } else {
-        Some(BoundedStdout::prepare()?)
+        Some(BoundedStdout::prepare(sink.is_none())?)
     };
     let mut discard = std::io::sink();
     let mut warning_buf = Vec::new();
@@ -2000,11 +2000,12 @@ struct BoundedStdout {
 }
 
 impl BoundedStdout {
-    fn prepare() -> Result<Self> {
+    fn prepare(stdout_holds_secret: bool) -> Result<Self> {
         #[cfg(unix)]
         {
             use nix::fcntl::{fcntl, FcntlArg, OFlag};
             use std::os::fd::{AsFd as _, AsRawFd as _};
+            use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
             let stdout = std::io::stdout();
             let owned = stdout
                 .as_fd()
@@ -2020,7 +2021,22 @@ impl BoundedStdout {
                 "stdout descriptor is not writable"
             );
             let file = std::fs::File::from(owned);
-            let non_regular = if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            let meta = file.metadata().ok();
+            if stdout_holds_secret {
+                if let (Some(m), Ok(null_meta)) = (&meta, std::fs::metadata("/dev/null")) {
+                    let is_dev_null = (m.dev() == null_meta.dev() && m.ino() == null_meta.ino())
+                        || (m.file_type().is_char_device()
+                            && null_meta.file_type().is_char_device()
+                            && m.rdev() == null_meta.rdev());
+                    anyhow::ensure!(
+                        !is_dev_null,
+                        "stdout points to /dev/null (or was closed at startup); refusing to \
+                         discard once-shown credential (pass --output-secret-to or redirect stdout \
+                         to a real sink)"
+                    );
+                }
+            }
+            let non_regular = if meta.is_some_and(|m| m.is_file()) {
                 None
             } else {
                 Some(file)
@@ -2029,6 +2045,7 @@ impl BoundedStdout {
         }
         #[cfg(not(unix))]
         {
+            let _ = stdout_holds_secret;
             Ok(Self {})
         }
     }
@@ -2299,7 +2316,7 @@ fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -
     let summary_out = if shared_stdout {
         None
     } else {
-        Some(BoundedStdout::prepare()?)
+        Some(BoundedStdout::prepare(sink.is_none())?)
     };
     let rotated = c.rotate_key(id)?;
     match summary_out {

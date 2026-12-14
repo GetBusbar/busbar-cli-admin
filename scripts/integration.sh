@@ -203,7 +203,7 @@ discover_plane_grant_fields() {
       url="${url}&cursor=${encoded}"
     fi
     if ! printf 'header = "x-admin-token: %s"\n' "$BUSBAR_ADMIN_TOKEN" |
-         curl -fsS --connect-timeout 10 --max-time 30 --config - "$url" > "$WORK/kinds-plane.json"; then
+         curl -fsS --noproxy '*' --connect-timeout 10 --max-time 30 --config - "$url" > "$WORK/kinds-plane.json"; then
       rm -f "$WORK/kinds-plane.json" "$seen_file" "$fields_file"
       fail "failed to discover plane grant fields from GET /api/v1/admin/kinds?category=plane"
     fi

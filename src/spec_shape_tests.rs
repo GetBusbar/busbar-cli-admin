@@ -1,9 +1,9 @@
 // These lock wire SEMANTICS that a field-name comparison cannot express. `spec_contract_tests`
-// above proves the field NAMES match the spec; these prove the meanings do — that a null
-// `allowed_pools` is all-pools rather than none, that the once-shown credential is the signed
-// `token` and not the 1.4.x `secret`, that an all-defaults `CreateKeyReq` serializes to exactly
-// `{name}` against a server that rejects unknown fields. A rebase reintroducing a 1.4.x field,
-// or flipping `allowed_pools` back to a non-Option Vec, compiles clean and ships without these.
+// above proves the field NAMES match the spec; these prove the meanings do — that in Busbar 1.6.0
+// dynamic `allowed_*` plane grants preserve explicit empty `[]` vs absent/null (both granting
+// nothing), that the once-shown credential is the signed `token` and not the 1.4.x `secret`, and
+// that an all-defaults `CreateKeyReq` serializes to exactly `{name}` against a server that rejects
+// unknown fields. A rebase reintroducing a 1.4.x field compiles clean and ships without these.
 use super::*;
 
 #[test]

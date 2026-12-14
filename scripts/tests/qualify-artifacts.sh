@@ -146,6 +146,19 @@ grep -q 'missing release tag v1.6.0' "$WORK/output"
 [ ! -s "$WORK/calls" ]
 git -C "$WORK/core" -c user.signingkey="$WORK/k1" tag -s -m "release: v1.6.0" v1.6.0 HEAD
 
+# 9. Downloaded/client openapi.json matches .info.version (1.6.0) yet differs in content from the
+# SSH-signed paired core OpenAPI document -> must be refused before cargo build or integration.
+printf '{"info":{"version":"1.6.0"},"tampered":true}\n' > "$WORK/client/openapi.json"
+: > "$WORK/calls"
+if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+  echo "qualify-release accepted openapi.json diverging from authenticated paired core spec" >&2; exit 1
+fi
+grep -q 'differs from the authenticated paired core OpenAPI document' "$WORK/output"
+if grep -q ': build ' "$WORK/calls" || grep -qx integration "$WORK/calls"; then
+  echo "divergent openapi.json reached build or integration" >&2; exit 1
+fi
+cp "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json" "$WORK/client/openapi.json"
+
 for layout in root dist; do
   if [ "$layout" = dist ]; then
     mkdir -p "$WORK/core/dist/default"

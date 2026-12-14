@@ -93,7 +93,7 @@ fn key_readback_renders_absent_and_null_grants_as_none_never_all() {
     write_key_view(&wildcard, false, &mut out).unwrap();
     let rendered = String::from_utf8(out).unwrap();
     assert!(rendered.contains("allowed_models: * (all)"), "{rendered}");
-    assert_eq!(grants_summary(&wildcard.grants).to_string(), "*");
+    assert_eq!(grants_summary(&wildcard.grants).to_string(), "models:*");
 }
 
 // ── credential output (CREDENTIAL-LOCKDOWN H11) ──────────────────────────────────────────
@@ -631,7 +631,7 @@ fn borrowed_cells_render_exactly_as_the_strings_they_replace() {
     for p in &pools {
         let mut grants = PlaneGrants::default();
         if let Some(items) = p {
-            grants.insert("allowed_models".into(), Some(items.clone()));
+            grants.insert("allowed_pools".into(), Some(items.clone()));
         }
         assert_eq!(
             format!("[{:<12}]", grants_summary(&grants)),
@@ -1043,8 +1043,8 @@ fn sigv4_cli_flag_path_emits_contract_valid_create_key_req() {
         "30d",
         "--label",
         "team=platform",
-        "--allowed-pool",
-        "default",
+        "--grant",
+        "allowed_models=*",
         "--issue-aws-credential",
     ])
     .expect("README keys create example must parse");
@@ -1052,11 +1052,11 @@ fn sigv4_cli_flag_path_emits_contract_valid_create_key_req() {
         panic!("expected keys create command");
     };
     let mut warnings = Vec::new();
-    let declared = vec!["allowed_pools".to_string()];
+    let declared = vec!["allowed_models".to_string()];
     let req = build_create_key_req(&args, &declared, &mut warnings).expect("build CreateKeyReq");
     let wire = serde_json::to_value(&req).expect("serialize CreateKeyReq");
     assert_eq!(wire["issue"], serde_json::json!(["sigv4"]));
-    assert_eq!(wire["allowed_pools"], serde_json::json!(["default"]));
+    assert_eq!(wire["allowed_models"], serde_json::json!(["*"]));
     assert!(
         wire.get("issue_aws_credential").is_none(),
         "retired issue_aws_credential must never be emitted: {wire}"
@@ -1263,4 +1263,59 @@ fn secret_sink_non_eexist_error_does_not_blame_stale_lock() {
         "ENAMETOOLONG must not misreport a stale lock: {msg}"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn write_json_and_terminal_line_escape_c1_del_and_bidi_controls() {
+    // Typed --json output must escape DEL, C1 (e.g. 8-bit OSC U+009D), and bidi overrides while
+    // remaining valid JSON that decodes back to the exact original string.
+    let payload = serde_json::json!({
+        "name": "svc\u{007f}del\u{009d}osc\u{202e}rlo\u{2066}iso"
+    });
+    let mut json_out = Vec::new();
+    write_json(&payload, &mut json_out).unwrap();
+    let json_str = String::from_utf8(json_out).unwrap();
+    assert!(!json_str.contains('\u{007f}'));
+    assert!(!json_str.contains('\u{009d}'));
+    assert!(!json_str.contains('\u{202e}'));
+    assert!(!json_str.contains('\u{2066}'));
+    assert!(json_str.contains("\\u007f"));
+    assert!(json_str.contains("\\u009d"));
+    assert!(json_str.contains("\\u202e"));
+    assert!(json_str.contains("\\u2066"));
+    let decoded: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(decoded, payload);
+
+    // Streaming writer must also handle a multi-byte bidi char split across write() boundaries.
+    let mut split_out = Vec::new();
+    {
+        let mut writer = JsonSanitizingWriter::new(ZeroizingBufWriter::new(&mut split_out));
+        let raw = "\"a\u{202e}b\"";
+        for byte in raw.as_bytes() {
+            writer.write_all(&[*byte]).unwrap();
+        }
+        writer.flush().unwrap();
+    }
+    assert_eq!(String::from_utf8(split_out).unwrap(), "\"a\\u202eb\"");
+
+    // Human terminal output must also escape bidi override/isolate controls.
+    let mut human_out = Vec::new();
+    write_terminal_line(&mut human_out, format_args!("name=\u{202e}spoof")).unwrap();
+    let human_str = String::from_utf8(human_out).unwrap();
+    assert!(!human_str.contains('\u{202e}'));
+    assert!(human_str.contains("\\u{202e}"), "{human_str}");
+}
+
+#[test]
+fn grants_summary_prefixes_single_non_pool_plane_grant() {
+    let models_only: KeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"a","allowed_models":["*"],"state":"active","enabled":true}"#,
+    )
+    .unwrap();
+    let tools_only: KeyView = serde_json::from_str(
+        r#"{"id":"vk_2","name":"b","allowed_tools":["*"],"state":"active","enabled":true}"#,
+    )
+    .unwrap();
+    assert_eq!(grants_summary(&models_only.grants).to_string(), "models:*");
+    assert_eq!(grants_summary(&tools_only.grants).to_string(), "tools:*");
 }

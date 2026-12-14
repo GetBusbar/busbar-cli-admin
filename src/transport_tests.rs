@@ -981,6 +981,13 @@ fn parse_deny_toml(raw: &str) -> Result<DenyPolicy, String> {
     let licenses = sections
         .get("licenses")
         .ok_or_else(|| "deny.toml missing [licenses] section".to_string())?;
+    for key in licenses.keys() {
+        if !matches!(key.as_str(), "version" | "allow" | "confidence-threshold") {
+            return Err(format!(
+                "unsupported/unenforced [licenses].{key} in deny.toml"
+            ));
+        }
+    }
     let allowed_licenses = toml_str_list(
         licenses
             .get("allow")
@@ -991,6 +998,19 @@ fn parse_deny_toml(raw: &str) -> Result<DenyPolicy, String> {
     let bans = sections
         .get("bans")
         .ok_or_else(|| "deny.toml missing [bans] section".to_string())?;
+    for key in bans.keys() {
+        if !matches!(
+            key.as_str(),
+            "multiple-versions"
+                | "wildcards"
+                | "allow-wildcard-paths"
+                | "deny"
+                | "features"
+                | "skip"
+        ) {
+            return Err(format!("unsupported/unenforced [bans].{key} in deny.toml"));
+        }
+    }
     let req_str = |table: &std::collections::BTreeMap<String, TomlVal>,
                    key: &str,
                    ctx: &str|
@@ -1069,6 +1089,16 @@ fn parse_deny_toml(raw: &str) -> Result<DenyPolicy, String> {
     let sources = sections
         .get("sources")
         .ok_or_else(|| "deny.toml missing [sources] section".to_string())?;
+    for key in sources.keys() {
+        if !matches!(
+            key.as_str(),
+            "unknown-registry" | "unknown-git" | "allow-registry" | "allow-git"
+        ) {
+            return Err(format!(
+                "unsupported/unenforced [sources].{key} in deny.toml"
+            ));
+        }
+    }
     let unknown_registry = req_str(sources, "unknown-registry", "[sources]")?;
     let unknown_git = req_str(sources, "unknown-git", "[sources]")?;
     let allowed_registries = toml_str_list(
@@ -1533,6 +1563,13 @@ fn plane_grant_fields_rejects_oversized_cursor() {
         "unexpected error: {err}"
     );
     worker.join().unwrap();
+
+    // Grant field names are also strictly length-bounded so a gateway cannot exhaust memory via
+    // multi-megabyte `allowed_...` identifiers.
+    let valid_128 = format!("allowed_{}", "a".repeat(120));
+    let invalid_129 = format!("allowed_{}", "a".repeat(121));
+    assert!(is_plane_grant_field(&valid_128));
+    assert!(!is_plane_grant_field(&invalid_129));
 }
 
 #[test]

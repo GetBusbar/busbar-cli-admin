@@ -56,7 +56,10 @@ ruby -rpsych -e '
     return "workflow.rules lacks acceptance rule for train/* merge-train branches" unless train_accept_idx
     rules.each_with_index do |r, idx|
       next unless r.is_a?(Hash) && r["when"] != "never"
-      cond = r["if"].to_s
+      cond = r["if"].to_s.strip
+      if cond.empty? && (idx < tag_never_idx || idx < branch_never_idx)
+        return "unconditional acceptance rule at index #{idx} precedes never-guards"
+      end
       if cond.include?("CI_COMMIT_TAG") && idx < tag_never_idx
         return "tag acceptance rule at index #{idx} precedes non-release tag never-guard at index #{tag_never_idx}"
       end
@@ -72,13 +75,17 @@ ruby -rpsych -e '
     abort "FAIL: #{err}"
   end
 
-  # Negative control: moving the unconditional $CI_COMMIT_TAG acceptance rule before the
-  # non-release tag never-guard must be rejected.
+  # Negative controls: moving the unconditional $CI_COMMIT_TAG acceptance rule or inserting an
+  # unconditional `when: always` rule before the never-guards must both be rejected.
   reordered = Psych.safe_load(File.read(ARGV[0]))
   rlist = reordered["workflow"]["rules"]
   tag_accept = rlist.delete_at(rlist.index { |r| r["if"] == "$CI_COMMIT_TAG" })
   rlist.unshift(tag_accept)
   abort "FAIL: workflow rule-order guard failed to reject reordered tag acceptance rule" unless check_workflow.call(reordered)
+
+  uncond = Psych.safe_load(File.read(ARGV[0]))
+  uncond["workflow"]["rules"].unshift({ "when" => "always" })
+  abort "FAIL: workflow rule-order guard failed to reject early unconditional acceptance rule" unless check_workflow.call(uncond)
 ' "$CI" || fail=1
 
 # FIPS positive gate: CI must compile and test the real FIPS-only feature set.

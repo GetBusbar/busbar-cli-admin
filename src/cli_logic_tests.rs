@@ -1660,7 +1660,7 @@ fn raw_json_fallback_normalizes_carriage_return_whitespace() {
     for _ in 0..70 {
         deep.push_str("{\r\"a\":");
     }
-    deep.push_str("1");
+    deep.push('1');
     for _ in 0..70 {
         deep.push('}');
     }

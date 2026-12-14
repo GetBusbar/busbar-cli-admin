@@ -1658,51 +1658,59 @@ const INHERITED_SINK_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::f
 #[cfg(unix)]
 const STDERR_DIAGNOSTIC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// RAII guard that temporarily enables `O_NONBLOCK` on a Unix descriptor for a single `write(2)`
-/// syscall and restores the original status flags immediately on drop.
+/// Attempt to open an independent `O_NONBLOCK` open file description for `file` via
+/// `/proc/self/fd/<fd>` on Linux.
+///
+/// Unlike `fcntl(F_SETFL, O_NONBLOCK)` on a duplicated descriptor, opening `/proc/self/fd/<fd>`
+/// allocates a fresh kernel open file description whose `O_NONBLOCK` flag is private to this
+/// handle and never leaks `EAGAIN` or flag-restoration races to sibling processes sharing the
+/// inherited descriptor. Returns `None` on non-Linux Unix or when the descriptor cannot be
+/// reopened independently (for example sockets or restricted `/proc`).
 #[cfg(unix)]
-struct NonBlockGuard {
-    fd: std::os::fd::RawFd,
-    restore: Option<nix::fcntl::OFlag>,
-}
-
-#[cfg(unix)]
-impl NonBlockGuard {
-    fn enter(fd: std::os::fd::RawFd) -> std::io::Result<Self> {
+fn open_private_nonblocking_handle(file: &std::fs::File) -> Option<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
         use nix::fcntl::{fcntl, FcntlArg, OFlag};
-        let orig =
-            OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).map_err(std::io::Error::from)?);
-        if orig.contains(OFlag::O_NONBLOCK) {
-            return Ok(Self { fd, restore: None });
-        }
-        fcntl(fd, FcntlArg::F_SETFL(orig | OFlag::O_NONBLOCK)).map_err(std::io::Error::from)?;
-        Ok(Self {
-            fd,
-            restore: Some(orig),
-        })
-    }
-}
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-#[cfg(unix)]
-impl Drop for NonBlockGuard {
-    fn drop(&mut self) {
-        if let Some(orig) = self.restore {
-            let _ = nix::fcntl::fcntl(self.fd, nix::fcntl::FcntlArg::F_SETFL(orig));
+        let raw_fd = file.as_raw_fd();
+        let orig_meta = file.metadata().ok()?;
+        let orig_flags = OFlag::from_bits_retain(fcntl(raw_fd, FcntlArg::F_GETFL).ok()?);
+        let flags = (orig_flags & OFlag::O_APPEND) | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let reopened = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(flags.bits())
+            .open(format!("/proc/self/fd/{raw_fd}"))
+            .ok()?;
+        let new_meta = reopened.metadata().ok()?;
+        if new_meta.dev() != orig_meta.dev() || new_meta.ino() != orig_meta.ino() {
+            return None;
         }
+        Some(reopened)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        None
     }
 }
 
 /// Synchronous `Write` wrapper for non-regular Unix descriptors (pipes, FIFOs, sockets, terminals)
 /// bounded by one cumulative wall-clock deadline.
 ///
-/// Waits in `poll(POLLOUT)` without altering file-status flags, then enables `O_NONBLOCK` only for
-/// the individual non-blocking `write(2)` call via [`NonBlockGuard`] (restored immediately on
-/// return). Because every write is synchronous and non-blocking on the calling thread, a concurrent
-/// writer consuming pipe capacity between `poll` and `write` returns `WouldBlock` rather than
-/// blocking past the deadline, and no background writer can ever emit bytes after timeout.
+/// Never mutates `O_NONBLOCK` via `F_SETFL` on the caller's or inherited open file description, so
+/// parallel processes sharing `stderr` or an inherited pipe never observe unexpected `EAGAIN` or
+/// flag-restoration races. On Linux, reopens an independent private `O_NONBLOCK` handle via
+/// `/proc/self/fd/<fd>` when supported so even a concurrent writer draining pipe capacity between
+/// `poll(POLLOUT)` and `write(2)` returns `WouldBlock` immediately; on other Unixes (or
+/// descriptors that cannot be reopened independently), waits in `poll(POLLOUT)` and writes at most
+/// `PIPE_BUF` (512 bytes) per ready event. Every write is synchronous on the calling thread, so no
+/// background writer can ever emit bytes after timeout.
 #[cfg(unix)]
 struct DeadlineWriter<'a> {
     file: &'a mut std::fs::File,
+    private_nonblock: Option<std::fs::File>,
     deadline: std::time::Instant,
     label: &'static str,
 }
@@ -1710,8 +1718,10 @@ struct DeadlineWriter<'a> {
 #[cfg(unix)]
 impl<'a> DeadlineWriter<'a> {
     fn new(file: &'a mut std::fs::File, deadline: std::time::Instant, label: &'static str) -> Self {
+        let private_nonblock = open_private_nonblocking_handle(file);
         Self {
             file,
+            private_nonblock,
             deadline,
             label,
         }
@@ -1722,11 +1732,12 @@ impl<'a> DeadlineWriter<'a> {
 impl Write for DeadlineWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-        use std::os::fd::{AsFd as _, AsRawFd as _};
+        use std::os::fd::AsFd as _;
         if buf.is_empty() {
             return Ok(0);
         }
         const PIPE_CHUNK: usize = 512;
+        let target: &mut std::fs::File = self.private_nonblock.as_mut().unwrap_or(self.file);
         loop {
             let remaining = self
                 .deadline
@@ -1739,7 +1750,7 @@ impl Write for DeadlineWriter<'_> {
                     )
                 })?;
             let ms = u16::try_from(remaining.as_millis().max(1)).unwrap_or(u16::MAX);
-            let mut fds = [PollFd::new(self.file.as_fd(), PollFlags::POLLOUT)];
+            let mut fds = [PollFd::new(target.as_fd(), PollFlags::POLLOUT)];
             match poll(&mut fds, PollTimeout::from(ms)) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
@@ -1764,11 +1775,7 @@ impl Write for DeadlineWriter<'_> {
                 ));
             }
             let chunk = buf.len().min(PIPE_CHUNK);
-            let write_result = {
-                let _guard = NonBlockGuard::enter(self.file.as_raw_fd())?;
-                self.file.write(&buf[..chunk])
-            };
-            match write_result {
+            match target.write(&buf[..chunk]) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WriteZero,

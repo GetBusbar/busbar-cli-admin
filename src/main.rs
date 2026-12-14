@@ -1207,12 +1207,28 @@ fn inherited_secret_fd(path: &Path) -> Result<Option<std::os::fd::RawFd>> {
 }
 
 #[cfg(unix)]
+fn is_dev_null_metadata(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    std::fs::metadata("/dev/null").is_ok_and(|null_meta| {
+        (meta.dev() == null_meta.dev() && meta.ino() == null_meta.ino())
+            || (meta.file_type().is_char_device()
+                && null_meta.file_type().is_char_device()
+                && meta.rdev() == null_meta.rdev())
+    })
+}
+
+#[cfg(unix)]
 fn duplicate_secret_fd(path: &Path) -> Result<std::fs::File> {
     // Validate before allocating the owned target, so a closed source cannot
     // accidentally become the /dev/null handle we just allocated.
     let source = inherited_secret_fd(path)?.context("invalid inherited secret descriptor")?;
     let file = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
     duplicate_onto(source, &file)?;
+    anyhow::ensure!(
+        !file.metadata().is_ok_and(|m| is_dev_null_metadata(&m)),
+        "inherited secret descriptor points to /dev/null; refusing to discard once-shown \
+         credential"
+    );
     Ok(file)
 }
 
@@ -2005,7 +2021,6 @@ impl BoundedStdout {
         {
             use nix::fcntl::{fcntl, FcntlArg, OFlag};
             use std::os::fd::{AsFd as _, AsRawFd as _};
-            use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
             let stdout = std::io::stdout();
             let owned = stdout
                 .as_fd()
@@ -2023,18 +2038,12 @@ impl BoundedStdout {
             let file = std::fs::File::from(owned);
             let meta = file.metadata().ok();
             if stdout_holds_secret {
-                if let (Some(m), Ok(null_meta)) = (&meta, std::fs::metadata("/dev/null")) {
-                    let is_dev_null = (m.dev() == null_meta.dev() && m.ino() == null_meta.ino())
-                        || (m.file_type().is_char_device()
-                            && null_meta.file_type().is_char_device()
-                            && m.rdev() == null_meta.rdev());
-                    anyhow::ensure!(
-                        !is_dev_null,
-                        "stdout points to /dev/null (or was closed at startup); refusing to \
-                         discard once-shown credential (pass --output-secret-to or redirect stdout \
-                         to a real sink)"
-                    );
-                }
+                anyhow::ensure!(
+                    !meta.as_ref().is_some_and(is_dev_null_metadata),
+                    "stdout points to /dev/null (or was closed at startup); refusing to \
+                     discard once-shown credential (pass --output-secret-to or redirect stdout \
+                     to a real sink)"
+                );
             }
             let non_regular = if meta.is_some_and(|m| m.is_file()) {
                 None

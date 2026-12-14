@@ -1311,7 +1311,7 @@ fn write_json_and_terminal_line_escape_c1_del_and_bidi_controls() {
     // Typed --json output must escape DEL, C1 (e.g. 8-bit OSC U+009D), and bidi overrides while
     // remaining valid JSON that decodes back to the exact original string.
     let payload = serde_json::json!({
-        "name": "svc\u{007f}del\u{009d}osc\u{202e}rlo\u{2066}iso\u{200b}zw\u{feff}bom\u{e0020}tag"
+        "name": "svc\u{007f}del\u{009d}osc\u{202e}rlo\u{2066}iso\u{200b}zw\u{feff}bom\u{180e}mvs\u{2061}fa\u{fff9}ia\u{e0020}tag"
     });
     let mut json_out = Vec::new();
     write_json(&payload, &mut json_out).unwrap();
@@ -1322,6 +1322,9 @@ fn write_json_and_terminal_line_escape_c1_del_and_bidi_controls() {
     assert!(!json_str.contains('\u{2066}'));
     assert!(!json_str.contains('\u{200b}'));
     assert!(!json_str.contains('\u{feff}'));
+    assert!(!json_str.contains('\u{180e}'));
+    assert!(!json_str.contains('\u{2061}'));
+    assert!(!json_str.contains('\u{fff9}'));
     assert!(!json_str.contains('\u{e0020}'));
     assert!(json_str.contains("\\u007f"));
     assert!(json_str.contains("\\u009d"));
@@ -1329,6 +1332,9 @@ fn write_json_and_terminal_line_escape_c1_del_and_bidi_controls() {
     assert!(json_str.contains("\\u2066"));
     assert!(json_str.contains("\\u200b"));
     assert!(json_str.contains("\\ufeff"));
+    assert!(json_str.contains("\\u180e"));
+    assert!(json_str.contains("\\u2061"));
+    assert!(json_str.contains("\\ufff9"));
     assert!(json_str.contains("\\udb40\\udc20"));
     let decoded: serde_json::Value = serde_json::from_str(&json_str).unwrap();
     assert_eq!(decoded, payload);
@@ -1496,6 +1502,77 @@ fn idempotency_key_cli_flag_allowed_only_on_mutating_commands() {
         assert!(
             !command_supports_idempotency_key(&cli.command),
             "read-only command must reject --idempotency-key: {argv:?}"
+        );
+    }
+}
+
+#[test]
+fn if_match_cli_flag_allowed_only_on_config_apply_and_keys_delete() {
+    for argv in [
+        &[
+            "busbar-admin",
+            "--if-match",
+            "\"gen-1\"",
+            "config",
+            "apply",
+            "cfg.json",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "delete",
+            "vk_1",
+            "--if-match",
+            "\"k-1\"",
+        ][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).expect("conditional command should parse");
+        assert!(cli.global.if_match.is_some());
+        assert!(
+            command_supports_if_match(&cli.command),
+            "expected command to support --if-match: {argv:?}"
+        );
+    }
+
+    for argv in [
+        &["busbar-admin", "--if-match", "\"v1\"", "info"][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "create",
+            "svc",
+            "--if-match",
+            "\"v1\"",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "rotate",
+            "vk_1",
+            "--if-match",
+            "\"v1\"",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "revoke",
+            "vk_1",
+            "--if-match",
+            "\"v1\"",
+        ][..],
+        &[
+            "busbar-admin",
+            "plugins",
+            "install",
+            "p.tar.gz",
+            "--if-match",
+            "\"v1\"",
+        ][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).expect("non-conditional command should parse");
+        assert!(
+            !command_supports_if_match(&cli.command),
+            "command must reject --if-match: {argv:?}"
         );
     }
 }

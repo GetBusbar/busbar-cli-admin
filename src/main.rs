@@ -17,11 +17,13 @@ fn is_unsafe_format_char(c: char) -> bool {
         c,
         '\u{00ad}'
             | '\u{061c}'
+            | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
             | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
             | '\u{e0000}'..='\u{e007f}'
     )
 }
@@ -214,9 +216,14 @@ struct GlobalOpts {
 
     /// Caller-supplied `Idempotency-Key` header for mutating operations (1..=128 of [A-Za-z0-9._:-]).
     /// Retrying an uncertain mutation (such as `keys create` or `keys rotate`) with the same key
-    /// and identical arguments replays the original response within the gateway's replay window.
+    /// and identical request bytes replays the original response within the gateway's replay window.
     #[arg(long, global = true, value_name = "KEY")]
     idempotency_key: Option<String>,
+
+    /// Caller-supplied `If-Match` ETag header for optimistic concurrency on `config apply` and
+    /// `keys delete`. Fails with 412 Precondition Failed if the target changed since that ETag.
+    #[arg(long, global = true, value_name = "ETAG")]
+    if_match: Option<String>,
 
     /// Skip TLS certificate verification (DEV ONLY).
     #[arg(long, global = true)]
@@ -478,6 +485,10 @@ fn run() -> Result<()> {
             "--idempotency-key is only valid with mutating commands (keys create/rotate/revoke/delete, config apply, plugins install/reload)"
         );
     }
+    let if_match = g.if_match.as_deref();
+    if if_match.is_some() && !command_supports_if_match(&cli.command) {
+        anyhow::bail!("--if-match is only valid with `config apply` and `keys delete`");
+    }
 
     if g.insecure && !suppress_token_warning {
         writeln!(
@@ -494,6 +505,9 @@ fn run() -> Result<()> {
     let mut c = Client::new(endpoint, &token, tls)?;
     if let Some(key) = idempotency_key {
         c = c.with_idempotency_key(key)?;
+    }
+    if let Some(etag) = if_match {
+        c = c.with_if_match(etag)?;
     }
     drop(token);
     let json = g.json;
@@ -539,6 +553,13 @@ fn command_supports_idempotency_key(cmd: &Command) -> bool {
                 | KeysCmd::Delete { .. }
         ) | Command::Config(ConfigCmd::Apply { .. })
             | Command::Plugins(PluginsCmd::Install { .. } | PluginsCmd::Reload)
+    )
+}
+
+fn command_supports_if_match(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Config(ConfigCmd::Apply { .. }) | Command::Keys(KeysCmd::Delete { .. })
     )
 }
 

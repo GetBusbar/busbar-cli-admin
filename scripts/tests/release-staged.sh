@@ -16,6 +16,10 @@ printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k1.pub")" > "$WORK/c
 
 cat > "$WORK/client/scripts/qualify-release.sh" <<'SH'
 #!/usr/bin/env bash
+grep -qx 'version = "0.2.4"' Cargo.toml || {
+  echo "qualify-release.sh ran before Cargo.toml was bumped to 0.2.4" >&2
+  exit 19
+}
 printf 'qualified\n' >> "$STAGED_WORK/calls"
 if [ "${STAGED_FAIL_QUALIFY:-0}" = 1 ]; then
   echo "simulated qualification failure" >&2

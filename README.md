@@ -22,14 +22,16 @@ cargo install --path .
 ```
 
 The default build uses software AWS-LC (`non-fips`) with hybrid post-quantum TLS key exchange
-(`SecP384r1MLKEM1024`, `X25519MLKEM768` preferred before classical groups). Building with
-`--no-default-features --features fips` switches rustls and `aws-lc-rs` to FIPS-approved suites
-and groups only (requiring a C/CMake/Go toolchain for `aws-lc-fips-sys`).
+(`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` preferred in that order before
+classical groups). Building with `--no-default-features --features fips` switches rustls and
+`aws-lc-rs` to FIPS-approved suites and groups only (`SecP384r1MLKEM1024`, `SecP256r1MLKEM768`,
+then classical NIST curves; requires a C/CMake/Go toolchain for `aws-lc-fips-sys`).
 
 Prebuilt binaries and Homebrew updates are published through the internal release pipeline.
 GitHub is a public source mirror; it runs no release workflow.
 
-Run `scripts/release-upstream.sh` from a dedicated, clean, exclusively owned `main` release
+Run `scripts/release-upstream.sh <core-tag> <paired-core-checkout>` (requiring `gh`, `jq`,
+`ssh-keygen`, and `ruby`) from a dedicated, clean, exclusively owned `main` release
 checkout. Both the index and working tree — including `openapi.json` and `.busbar-core` — must be
 completely clean and unstaged at invocation; untracked files must be absent outside the root
 `target/` build-output directory, which remains ignored. Throughout the run, keep its
@@ -50,7 +52,8 @@ over the corresponding environment variable.
 | `--token`       | `BUSBAR_ADMIN_TOKEN`  | Admin token (sent as `x-admin-token` and `Authorization: Bearer`) |
 | `--token-file` | —                     | Read the admin token from a file (keeps it out of `ps` and shell history; `--token` on argv prints a warning) |
 | `--output-secret-to` | —               | `keys create` / `keys rotate`: write the minted credential (full JSON view, mode 0600 on Unix) to this file or `/dev/fd/N` instead of stdout |
-| `--idempotency-key` | —                | Mutating commands: send `Idempotency-Key` (`1..=128` of `[A-Za-z0-9._:-]`) so an uncertain mutation can be safely replayed with identical arguments |
+| `--idempotency-key` | —                | Mutating commands: send `Idempotency-Key` (`1..=128` of `[A-Za-z0-9._:-]`) so an uncertain mutation can be safely replayed with identical request bytes |
+| `--if-match`    | —                     | `config apply` / `keys delete`: send `If-Match` ETag for optimistic concurrency (fails with `412` on mismatch) |
 | `--insecure`    | —                     | Skip TLS certificate verification (**dev only**)               |
 | `--ca-cert`     | —                     | Trust a private admin CA (PEM file)                            |
 | `--client-cert` | —                     | Client certificate (PEM) for mTLS (with `--client-key`)        |
@@ -153,19 +156,24 @@ busbar-admin config apply cfg.json   # POST /api/v1/admin/config/apply
 
 The apply file is JSON of the shape `{"config": {...}, "providers": {...}}` (the
 `config.yaml` / `providers.yaml` shapes). An applied config is **live but not written to
-disk** — the next reload/restart returns to disk truth. If the gateway returns HTTP 200 with
-`"applied": false`, `config apply` still prints the response (including valid JSON under
-`--json`) and then exits with status `1`.
+disk** — the next reload/restart returns to disk truth. Pass `--if-match <ETAG>` on `config apply`
+or `keys delete` to guard against concurrent updates (`412 Precondition Failed` if the target
+changed). If the gateway returns HTTP 200 with `"applied": false`, `config apply --json` prints
+the JSON response view and then exits with status `1`, while human mode exits with status `1` and
+writes a diagnostic (including any server note) to stderr.
 
 ### Safe mutation replay (`--idempotency-key`)
 
 For any mutating command (`keys create`, `keys rotate`, `keys revoke`, `keys delete`,
 `config apply`, `plugins install`, `plugins reload`), pass `--idempotency-key <KEY>`
-(`1..=128` characters from `[A-Za-z0-9._:-]`). If a transport interruption or `5xx` leaves a
-mutation's outcome uncertain — especially `keys create` or `keys rotate`, whose credentials are
-only shown once — re-running the exact same command with the same `--idempotency-key` replays
-the original settled response while it remains in the gateway's replay window (~10 minutes;
-secret replay is process-local).
+(`1..=128` characters from `[A-Za-z0-9._:-]`). If a transport interruption, truncated body, or
+`5xx` leaves a mutation's outcome uncertain — especially `keys create` or `keys rotate`, whose
+credentials are only shown once — re-running with the same `--idempotency-key` and **identical
+request bytes** replays the original settled response while it remains in the gateway's replay
+window (~10 minutes; secret replay is process-local). Keep the input file unchanged across
+`config apply` retries, and note that grant-bearing `keys create` commands re-query
+`GET /kinds?category=plane`, so a concurrent plane-catalog change alters the generated body and
+produces `409 idempotency_mismatch`.
 
 ### JSON output
 

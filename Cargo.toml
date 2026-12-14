@@ -14,7 +14,12 @@ default = ["non-fips"]
 # Software AWS-LC (non-FIPS). Mutually exclusive with `fips`.
 non-fips = ["rustls/aws_lc_rs", "aws-lc-rs/aws-lc-sys"]
 # AWS-LC FIPS in FIPS mode: approved suites and groups only, in Engine's FIPS key exchange order (src/tls.rs).
-# Build with `--no-default-features --features fips` so non-FIPS `aws-lc-sys` is never enabled alongside FIPS.
+# Build with `--no-default-features --features fips` (mutually exclusive with `non-fips`); `aws-lc-rs/fips`
+# binds all runtime cryptographic operations to `aws-lc-fips-sys` and `src/tls.rs` asserts `provider.fips()`
+# at startup. Upstream `rustls/fips` (0.23.46) still transitively enables `aws-lc-rs/aws-lc-sys` at compile
+# time because `rustls`'s `fips` feature depends on `rustls/aws_lc_rs`; `aws-lc-rs` routes all runtime crypto
+# exclusively through `aws-lc-fips-sys` when `fips` is active, and strict single-module Enterprise builds
+# patch `aws-lc-rs` via the Enterprise FIPS overlay.
 fips = ["rustls/fips", "aws-lc-rs/fips"]
 
 [[bin]]
@@ -29,13 +34,13 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12"] }
 aws-lc-rs = { version = "1.19", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
+serde_json = { version = "1", features = ["raw_value"] }
 anyhow = "1"
 base64 = "0.23"
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.29", features = ["fs"] }
+nix = { version = "0.29", features = ["fs", "poll", "signal", "pthread"] }
 
 [profile.release]
 strip = true

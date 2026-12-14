@@ -36,11 +36,17 @@ fn plane_grants_follow_v1_6_0_semantics_and_declared_fields() {
     assert_eq!(all_grants.get("allowed_models"), Some(&vec!["*".into()]));
     assert_eq!(all_grants.get("allowed_tools"), Some(&vec!["*".into()]));
 
-    // --no-pools sends explicit [] on declared plane grant fields without inventing undeclared names.
+    // --no-pools sends explicit [] on ALL declared plane grant fields (even when allowed_pools is
+    // one of multiple declared fields), without inventing undeclared names.
     let none_grants = resolve_plane_grants(false, true, &[], &[], &declared).unwrap();
     assert_eq!(none_grants.get("allowed_models"), Some(&vec![]));
     assert_eq!(none_grants.get("allowed_tools"), Some(&vec![]));
     assert!(!none_grants.contains_key("allowed_pools"));
+
+    let mixed_declared = vec!["allowed_pools".to_string(), "allowed_tools".to_string()];
+    let none_mixed = resolve_plane_grants(false, true, &[], &[], &mixed_declared).unwrap();
+    assert_eq!(none_mixed.get("allowed_pools"), Some(&vec![]));
+    assert_eq!(none_mixed.get("allowed_tools"), Some(&vec![]));
 
     // --grant FIELD=ITEM validates against declared fields and rejects undeclared fields.
     let raw = vec![
@@ -87,7 +93,7 @@ fn key_readback_renders_absent_and_null_grants_as_none_never_all() {
     write_key_view(&wildcard, false, &mut out).unwrap();
     let rendered = String::from_utf8(out).unwrap();
     assert!(rendered.contains("allowed_models: * (all)"), "{rendered}");
-    assert_eq!(grants_summary(&wildcard.grants).to_string(), "*");
+    assert_eq!(grants_summary(&wildcard.grants).to_string(), "models:*");
 }
 
 // ── credential output (CREDENTIAL-LOCKDOWN H11) ──────────────────────────────────────────
@@ -109,10 +115,45 @@ fn rotated() -> RotatedKeyView {
     .unwrap()
 }
 
-fn tmp(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("busbar-admin-test-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    d.join(name)
+struct TempPath {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl std::ops::Deref for TempPath {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<std::path::Path> for TempPath {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if self.path.is_dir() {
+                let _ =
+                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn tmp(name: &str) -> TempPath {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("busbar-admin-test-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    TempPath { dir, path }
 }
 
 #[test]
@@ -579,7 +620,7 @@ fn old_grants_summary(pools: &Option<Vec<String>>) -> String {
     match pools {
         None => "(none)".into(),
         Some(p) if p.is_empty() => "(none)".into(),
-        Some(p) => old_truncate(&p.join(","), 12),
+        Some(p) => p.join(","),
     }
 }
 
@@ -625,7 +666,7 @@ fn borrowed_cells_render_exactly_as_the_strings_they_replace() {
     for p in &pools {
         let mut grants = PlaneGrants::default();
         if let Some(items) = p {
-            grants.insert("allowed_models".into(), Some(items.clone()));
+            grants.insert("allowed_pools".into(), Some(items.clone()));
         }
         assert_eq!(
             format!("[{:<12}]", grants_summary(&grants)),
@@ -856,6 +897,24 @@ fn config_apply_not_applied_is_an_error() {
 }
 
 #[test]
+fn config_apply_missing_config_version_fails_decode_instead_of_fabricating_zero() {
+    let file = tmp("missing-version-apply.json");
+    std::fs::write(&file, r#"{"config":{},"providers":{}}"#).unwrap();
+    let client = Client::new(
+        &serve_json_once(r#"{"applied":true}"#),
+        "token",
+        Tls::default(),
+    )
+    .unwrap();
+    let error = cmd_config_apply(&client, &file, false).unwrap_err();
+    let msg = format!("{error:#}");
+    assert!(
+        msg.contains("decoding the gateway response") && msg.contains("acknowledged the operation"),
+        "missing config_version must surface the mutation decode error instead of version 0: {msg}"
+    );
+}
+
+#[test]
 fn human_duration_renders_each_unit() {
     assert_eq!(HumanDuration(0).to_string(), "0s");
     assert_eq!(HumanDuration(59).to_string(), "59s");
@@ -919,17 +978,23 @@ fn sink_directory_refuses_names_that_leave_the_directory() {
 
 #[test]
 fn resolve_issued_kinds_maps_legacy_aws_flag_to_sigv4() {
-    assert_eq!(resolve_issued_kinds(&[], false), Vec::<&str>::new());
-    assert_eq!(resolve_issued_kinds(&[], true), vec!["sigv4"]);
     assert_eq!(
-        resolve_issued_kinds(&["sigv4".into()], true),
+        resolve_issued_kinds(&[], false).unwrap(),
+        Vec::<&str>::new()
+    );
+    assert_eq!(resolve_issued_kinds(&[], true).unwrap(), vec!["sigv4"]);
+    assert_eq!(
+        resolve_issued_kinds(&["sigv4".into()], true).unwrap(),
         vec!["sigv4"],
         "combining --issue sigv4 and --issue-aws-credential must not duplicate sigv4"
     );
     assert_eq!(
-        resolve_issued_kinds(&["custom".into()], false),
+        resolve_issued_kinds(&["custom".into()], false).unwrap(),
         vec!["custom"]
     );
+    let err = resolve_issued_kinds(&["custom".into()], true)
+        .expect_err("minting two distinct issued credential kinds must be rejected locally");
+    assert!(err.to_string().contains("at most one"), "{err}");
 }
 
 #[test]
@@ -1019,8 +1084,8 @@ fn sigv4_cli_flag_path_emits_contract_valid_create_key_req() {
         "30d",
         "--label",
         "team=platform",
-        "--allowed-pool",
-        "default",
+        "--grant",
+        "allowed_models=*",
         "--issue-aws-credential",
     ])
     .expect("README keys create example must parse");
@@ -1028,11 +1093,11 @@ fn sigv4_cli_flag_path_emits_contract_valid_create_key_req() {
         panic!("expected keys create command");
     };
     let mut warnings = Vec::new();
-    let declared = vec!["allowed_pools".to_string()];
+    let declared = vec!["allowed_models".to_string()];
     let req = build_create_key_req(&args, &declared, &mut warnings).expect("build CreateKeyReq");
     let wire = serde_json::to_value(&req).expect("serialize CreateKeyReq");
     assert_eq!(wire["issue"], serde_json::json!(["sigv4"]));
-    assert_eq!(wire["allowed_pools"], serde_json::json!(["default"]));
+    assert_eq!(wire["allowed_models"], serde_json::json!(["*"]));
     assert!(
         wire.get("issue_aws_credential").is_none(),
         "retired issue_aws_credential must never be emitted: {wire}"
@@ -1081,6 +1146,36 @@ fn config_show_preserves_opaque_serde_internal_keys_and_exact_numbers() {
     assert!(text.contains("9007199254740993"), "{text}");
     assert!(text.contains("2.50"), "{text}");
     assert!(serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok());
+
+    // Deeply nested JSON must stay linearly bounded rather than expanding quadratically.
+    let deep = format!("{}{}", "[".repeat(500), "]".repeat(500));
+    let mut deep_out = Vec::new();
+    write_pretty_raw_json(&deep, &mut deep_out).unwrap();
+    assert!(
+        deep_out.len() <= deep.len() + 1,
+        "deeply nested config output expanded beyond linear bound: {} vs {}",
+        deep_out.len(),
+        deep.len()
+    );
+    assert!(serde_json::from_slice::<serde::de::IgnoredAny>(&deep_out).is_ok());
+
+    // Shallow-but-wide JSON (depth 13 <= 64) that would exceed the 2x+4096 whitespace budget must
+    // also fall back to verbatim linear output.
+    let wide_inner = vec!["1"; 400].join(",");
+    let wide = format!("{}[{}]{}", "[".repeat(12), wide_inner, "]".repeat(12));
+    assert!(
+        !should_pretty_print_raw_json(&wide),
+        "shallow wide array exceeding 2x+4096 whitespace budget must trigger verbatim fallback"
+    );
+    let mut wide_out = Vec::new();
+    write_pretty_raw_json(&wide, &mut wide_out).unwrap();
+    assert!(
+        wide_out.len() <= wide.len() + 1,
+        "shallow wide config expanded beyond linear bound: {} vs {}",
+        wide_out.len(),
+        wide.len()
+    );
+    assert!(serde_json::from_slice::<serde::de::IgnoredAny>(&wide_out).is_ok());
 }
 
 #[test]
@@ -1162,4 +1257,1099 @@ fn config_apply_forwards_exact_bytes_without_corrupting_serde_internal_keys() {
             std::io::ErrorKind::WouldBlock
         );
     }
+}
+
+#[test]
+fn write_pretty_raw_json_escapes_del_c1_and_bidi_controls() {
+    let raw = "{\"note\":\"ok\u{007f}del\u{009b}c1\u{202e}rlo\"}";
+    let mut pretty = Vec::new();
+    write_pretty_raw_json(raw, &mut pretty).unwrap();
+    let pretty_str = String::from_utf8(pretty).unwrap();
+    assert!(!pretty_str.contains('\u{007f}'));
+    assert!(!pretty_str.contains('\u{009b}'));
+    assert!(!pretty_str.contains('\u{202e}'));
+    assert!(pretty_str.contains("\\u007f"));
+    assert!(pretty_str.contains("\\u009b"));
+    assert!(pretty_str.contains("\\u202e"));
+    let parsed: serde_json::Value = serde_json::from_str(&pretty_str).unwrap();
+    assert_eq!(parsed["note"], "ok\u{007f}del\u{009b}c1\u{202e}rlo");
+
+    // Deep nesting fallback path must also sanitize DEL/C1/bidi controls.
+    let deep = format!(
+        "{}\"\u{007f}\u{009b}\u{202e}\"{}",
+        "[".repeat(80),
+        "]".repeat(80)
+    );
+    let mut fallback = Vec::new();
+    write_pretty_raw_json(&deep, &mut fallback).unwrap();
+    let fallback_str = String::from_utf8(fallback).unwrap();
+    assert!(!fallback_str.contains('\u{007f}'));
+    assert!(!fallback_str.contains('\u{009b}'));
+    assert!(!fallback_str.contains('\u{202e}'));
+    assert!(fallback_str.contains("\\u007f\\u009b\\u202e"));
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_sink_non_eexist_error_does_not_blame_stale_lock() {
+    let dir = tmp("sink-enametoolong");
+    std::fs::create_dir_all(&dir).unwrap();
+    // 250-byte target filename makes `.NAME.busbar-lock` 263 bytes (> 255 NAME_MAX), triggering
+    // ENAMETOOLONG rather than EEXIST.
+    let long_target = dir.join("a".repeat(250));
+    let err = SecretSink::open(&long_target).err().unwrap();
+    let msg = format!("{err:#}");
+    assert!(
+        !msg.contains("stale lock"),
+        "ENAMETOOLONG must not misreport a stale lock: {msg}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn write_json_and_terminal_line_escape_c1_del_and_bidi_controls() {
+    // Typed --json output must escape DEL, C1 (e.g. 8-bit OSC U+009D), and bidi overrides while
+    // remaining valid JSON that decodes back to the exact original string.
+    let payload = serde_json::json!({
+        "name": "svc\u{007f}del\u{009d}osc\u{202e}rlo\u{2066}iso\u{200b}zw\u{feff}bom\u{180e}mvs\u{2061}fa\u{fff9}ia\u{e0020}tag"
+    });
+    let mut json_out = Vec::new();
+    write_json(&payload, &mut json_out).unwrap();
+    let json_str = String::from_utf8(json_out).unwrap();
+    assert!(!json_str.contains('\u{007f}'));
+    assert!(!json_str.contains('\u{009d}'));
+    assert!(!json_str.contains('\u{202e}'));
+    assert!(!json_str.contains('\u{2066}'));
+    assert!(!json_str.contains('\u{200b}'));
+    assert!(!json_str.contains('\u{feff}'));
+    assert!(!json_str.contains('\u{180e}'));
+    assert!(!json_str.contains('\u{2061}'));
+    assert!(!json_str.contains('\u{fff9}'));
+    assert!(!json_str.contains('\u{e0020}'));
+    assert!(json_str.contains("\\u007f"));
+    assert!(json_str.contains("\\u009d"));
+    assert!(json_str.contains("\\u202e"));
+    assert!(json_str.contains("\\u2066"));
+    assert!(json_str.contains("\\u200b"));
+    assert!(json_str.contains("\\ufeff"));
+    assert!(json_str.contains("\\u180e"));
+    assert!(json_str.contains("\\u2061"));
+    assert!(json_str.contains("\\ufff9"));
+    assert!(json_str.contains("\\udb40\\udc20"));
+    let decoded: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(decoded, payload);
+
+    // Streaming writer must also handle a multi-byte bidi char split across write() boundaries.
+    let mut split_out = Vec::new();
+    {
+        let mut writer = JsonSanitizingWriter::new(ZeroizingBufWriter::new(&mut split_out));
+        let raw = "\"a\u{202e}b\"";
+        for byte in raw.as_bytes() {
+            writer.write_all(&[*byte]).unwrap();
+        }
+        writer.flush().unwrap();
+    }
+    assert_eq!(String::from_utf8(split_out).unwrap(), "\"a\\u202eb\"");
+
+    // Human terminal output must also escape bidi override/isolate controls.
+    let mut human_out = Vec::new();
+    write_terminal_line(&mut human_out, format_args!("name=\u{202e}spoof")).unwrap();
+    let human_str = String::from_utf8(human_out).unwrap();
+    assert!(!human_str.contains('\u{202e}'));
+    assert!(human_str.contains("\\u{202e}"), "{human_str}");
+
+    // SecretSink JSON output must apply the same DEL/C1/bidi escaping as --json stdout.
+    let sink_path = tmp("sink-sanitized.json");
+    let _ = std::fs::remove_file(&sink_path);
+    let mut sink = SecretSink::open(&sink_path).unwrap();
+    sink.write(&payload).unwrap();
+    let sink_str = std::fs::read_to_string(&sink_path).unwrap();
+    assert!(!sink_str.contains('\u{007f}'));
+    assert!(!sink_str.contains('\u{009d}'));
+    assert!(!sink_str.contains('\u{202e}'));
+    assert!(sink_str.contains("\\u202e"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&sink_str).unwrap(),
+        payload
+    );
+    let _ = std::fs::remove_file(&sink_path);
+}
+
+#[test]
+fn grants_summary_prefixes_single_non_pool_plane_grant() {
+    let models_only: KeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"a","allowed_models":["*"],"state":"active","enabled":true}"#,
+    )
+    .unwrap();
+    let tools_only: KeyView = serde_json::from_str(
+        r#"{"id":"vk_2","name":"b","allowed_tools":["*"],"state":"active","enabled":true}"#,
+    )
+    .unwrap();
+    assert_eq!(grants_summary(&models_only.grants).to_string(), "models:*");
+    assert_eq!(grants_summary(&tools_only.grants).to_string(), "tools:*");
+}
+
+#[test]
+fn idempotency_key_cli_flag_allowed_only_on_mutating_commands() {
+    for argv in [
+        &[
+            "busbar-admin",
+            "--idempotency-key",
+            "op-1",
+            "keys",
+            "create",
+            "svc",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "rotate",
+            "vk_1",
+            "--idempotency-key",
+            "op-2",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "revoke",
+            "vk_1",
+            "--idempotency-key",
+            "op-3",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "delete",
+            "vk_1",
+            "--idempotency-key",
+            "op-4",
+        ][..],
+        &[
+            "busbar-admin",
+            "config",
+            "apply",
+            "cfg.json",
+            "--idempotency-key",
+            "op-5",
+        ][..],
+        &[
+            "busbar-admin",
+            "plugins",
+            "install",
+            "p.tar.gz",
+            "--idempotency-key",
+            "op-6",
+        ][..],
+        &[
+            "busbar-admin",
+            "plugins",
+            "inspect",
+            "p.tar.gz",
+            "--idempotency-key",
+            "op-7",
+        ][..],
+        &[
+            "busbar-admin",
+            "plugins",
+            "reload",
+            "--idempotency-key",
+            "op-8",
+        ][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).expect("idempotent command should parse");
+        assert!(cli.global.idempotency_key.is_some());
+        assert!(
+            command_supports_idempotency_key(&cli.command),
+            "expected command to support --idempotency-key: {argv:?}"
+        );
+    }
+
+    for argv in [
+        &["busbar-admin", "--idempotency-key", "op-1", "info"][..],
+        &["busbar-admin", "keys", "list", "--idempotency-key", "op-1"][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "get",
+            "vk_1",
+            "--idempotency-key",
+            "op-1",
+        ][..],
+        &["busbar-admin", "hooks", "list", "--idempotency-key", "op-1"][..],
+        &[
+            "busbar-admin",
+            "config",
+            "version",
+            "--idempotency-key",
+            "op-1",
+        ][..],
+        &[
+            "busbar-admin",
+            "config",
+            "show",
+            "--idempotency-key",
+            "op-1",
+        ][..],
+        &[
+            "busbar-admin",
+            "plugins",
+            "list",
+            "--idempotency-key",
+            "op-1",
+        ][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).expect("read-only command should parse");
+        assert!(
+            !command_supports_idempotency_key(&cli.command),
+            "read-only command must reject --idempotency-key: {argv:?}"
+        );
+    }
+}
+
+#[test]
+fn if_match_cli_flag_allowed_only_on_config_apply_and_keys_delete() {
+    for argv in [
+        &[
+            "busbar-admin",
+            "--if-match",
+            "\"gen-1\"",
+            "config",
+            "apply",
+            "cfg.json",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "delete",
+            "vk_1",
+            "--if-match",
+            "\"k-1\"",
+        ][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).expect("conditional command should parse");
+        assert!(cli.global.if_match.is_some());
+        assert!(
+            command_supports_if_match(&cli.command),
+            "expected command to support --if-match: {argv:?}"
+        );
+    }
+
+    for argv in [
+        &["busbar-admin", "--if-match", "\"v1\"", "info"][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "create",
+            "svc",
+            "--if-match",
+            "\"v1\"",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "rotate",
+            "vk_1",
+            "--if-match",
+            "\"v1\"",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "revoke",
+            "vk_1",
+            "--if-match",
+            "\"v1\"",
+        ][..],
+        &[
+            "busbar-admin",
+            "plugins",
+            "install",
+            "p.tar.gz",
+            "--if-match",
+            "\"v1\"",
+        ][..],
+        &["busbar-admin", "config", "etag", "--if-match", "\"v1\""][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).expect("non-conditional command should parse");
+        assert!(
+            !command_supports_if_match(&cli.command),
+            "command must reject --if-match: {argv:?}"
+        );
+    }
+
+    let cli =
+        Cli::try_parse_from(["busbar-admin", "config", "etag"]).expect("config etag should parse");
+    assert!(!command_supports_idempotency_key(&cli.command));
+
+    let k: KeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":1,"etag":"\"k-1\""}"#,
+    )
+    .unwrap();
+    let mut human = Vec::new();
+    write_key_view(&k, false, &mut human).unwrap();
+    assert!(
+        String::from_utf8(human)
+            .unwrap()
+            .contains("etag:       \"k-1\""),
+        "keys get must display etag"
+    );
+    let mut json_out = Vec::new();
+    write_key_view(&k, true, &mut json_out).unwrap();
+    let decoded: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(decoded["etag"], "\"k-1\"");
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_sink_refuses_publish_if_staging_entry_was_replaced() {
+    let path = tmp("replaced-staging.json");
+    let mut sink = SecretSink::open(&path).unwrap();
+    let staged_path = sink.temporary.clone().expect("regular staging file");
+    // Simulate another principal replacing the staging name with a different inode before publish.
+    std::fs::remove_file(&staged_path).unwrap();
+    std::fs::write(&staged_path, "decoy-file").unwrap();
+    let err = sink
+        .write(&created())
+        .expect_err("swapped staging inode must be refused before rename");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("replaced before publication"),
+        "unexpected error: {rendered}"
+    );
+    assert!(
+        !rendered.contains("recovery file retained"),
+        "replaced staging pathname must never be reported as a retained recovery file: {rendered}"
+    );
+    assert!(
+        !path.exists(),
+        "decoy file must never be published to the destination path"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_sink_reports_error_when_parent_directory_moved_before_publish() {
+    let base = tmp("moved-parent-base");
+    let orig_dir = base.join("orig");
+    let moved_dir = base.join("moved");
+    std::fs::create_dir_all(&orig_dir).unwrap();
+    let orig_path = orig_dir.join("cred.json");
+    let mut sink = SecretSink::open(&orig_path).unwrap();
+    // Move the parent directory during the gateway call; publication still lands in moved_dir,
+    // so write() must fail rather than falsely reporting success at orig_path.
+    std::fs::rename(&orig_dir, &moved_dir).unwrap();
+    let err = sink
+        .write(&created())
+        .expect_err("moving parent directory must fail instead of reporting stale orig_path");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("now resolves elsewhere"),
+        "unexpected error: {rendered}"
+    );
+    assert!(
+        !rendered.contains("no verified recovery file"),
+        "already-published moved directory must not contradict itself with staging-absent replay advice: {rendered}"
+    );
+    assert!(
+        moved_dir.join("cred.json").exists(),
+        "credential must still have been published safely in the original directory handle"
+    );
+}
+
+#[test]
+fn raw_json_fallback_normalizes_carriage_return_whitespace() {
+    // Deeply nested JSON (> 64 levels) triggers the fallback path; raw CR whitespace must never
+    // reach the terminal.
+    let mut deep = String::new();
+    for _ in 0..70 {
+        deep.push_str("{\r\"a\":");
+    }
+    deep.push('1');
+    for _ in 0..70 {
+        deep.push('}');
+    }
+    let mut out = Vec::new();
+    write_pretty_raw_json(&deep, &mut out).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(!rendered.contains('\r'), "raw CR leaked: {rendered:?}");
+    let decoded: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    assert!(decoded.is_object());
+}
+
+#[test]
+fn grantless_keys_create_sends_1_6_issue_field_without_kinds_preflight() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let mut buf = [0; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let reply = if req.starts_with("POST /api/v1/admin/keys") {
+                        // Simulate a pre-1.6.0 gateway rejecting unknown field `issue` with 400.
+                        if req.contains("\"issue\":[]") {
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else {
+                            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                    } else {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                    seen.push(req);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("mock listener accept failed: {e}"),
+            }
+        }
+        seen
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key("replay-grantless-1")
+        .unwrap();
+    let args = KeyCreateArgs {
+        name: "svc".into(),
+        group: None,
+        parent: None,
+        expires_in: None,
+        expires_at: None,
+        labels: Vec::new(),
+        grants: Vec::new(),
+        allowed_pools: Vec::new(),
+        allow_all: false,
+        no_pools: false,
+        issue: Vec::new(),
+        issue_aws_credential: false,
+    };
+    let err = cmd_keys_create(&client, &args, true, None)
+        .expect_err("pre-1.6.0 gateway rejecting 1.6.0 `issue` field must fail closed");
+    assert!(err.to_string().contains("400"), "{err:#}");
+    stop.store(true, Ordering::SeqCst);
+    let seen = worker.join().unwrap();
+    assert_eq!(
+        seen.len(),
+        1,
+        "grantless keys create must go directly to POST /keys without GET /kinds: {seen:?}"
+    );
+    assert!(seen[0].starts_with("POST /api/v1/admin/keys"));
+    assert!(
+        seen[0].contains("\"issue\":[]"),
+        "POST /keys body must always include 1.6.0 `issue` field: {}",
+        seen[0]
+    );
+}
+
+#[test]
+fn action_in_flight_409_is_reported_non_retryable_even_on_rotate() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0; 4096];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"error":{"code":"conflict","reason":"action_in_flight","retryable":false,"message":"secret-should-not-echo"}}"#;
+        let resp = format!(
+            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key("rot-1")
+        .unwrap();
+    let err = client
+        .rotate_key("vk_1")
+        .expect_err("409 action_in_flight must return an error");
+    worker.join().unwrap();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("not retryable"),
+        "expected non-retryable action_in_flight error, got: {msg}"
+    );
+    assert!(
+        !msg.contains("secret-should-not-echo"),
+        "error body must never be echoed: {msg}"
+    );
+    assert!(
+        !msg.contains("retry with the same --idempotency-key"),
+        "action_in_flight must never suggest idempotency retry: {msg}"
+    );
+}
+
+#[test]
+fn key_view_preserves_and_renders_allow_caller_credential_without_plane_grants() {
+    let raw = r#"{"id":"vk_pt","name":"passthrough","state":"active","enabled":true,"created_at":0,"allow_caller_credential":["openai"]}"#;
+    let view: KeyView = serde_json::from_str(raw).unwrap();
+    assert_eq!(
+        view.allow_caller_credential.as_deref(),
+        Some(&["openai".to_string()][..])
+    );
+    let reencoded: serde_json::Value = serde_json::to_value(&view).unwrap();
+    assert_eq!(
+        reencoded["allow_caller_credential"],
+        serde_json::json!(["openai"])
+    );
+    assert_ne!(
+        key_grants_summary(&view).to_string(),
+        "(none)",
+        "keys list GRANTS column must surface passthrough allow_caller_credential"
+    );
+    assert!(
+        key_grants_summary(&view)
+            .to_string()
+            .starts_with("caller:open"),
+        "expected caller:open... in GRANTS column, got {}",
+        key_grants_summary(&view)
+    );
+
+    let mut rendered = Vec::new();
+    write_key_view(&view, false, &mut rendered).unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    assert!(
+        text.contains("allow_caller_credential: openai"),
+        "expected allow_caller_credential in text output, got:\n{text}"
+    );
+    assert!(
+        !text.contains("grants:     (none)"),
+        "passthrough-only key must not report grants: (none):\n{text}"
+    );
+}
+
+#[test]
+fn admin_key_view_and_rotated_view_preserve_admin_and_passthrough_grants() {
+    let raw = r#"{"id":"vk_adm","name":"ops-admin","state":"active","enabled":true,"created_at":0,"admin":{"scope":"full","verbs":[],"verbs_all":true}}"#;
+    let view: KeyView = serde_json::from_str(raw).unwrap();
+    let reencoded: serde_json::Value = serde_json::to_value(&view).unwrap();
+    assert_eq!(reencoded["admin"]["scope"], "full");
+    assert_eq!(reencoded["admin"]["verbs_all"], true);
+    assert_eq!(key_grants_summary(&view).to_string(), "admin:full");
+
+    let mut rendered = Vec::new();
+    write_key_view(&view, false, &mut rendered).unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    assert!(
+        text.contains("admin:      full (all verbs)"),
+        "expected admin grant in keys get output, got:\n{text}"
+    );
+    assert!(
+        !text.contains("grants:     (none)"),
+        "admin key must not report grants: (none):\n{text}"
+    );
+
+    let rot_raw = r#"{"id":"vk_rot","name":"rot","state":"active","enabled":true,"created_at":0,"token":"bbk_x","expires_at":1,"allow_caller_credential":["*"],"admin":{"scope":"read-only","verbs":["get_info"],"verbs_all":false}}"#;
+    let rot: RotatedKeyView = serde_json::from_str(rot_raw).unwrap();
+    let rot_json: serde_json::Value = serde_json::to_value(&rot).unwrap();
+    assert_eq!(
+        rot_json["allow_caller_credential"],
+        serde_json::json!(["*"])
+    );
+    assert_eq!(rot_json["admin"]["scope"], "read-only");
+}
+
+#[test]
+fn idempotent_keys_create_refuses_discovery_dependent_shorthands() {
+    let client = Client::new("http://127.0.0.1:1", "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key("det-1")
+        .unwrap();
+    for (allow_all, no_pools, allowed_pools) in [
+        (true, false, vec![]),
+        (false, true, vec![]),
+        (false, false, vec!["p1".to_string()]),
+    ] {
+        let args = KeyCreateArgs {
+            name: "svc".into(),
+            group: None,
+            parent: None,
+            expires_in: None,
+            expires_at: None,
+            labels: Vec::new(),
+            grants: Vec::new(),
+            allowed_pools,
+            allow_all,
+            no_pools,
+            issue: Vec::new(),
+            issue_aws_credential: false,
+        };
+        let err = cmd_keys_create(&client, &args, true, None)
+            .expect_err("discovery-dependent shorthand with --idempotency-key must be refused");
+        assert!(
+            err.to_string().contains("discovery-dependent"),
+            "unexpected error: {err:#}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn inherited_non_regular_sink_times_out_without_emitting_bytes_after_deadline() {
+    use nix::fcntl::OFlag;
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let fifo = tmp("stalled-sink.fifo");
+    nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let mut filler = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OFlag::O_NONBLOCK.bits())
+        .open(&fifo)
+        .unwrap();
+    let block = [b'a'; 4096];
+    let mut filled = 0usize;
+    while let Ok(n) = filler.write(&block) {
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    while let Ok(n) = filler.write(b"b") {
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    let mut blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let start = std::time::Instant::now();
+    let mut bounded = DeadlineWriter::new(
+        &mut blocking_writer,
+        start + std::time::Duration::from_millis(80),
+        "credential to inherited descriptor",
+    );
+    let err = bounded
+        .write_all(b"{\"token\":\"canary\"}\n")
+        .expect_err("full pipe with stalled reader must time out instead of blocking forever");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err:#}");
+    assert!(
+        err.to_string().contains("timed out writing credential"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "timeout must return promptly"
+    );
+    // Drain the pipe after timeout: no background writer exists, so zero canary bytes may arrive.
+    let mut drained = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = filler.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        drained.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(
+        drained.len(),
+        filled,
+        "no bytes may be emitted after timeout"
+    );
+    assert!(
+        !drained.windows(6).any(|w| w == b"canary"),
+        "credential bytes must never arrive after timeout"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn deadline_writer_never_mutates_shared_fd_nonblock_flag() {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let fifo = tmp("shared-flags.fifo");
+    nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OFlag::O_NONBLOCK.bits())
+        .open(&fifo)
+        .unwrap();
+    let mut blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let shared_dup = blocking_writer.try_clone().unwrap();
+    let shared_fd = shared_dup.as_raw_fd();
+    let before = OFlag::from_bits_retain(fcntl(shared_fd, FcntlArg::F_GETFL).unwrap());
+    assert!(!before.contains(OFlag::O_NONBLOCK));
+
+    let mut bounded = DeadlineWriter::new(
+        &mut blocking_writer,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+        "shared fifo",
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let private = bounded
+            .private_nonblock
+            .as_ref()
+            .expect("Linux /proc/self/fd reopen must acquire a private O_NONBLOCK handle");
+        let private_flags =
+            OFlag::from_bits_retain(fcntl(private.as_raw_fd(), FcntlArg::F_GETFL).unwrap());
+        assert!(private_flags.contains(OFlag::O_NONBLOCK));
+    }
+    let during = OFlag::from_bits_retain(fcntl(shared_fd, FcntlArg::F_GETFL).unwrap());
+    assert!(
+        !during.contains(OFlag::O_NONBLOCK),
+        "DeadlineWriter must never set O_NONBLOCK on the shared open file description"
+    );
+    bounded.write_all(b"hello-shared\n").unwrap();
+    drop(bounded);
+
+    let after = OFlag::from_bits_retain(fcntl(shared_fd, FcntlArg::F_GETFL).unwrap());
+    assert!(
+        !after.contains(OFlag::O_NONBLOCK),
+        "shared open file description must stay blocking after DeadlineWriter finishes"
+    );
+    let mut out = [0u8; 32];
+    let n = reader.read(&mut out).unwrap();
+    assert_eq!(&out[..n], b"hello-shared\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn interruptible_write_bounds_blocked_shared_fd_without_mutating_flags() {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let fifo = tmp("raced-post-poll.fifo");
+    nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let mut filler = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OFlag::O_NONBLOCK.bits())
+        .open(&fifo)
+        .unwrap();
+    let block = [b'a'; 4096];
+    let mut filled = 0usize;
+    while let Ok(n) = filler.write(&block) {
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    while let Ok(n) = filler.write(b"b") {
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    let blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let shared_dup = blocking_writer.try_clone().unwrap();
+    let shared_fd = shared_dup.as_raw_fd();
+    assert!(
+        !OFlag::from_bits_retain(fcntl(shared_fd, FcntlArg::F_GETFL).unwrap())
+            .contains(OFlag::O_NONBLOCK)
+    );
+    // Bypass poll(POLLOUT) and call write_once_interruptible directly on a full blocking FIFO to
+    // simulate another writer filling the pipe between poll() and write(2).
+    let start = std::time::Instant::now();
+    let err = write_once_interruptible(
+        &blocking_writer,
+        b"canary-post-poll",
+        start + std::time::Duration::from_millis(80),
+        "raced fifo",
+    )
+    .expect_err("blocking write on full FIFO must abort at deadline via SIGUSR2");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err:#}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "interruptible write must return promptly at deadline"
+    );
+    assert!(
+        !OFlag::from_bits_retain(fcntl(shared_fd, FcntlArg::F_GETFL).unwrap())
+            .contains(OFlag::O_NONBLOCK),
+        "interruptible write must never set O_NONBLOCK on the shared open file description"
+    );
+    let mut drained = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = filler.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        drained.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(
+        drained.len(),
+        filled,
+        "no bytes may be emitted after interruptible write timeout"
+    );
+    assert!(
+        !drained.windows(6).any(|w| w == b"canary"),
+        "credential bytes must never arrive after timeout"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stderr_diagnostic_write_times_out_on_stalled_pipe() {
+    use nix::fcntl::OFlag;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let fifo = tmp("stalled-stderr.fifo");
+    nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let mut filler = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OFlag::O_NONBLOCK.bits())
+        .open(&fifo)
+        .unwrap();
+    let block = [b'a'; 4096];
+    while filler.write(&block).is_ok_and(|n| n > 0) {}
+    while filler.write(b"b").is_ok_and(|n| n > 0) {}
+    let stalled_stderr = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let start = std::time::Instant::now();
+    let err = write_bytes_to_fd_bounded(
+        &stalled_stderr,
+        b"error: credential sink timed out\n",
+        std::time::Duration::from_millis(80),
+        "stderr",
+    )
+    .expect_err("diagnostic write to a stalled /dev/fd/2 pipe must time out");
+    assert!(
+        format!("{err:#}").contains("timed out writing stderr"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "stderr timeout must return promptly"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_secret_bounded_stdout_allows_dev_null_while_secret_mode_rejects_it() {
+    use std::os::fd::AsFd as _;
+    let dev_null = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    let non_secret = BoundedStdout::prepare_fd(dev_null.as_fd(), false)
+        .expect("non-secret mutation summary must accept /dev/null stdout");
+    non_secret
+        .with_writer(|out| {
+            writeln!(out, "ok")?;
+            Ok(())
+        })
+        .unwrap();
+    let err = BoundedStdout::prepare_fd(dev_null.as_fd(), true)
+        .err()
+        .expect("secret-bearing stdout must still reject /dev/null");
+    assert!(
+        format!("{err:#}").contains("once-shown credential"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn explicit_grant_keys_create_skips_kinds_without_idempotency_key() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        while !stop_worker.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                        .unwrap();
+                    let mut req_bytes = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req_bytes.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&req_bytes[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if req_bytes.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req_bytes).into_owned();
+                    let body = r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_x","expires_at":7,"allowed_pools":["p1"]}"#;
+                    let reply = if req.starts_with("POST /api/v1/admin/keys") {
+                        format!(
+                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                    seen.push(req);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("mock listener accept failed: {e}"),
+            }
+        }
+        seen
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let args = KeyCreateArgs {
+        name: "svc".into(),
+        group: None,
+        parent: None,
+        expires_in: None,
+        expires_at: None,
+        labels: Vec::new(),
+        grants: vec!["allowed_pools=p1".into()],
+        allowed_pools: Vec::new(),
+        allow_all: false,
+        no_pools: false,
+        issue: Vec::new(),
+        issue_aws_credential: false,
+    };
+    let secret_path = tmp("explicit-grant-secret.json");
+    cmd_keys_create(&client, &args, true, Some(&secret_path)).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let seen = worker.join().unwrap();
+    assert_eq!(
+        seen.len(),
+        1,
+        "explicit --grant must go directly to POST /keys without GET /kinds: {seen:?}"
+    );
+    assert!(seen[0].starts_with("POST /api/v1/admin/keys"));
+    assert!(
+        seen[0].contains("\"allowed_pools\":[\"p1\"]"),
+        "POST /keys must include explicit grant: {}",
+        seen[0]
+    );
+}
+
+#[test]
+fn write_rotated_warns_when_rotated_key_is_not_active_or_enabled() {
+    let revoked: RotatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_r","name":"rev","state":"revoked","enabled":false,"created_at":0,"token":"bbk_x","expires_at":7}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_rotated(&revoked, false, None, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("warning: key is permanently revoked (enabled: false)"),
+        "expected permanent-revocation warning for revoked key, got:\n{text}"
+    );
+
+    let disabled: RotatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_d","name":"dis","state":"active","enabled":false,"created_at":0,"token":"bbk_x","expires_at":7}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_rotated(&disabled, false, None, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("warning: key remains active (enabled: false)"),
+        "expected unusable-key warning for disabled key, got:\n{text}"
+    );
+
+    let active: RotatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_a","name":"act","state":"active","enabled":true,"created_at":0,"token":"bbk_x","expires_at":7}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_rotated(&active, false, None, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        !text.contains("warning: key remains"),
+        "active enabled key must not emit unusable warning:\n{text}"
+    );
+}
+
+#[test]
+fn key_view_and_hook_view_preserve_expires_at_aud_and_attachments() {
+    let raw = r#"{"id":"vk_exp","name":"exp","state":"active","enabled":true,"created_at":0,"expires_at":1800000000,"aud":"https://api.example"}"#;
+    let view: KeyView = serde_json::from_str(raw).unwrap();
+    assert_eq!(view.expires_at, Some(1_800_000_000));
+    assert_eq!(view.aud.as_deref(), Some("https://api.example"));
+    let mut rendered = Vec::new();
+    write_key_view(&view, false, &mut rendered).unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    assert!(
+        text.contains("expires_at: 1800000000 (unix seconds)"),
+        "expected expires_at in keys get output, got:\n{text}"
+    );
+    assert!(
+        text.contains("aud:        https://api.example"),
+        "expected aud in keys get output, got:\n{text}"
+    );
+
+    let hook_raw = r#"{"name":"h1","kind":"gate","transport":{"kind":"plugin","target":"p"},"attachments":[{"target":"pools.default","instance":null,"position":2}]}"#;
+    let hook: client::HookView = serde_json::from_str(hook_raw).unwrap();
+    assert_eq!(hook.attachments.len(), 1);
+    assert_eq!(hook.attachments[0].target, "pools.default");
+    assert_eq!(hook.attachments[0].position, 2);
+    let reencoded: serde_json::Value = serde_json::to_value(&hook).unwrap();
+    assert_eq!(reencoded["attachments"][0]["target"], "pools.default");
+    assert_eq!(reencoded["attachments"][0]["position"], 2);
+
+    // Long plane grant + passthrough must not be truncated so caller:* stays visible.
+    let combo: KeyView = serde_json::from_str(
+        r#"{"id":"vk_c","name":"combo","state":"active","enabled":true,"created_at":0,"allowed_models":["very-long-model-name"],"allow_caller_credential":["*"]}"#,
+    )
+    .unwrap();
+    let summary = key_grants_summary(&combo).to_string();
+    assert!(
+        summary.contains("caller:*"),
+        "long plane grant must not hide passthrough caller:* grant: {summary}"
+    );
+
+    // Plugin inventory renderer must surface ABI validation failures (`valid: false`, `error`).
+    let bad_plugin: client::PluginView = serde_json::from_str(
+        r#"{"name":"bad-plug","type":"provider","loader":"dylib","active":false,"valid":false,"error":"abi mismatch","file":"bad.so"}"#,
+    )
+    .unwrap();
+    let mut pout = Vec::new();
+    write_plugin_rows(&[bad_plugin], &mut pout).unwrap();
+    let ptext = String::from_utf8(pout).unwrap();
+    assert!(
+        ptext.contains("false") && ptext.contains("abi mismatch"),
+        "plugin rows must surface valid=false and error: {ptext}"
+    );
 }

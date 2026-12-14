@@ -22,6 +22,10 @@ case "${1:-}" in
   '')
     echo "$$" > "$CALLER_STATE.pid"
     if [ "$CALLER_CASE" = exited ]; then exit 23; fi
+    if [ "$CALLER_CASE" = term-stubborn ]; then
+      while [ ! -f "$CALLER_STATE.probe_ready" ]; do sleep 0.01; done
+      exit 23
+    fi
     if [ "$CALLER_CASE" = stubborn ]; then
       # Ignore TERM with no child processes, and announce readiness only after installing the trap
       # so cleanup cannot win a startup race.
@@ -43,7 +47,7 @@ emit_padding() {
   awk 'BEGIN { for (i = 0; i < 8192; i++) printf "fixture detail"; print "" }'
 }
 case "$1 ${2:-}" in
-  'info ')
+  'info '|'info --json')
     # Synchronize the simulated old listener with the newly launched child exiting.
     if [ "$CALLER_CASE" = exited ]; then
       while [ ! -f "$CALLER_STATE.pid" ]; do sleep 0.01; done
@@ -51,27 +55,49 @@ case "$1 ${2:-}" in
     elif [ "$CALLER_CASE" = stubborn ]; then
       while [ ! -f "$CALLER_STATE.ready" ]; do sleep 0.01; done
     fi
-    echo 'busbar 1.6.0'
-    # A pipe buffer's worth of trailing output reliably exposes early-closing grep.
-    emit_padding
+    if [ "${2:-}" = "--json" ]; then
+      echo '{"version":"1.6.0","readiness":{"ready":true}}'
+    else
+      echo 'busbar 1.6.0'
+      # A pipe buffer's worth of trailing output reliably exposes early-closing grep.
+      emit_padding
+    fi
     ;;
   'keys create')
     case "$3" in
-      throwaway) echo '{"id":"key2"}' ;;
+      throwaway)
+        touch "$CALLER_STATE.throwaway"
+        echo '{"id":"key2"}' ;;
       audit-only)
-        if [ "$CALLER_CASE" = no-pools-null ]; then echo '{"id":"audit","allowed_models":null}';
-        else echo '{"id":"audit","allowed_models":[]}'; fi ;;
+        if [ "$CALLER_CASE" = no-pools-null ]; then echo '{"id":"audit","allowed_models":null,"allowed_tools":[]}';
+        elif [ "$CALLER_CASE" = mint-lost-grants ] || [ "$CALLER_CASE" = discover-missing-p2 ]; then echo '{"id":"audit","allowed_models":[]}';
+        else echo '{"id":"audit","allowed_models":[],"allowed_tools":[]}'; fi ;;
       *) [ "$CALLER_CASE" != no-token ] || { echo '{"id":"key1"}'; exit 0; }
         printf '{"id":"key'\''1","token":"fixture-original-credential"}\n' ;;
     esac ;;
   'keys get')
-    if [ -f "$CALLER_STATE.revoked" ]; then echo '{"state":"revoked"}';
+    if [ "${3:-}" = key2 ]; then
+      if [ -f "$CALLER_STATE.deleted" ]; then
+        echo 'error: gateway returned 404 Not Found; response body withheld because it may contain credentials' >&2
+        exit 1
+      else
+        echo '{"id":"key2","state":"active"}'
+      fi
+    elif [ "${3:-}" = audit ]; then
+      # Drop only one of two explicit grant fields to prove partial loss is caught.
+      if [ "$CALLER_CASE" = get-lost-grants ] || [ "$CALLER_CASE" = mint-lost-grants ] || [ "$CALLER_CASE" = discover-missing-p2 ]; then echo '{"id":"audit","state":"active","allowed_models":[]}';
+      else echo '{"id":"audit","state":"active","allowed_models":[],"allowed_tools":[]}'; fi
+    elif [ -f "$CALLER_STATE.revoked" ]; then echo '{"state":"revoked"}';
     else echo '{"state":"active"}'; fi ;;
   'keys list')
-    if [ "$CALLER_CASE" = delete-still-listed ]; then
-      printf '{"items":[{"id":"key'\''1"},{"id":"key2"}]}\n'
+    audit_item='{"id":"audit","allowed_models":[],"allowed_tools":[]}'
+    if [ "$CALLER_CASE" = list-lost-grants ] || [ "$CALLER_CASE" = mint-lost-grants ] || [ "$CALLER_CASE" = discover-missing-p2 ]; then
+      audit_item='{"id":"audit","allowed_models":[]}'
+    fi
+    if [ "$CALLER_CASE" = delete-still-listed ] || { [ -f "$CALLER_STATE.throwaway" ] && [ ! -f "$CALLER_STATE.deleted" ]; }; then
+      printf '{"items":[{"id":"key'\''1"},%s,{"id":"key2"}]}\n' "$audit_item"
     else
-      printf '{"items":[{"id":"key'\''1"}]}\n'
+      printf '{"items":[{"id":"key'\''1"},%s]}\n' "$audit_item"
     fi ;;
   'keys rotate')
     if [ "$CALLER_CASE" = no-credential ]; then echo '{"token":"","secret":null}';
@@ -80,7 +106,9 @@ case "$1 ${2:-}" in
   'keys revoke')
     [ "$CALLER_CASE" = revoke-no-effect ] || touch "$CALLER_STATE.revoked"
     echo 'revoked'; emit_padding ;;
-  'keys delete') echo 'tombstone'; emit_padding ;;
+  'keys delete')
+    [ "$CALLER_CASE" = delete-still-listed ] || touch "$CALLER_STATE.deleted"
+    echo 'tombstone'; emit_padding ;;
   'hooks list'|'plugins list') echo '{}' ;;
   'config version')
     # Distinct durable generation (10 -> 11) vs process-local version (1 -> 2).
@@ -93,7 +121,7 @@ case "$1 ${2:-}" in
     # Real 1.6.0 EffectiveConfigView: plane-owned models under .planes (no top-level .models).
     version=1; gen=10; extra=''
     if [ -f "$CALLER_STATE" ]; then
-      version=2
+      [ "$CALLER_CASE" = stale ] || version=2
       [ "$CALLER_CASE" = stale-generation ] || gen=11
       [ "$CALLER_CASE" = no-effect ] || extra=',"apply-proof":{"provider":"mock"}'
     fi
@@ -114,8 +142,8 @@ case "$1 ${2:-}" in
     case "$CALLER_CASE" in
       refuse) echo 'fixture: apply always fails' >&2; exit 27 ;;
       false-ack) echo '{"applied":false,"config_version":1}'; exit 0 ;;
-      stale) echo '{"applied":true,"config_version":1}'; exit 0 ;;
-      success|stubborn|no-effect|stale-generation) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":2}' ;;
+      stale) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":1}'; exit 0 ;;
+      success|stubborn|no-effect|stale-generation|discover-success) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":2}' ;;
       *) exit 2 ;;
     esac ;;
   *) echo "unexpected admin call: $*" >&2; exit 2 ;;
@@ -141,6 +169,7 @@ done
 chmod +x "$WORK/bin/"*
 export PATH="$WORK/bin:$PATH"
 export PYTHONOPTIMIZE=1
+export BUSBAR_EXPECTED_GRANT_FIELDS="allowed_models,allowed_tools"
 
 # Only the stubborn-child regression needs a deadline. Ordinary runs have no timer.
 run_driver() {
@@ -163,7 +192,7 @@ run_driver() {
   done
   wait "$child"
 }
-for scenario in refuse false-ack stale stale-generation no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null delete-still-listed exited success stubborn; do
+for scenario in refuse false-ack stale stale-generation no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null mint-lost-grants get-lost-grants list-lost-grants delete-still-listed exited success stubborn; do
   export CALLER_CASE=$scenario CALLER_STATE="$WORK/$scenario.applied"
   if run_driver >"$WORK/$scenario.log" 2>&1; then
     [[ "$scenario" = success || "$scenario" = stubborn ]] || { cat "$WORK/$scenario.log"; echo "$scenario passed unexpectedly" >&2; exit 1; }
@@ -184,12 +213,16 @@ for scenario in refuse false-ack stale stale-generation no-effect no-credential 
       grep -q 'FAIL: keys revoke: key is not revoked' "$WORK/$scenario.log" ;;
     no-token)
       grep -q 'keys create returned no signed token' "$WORK/$scenario.log" ;;
-    no-pools-null)
+    no-pools-null|mint-lost-grants)
       grep -q 'FAIL: keys create --no-pools produced grants=' "$WORK/$scenario.log" ;;
+    get-lost-grants)
+      grep -q 'FAIL: keys get for --no-pools key lost explicit empty allow-lists' "$WORK/$scenario.log" ;;
+    list-lost-grants)
+      grep -q 'FAIL: keys list for --no-pools key lost explicit empty allow-lists' "$WORK/$scenario.log" ;;
     delete-still-listed)
       grep -q 'FAIL: deleted key still appears in the list' "$WORK/$scenario.log" ;;
   esac
-  if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != no-token && "$scenario" != no-pools-null && "$scenario" != delete-still-listed && "$scenario" != exited ]]; then
+  if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != no-token && "$scenario" != no-pools-null && "$scenario" != mint-lost-grants && "$scenario" != get-lost-grants && "$scenario" != list-lost-grants && "$scenario" != delete-still-listed && "$scenario" != exited ]]; then
     [ -f "$CALLER_STATE.invoked" ] || { cat "$WORK/$scenario.log"; echo 'apply was never exercised' >&2; exit 1; }
   else
     [ ! -f "$CALLER_STATE.invoked" ] || { echo "$scenario unexpectedly reached apply" >&2; exit 1; }
@@ -220,3 +253,148 @@ if bash "$ROOT/scripts/integration.sh" "$WORK/invalid-busbar" "$WORK/admin" >"$W
   echo 'invalid config unexpectedly passed' >&2; exit 1
 fi
 [ -z "$(ls -A "$TMPDIR")" ] || { echo 'early failure leaked temporary credentials' >&2; exit 1; }
+
+# Live paginated /kinds?category=plane discovery (with BUSBAR_EXPECTED_GRANT_FIELDS unset):
+# must pass --max-time, follow next_cursor across pages, fail closed on curl errors or repeated
+# cursors, and reject a missing page-2 grant field even when mint/get/list all consistently omit it.
+cat > "$WORK/bin/curl" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+# Drain stdin (--config -) and verify bounded timeouts and --noproxy are set.
+cat >/dev/null
+has_timeout=0
+has_noproxy=0
+url=""
+for arg in "$@"; do
+  [ "$arg" != "--max-time" ] || has_timeout=1
+  [ "$arg" != "--noproxy" ] || has_noproxy=1
+  url="$arg"
+done
+[ "$has_timeout" -eq 1 ] || { echo "curl invoked without --max-time" >&2; exit 98; }
+[ "$has_noproxy" -eq 1 ] || { echo "curl invoked without --noproxy" >&2; exit 98; }
+case "$CALLER_CASE" in
+  discover-curl-error)
+    exit 22 ;;
+  discover-cursor-loop)
+    echo '{"items":[{"grant_field":"allowed_models"}],"next_cursor":"stuck"}' ;;
+  discover-success|discover-missing-p2)
+    case "$url" in
+      *"cursor=page2"*)
+        echo '{"items":[{"grant_field":"allowed_tools"}],"next_cursor":null}' ;;
+      *)
+        echo '{"items":[{"grant_field":"allowed_models"}],"next_cursor":"page2"}' ;;
+    esac ;;
+  *)
+    echo "unexpected curl invocation in $CALLER_CASE" >&2; exit 97 ;;
+esac
+SH
+chmod +x "$WORK/bin/curl"
+
+unset BUSBAR_EXPECTED_GRANT_FIELDS
+for scenario in discover-success discover-missing-p2 discover-curl-error discover-cursor-loop; do
+  export CALLER_CASE=$scenario CALLER_STATE="$WORK/$scenario.applied"
+  if bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/admin" >"$WORK/$scenario.log" 2>&1; then
+    [ "$scenario" = discover-success ] || { cat "$WORK/$scenario.log"; echo "$scenario passed unexpectedly" >&2; exit 1; }
+    grep -q 'INTEGRATION OK' "$WORK/$scenario.log"
+  else
+    [ "$scenario" != discover-success ] || { cat "$WORK/$scenario.log"; exit 1; }
+    case "$scenario" in
+      discover-missing-p2)
+        grep -q 'FAIL: keys create --no-pools produced grants=' "$WORK/$scenario.log" ;;
+      discover-curl-error)
+        grep -q 'FAIL: failed to discover plane grant fields' "$WORK/$scenario.log" ;;
+      discover-cursor-loop)
+        grep -q 'FAIL: GET /kinds pagination repeated cursor: stuck' "$WORK/$scenario.log" ;;
+    esac
+  fi
+  if [ -f "$CALLER_STATE.pid" ]; then
+    pid=$(cat "$CALLER_STATE.pid")
+    if kill -0 "$pid" 2>/dev/null; then echo "fixture gateway leaked: $pid" >&2; exit 1; fi
+    rm "$CALLER_STATE.pid"
+  fi
+done
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'discovery failure leaked temporary credentials' >&2; exit 1; }
+
+# Pre-1.6.0 gateways lack GET /kinds?category=plane and cannot complete keys create; integration.sh
+# must reject them immediately before launching a gateway.
+cat > "$WORK/legacy-busbar" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+  --version) echo 'busbar 1.5.5' ;;
+  --generate-signing-key) echo 'fixture-signing-key' ;;
+  *) echo 'unexpected invocation of legacy busbar' >&2; exit 99 ;;
+esac
+SH
+chmod +x "$WORK/legacy-busbar"
+if bash "$ROOT/scripts/integration.sh" "$WORK/legacy-busbar" "$WORK/admin" >"$WORK/legacy.log" 2>&1; then
+  echo 'legacy 1.5.5 busbar unexpectedly passed' >&2; exit 1
+fi
+grep -q 'requires busbar >= 1.6.0' "$WORK/legacy.log" || { cat "$WORK/legacy.log"; exit 1; }
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'legacy failure leaked temporary credentials' >&2; exit 1; }
+
+# A readiness probe that stalls inside `info --json` must be terminated at the readiness deadline
+# rather than holding integration.sh past the stated timeout.
+cat > "$WORK/stalled-admin" <<'SH'
+#!/usr/bin/env bash
+exec sleep 30
+SH
+chmod +x "$WORK/stalled-admin"
+export CALLER_CASE=stalled-ready CALLER_STATE="$WORK/stalled-ready.applied"
+start_ts=$(date +%s)
+if BUSBAR_ITEST_READY_TIMEOUT=2 bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/stalled-admin" >"$WORK/stalled-ready.log" 2>&1; then
+  echo 'stalled readiness probe unexpectedly passed' >&2; exit 1
+fi
+elapsed=$(( $(date +%s) - start_ts ))
+[ "$elapsed" -le 6 ] || { echo "stalled readiness probe overran 2s deadline (${elapsed}s)" >&2; cat "$WORK/stalled-ready.log"; exit 1; }
+grep -q 'exceeded the 2s readiness deadline' "$WORK/stalled-ready.log" || { cat "$WORK/stalled-ready.log"; exit 1; }
+if [ -f "$CALLER_STATE.pid" ]; then
+  pid=$(cat "$CALLER_STATE.pid")
+  if kill -0 "$pid" 2>/dev/null; then echo "stalled readiness leaked gateway: $pid" >&2; exit 1; fi
+  rm "$CALLER_STATE.pid"
+fi
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'stalled readiness leaked temporary credentials' >&2; exit 1; }
+
+# Leading-zero timeout values (such as 08/09, invalid octal in bash arithmetic) must fail
+# immediately at validation before launching busbar.
+if BUSBAR_ITEST_READY_TIMEOUT=08 bash "$ROOT/scripts/integration.sh" "$WORK/legacy-busbar" "$WORK/admin" >"$WORK/octal-timeout.log" 2>&1; then
+  echo 'leading-zero BUSBAR_ITEST_READY_TIMEOUT unexpectedly passed' >&2; exit 1
+fi
+grep -q 'without leading zeros' "$WORK/octal-timeout.log" || { cat "$WORK/octal-timeout.log"; exit 1; }
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'octal timeout leaked temporary credentials' >&2; exit 1; }
+
+# A 1.6.0 info response that omits `.readiness` must never be treated as ready.
+cat > "$WORK/missing-readiness-admin" <<'SH'
+#!/usr/bin/env bash
+echo '{"version":"1.6.0"}'
+SH
+chmod +x "$WORK/missing-readiness-admin"
+export CALLER_CASE=missing-readiness CALLER_STATE="$WORK/missing-readiness.applied"
+if BUSBAR_ITEST_READY_TIMEOUT=2 bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/missing-readiness-admin" >"$WORK/missing-readiness.log" 2>&1; then
+  echo 'missing readiness field unexpectedly passed' >&2; exit 1
+fi
+grep -q 'did not report readiness.ready=true' "$WORK/missing-readiness.log" || { cat "$WORK/missing-readiness.log"; exit 1; }
+if [ -f "$CALLER_STATE.pid" ]; then
+  pid=$(cat "$CALLER_STATE.pid")
+  if kill -0 "$pid" 2>/dev/null; then echo "missing-readiness leaked gateway: $pid" >&2; exit 1; fi
+  rm "$CALLER_STATE.pid"
+fi
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'missing readiness leaked temporary credentials' >&2; exit 1; }
+
+# A TERM-ignoring probe active when the gateway exits must still be escalated to SIGKILL promptly.
+cat > "$WORK/term-stubborn-admin" <<'SH'
+#!/usr/bin/env bash
+trap '' TERM
+: > "$CALLER_STATE.probe_ready"
+exec sleep 30
+SH
+chmod +x "$WORK/term-stubborn-admin"
+export CALLER_CASE=term-stubborn CALLER_STATE="$WORK/term-stubborn.applied"
+start_ts=$(date +%s)
+if BUSBAR_ITEST_READY_TIMEOUT=15 bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/term-stubborn-admin" >"$WORK/term-stubborn.log" 2>&1; then
+  echo 'exited gateway with TERM-stubborn probe unexpectedly passed' >&2; exit 1
+fi
+elapsed=$(( $(date +%s) - start_ts ))
+[ "$elapsed" -le 5 ] || { echo "TERM-stubborn probe blocked gateway-exit path (${elapsed}s)" >&2; cat "$WORK/term-stubborn.log"; exit 1; }
+grep -q 'busbar exited during readiness' "$WORK/term-stubborn.log" || { cat "$WORK/term-stubborn.log"; exit 1; }
+rm -f "$CALLER_STATE.pid"
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'TERM-stubborn probe leaked temporary credentials' >&2; exit 1; }

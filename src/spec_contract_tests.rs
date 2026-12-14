@@ -18,18 +18,8 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
         "plugins_loaded",
         "not rendered in concise info view",
     ),
-    // Key views (KeyView / CreatedKeyView / RotatedKeyView): audit/ETag/lifecycle metadata is
+    // Key views (KeyView / CreatedKeyView / RotatedKeyView): audit/lifecycle metadata is
     // intentionally omitted from the compact CLI key tables and views.
-    (
-        "KeyView",
-        "expires_at",
-        "expiry is shown on mint/rotate; table focuses on state/group/pools",
-    ),
-    (
-        "KeyView",
-        "etag",
-        "optimistic concurrency token not rendered",
-    ),
     ("KeyView", "minted_by", "audit provenance not rendered"),
     ("KeyView", "minted_via", "audit provenance not rendered"),
     (
@@ -42,7 +32,6 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
         "binding_mode",
         "binding mode metadata not rendered",
     ),
-    ("KeyView", "admin", "admin-scope metadata not rendered"),
     ("KeyView", "revocation", "revocation detail not rendered"),
     ("KeyView", "deleted_at", "tombstone timestamp not rendered"),
     ("KeyView", "rotation", "rotation metadata not rendered"),
@@ -76,11 +65,6 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
         "CreatedKeyView",
         "binding_mode",
         "binding mode metadata not rendered",
-    ),
-    (
-        "CreatedKeyView",
-        "admin",
-        "admin-scope metadata not rendered",
     ),
     (
         "CreatedKeyView",
@@ -130,11 +114,6 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
     ),
     (
         "RotatedKeyView",
-        "admin",
-        "admin-scope metadata not rendered",
-    ),
-    (
-        "RotatedKeyView",
         "revocation",
         "revocation detail not rendered",
     ),
@@ -154,12 +133,6 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
         "credential inventory not rendered",
     ),
     ("RotatedKeyView", "origin", "origin metadata not rendered"),
-    // HookView: per-scope attachment details are omitted from the compact `hooks list` table.
-    (
-        "HookView",
-        "attachments",
-        "attachment details not rendered in hooks list table",
-    ),
 ];
 
 pub(crate) fn spec() -> &'static serde_json::Value {
@@ -239,6 +212,16 @@ fn schema_accepts(
             .iter()
             .all(|variant| schema_accepts(spec, variant, value));
     }
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+        if !allowed.contains(value) {
+            return false;
+        }
+    }
+    if let Some(expected) = schema.get("const") {
+        if value != expected {
+            return false;
+        }
+    }
     if let Some(types) = schema.get("type").and_then(Value::as_array) {
         return types.iter().any(|kind| {
             let mut variant = schema.clone();
@@ -250,8 +233,43 @@ fn schema_accepts(
         None => true,
         Some("null") => value.is_null(),
         Some("boolean") => value.is_boolean(),
-        Some("string") => value.is_string(),
-        Some("integer") => value.is_i64() || value.is_u64(),
+        Some("string") => value.as_str().is_some_and(|s| {
+            let char_len = s.chars().count() as u64;
+            let min_ok = schema
+                .get("minLength")
+                .and_then(Value::as_u64)
+                .is_none_or(|min| char_len >= min);
+            let max_ok = schema
+                .get("maxLength")
+                .and_then(Value::as_u64)
+                .is_none_or(|max| char_len <= max);
+            min_ok && max_ok
+        }),
+        Some("integer") => {
+            if let Some(v) = value.as_i64() {
+                let min_ok = schema
+                    .get("minimum")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|min| v >= min);
+                let max_ok = schema
+                    .get("maximum")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|max| v <= max);
+                min_ok && max_ok
+            } else if let Some(v) = value.as_u64() {
+                let min_ok = schema
+                    .get("minimum")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|min| v >= min);
+                let max_ok = schema
+                    .get("maximum")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|max| v <= max);
+                min_ok && max_ok
+            } else {
+                false
+            }
+        }
         Some("number") => value.is_number(),
         Some("array") => value.as_array().is_some_and(|values| {
             values.iter().all(|v| {
@@ -473,7 +491,11 @@ fn assert_matches<T: Serialize + DeserializeOwned>(
     assert_fields_match(spec, schema, &wire);
     let document = &spec["components"]["schemas"][schema];
     for value in schema_probes(spec, document, 0) {
-        assert!(serde_json::from_value::<T>(value).is_ok(), "{schema}: an advertised JSON type or nullable alternative cannot decode in this client");
+        let encoded = serde_json::to_vec(&value).expect("schema probe must serialize");
+        assert!(
+            serde_json::from_slice::<T>(&encoded).is_ok(),
+            "{schema}: an advertised JSON type or nullable alternative cannot decode in this client"
+        );
     }
 }
 
@@ -512,6 +534,15 @@ fn sample_key_view() -> KeyView {
         state: "active".into(),
         enabled: true,
         created_at: 0,
+        expires_at: Some(1_800_000_000),
+        aud: Some("https://api.example".into()),
+        etag: Some("\"k-1\"".into()),
+        admin: Some(KeyAdminView {
+            scope: "read-only".into(),
+            verbs: vec!["get_info".into()],
+            verbs_all: false,
+        }),
+        allow_caller_credential: Some(vec!["*".into()]),
         grants,
     }
 }
@@ -560,6 +591,8 @@ fn info_shapes_match_the_spec() {
 }
 
 pub(super) fn assert_create_key_request_matches(spec: &serde_json::Value) {
+    // Test `expires_in` and `expires_at` in separate payloads because OpenAPI declares them
+    // mutually exclusive.
     assert_request_matches(
         spec,
         "CreateKeyReq",
@@ -571,6 +604,22 @@ pub(super) fn assert_create_key_request_matches(spec: &serde_json::Value) {
             group: Some("g"),
             parent: Some("p"),
             expires_in: Some("7d"),
+            expires_at: None,
+            labels: [("k", "v")].into_iter().collect(),
+            issue: vec!["sigv4"],
+        },
+    );
+    assert_request_matches(
+        spec,
+        "CreateKeyReq",
+        &CreateKeyReq {
+            name: "svc",
+            grants: [("allowed_pools".to_string(), vec!["pool-a".to_string()])]
+                .into_iter()
+                .collect(),
+            group: Some("g"),
+            parent: Some("p"),
+            expires_in: None,
             expires_at: Some(0),
             labels: [("k", "v")].into_iter().collect(),
             issue: vec!["sigv4"],
@@ -625,6 +674,7 @@ fn key_shapes_match_the_spec() {
             created_at: 0,
             token: "bbk".into(),
             expires_at: 0,
+            aud: Some("https://api.example".into()),
             group_provisioned: false,
             aws_access_key_id: None,
             aws_secret_access_key: None,
@@ -633,6 +683,12 @@ fn key_shapes_match_the_spec() {
                 public_id: "AKIA1".into(),
                 secret: "sec".into(),
             }],
+            admin: Some(KeyAdminView {
+                scope: "full".into(),
+                verbs: vec![],
+                verbs_all: true,
+            }),
+            allow_caller_credential: Some(vec!["*".into()]),
             grants: PlaneGrants::default(),
         },
     );
@@ -649,7 +705,14 @@ fn key_shapes_match_the_spec() {
             created_at: 0,
             token: None,
             expires_at: None,
+            aud: Some("https://api.example".into()),
             secret: None,
+            admin: Some(KeyAdminView {
+                scope: "full".into(),
+                verbs: vec![],
+                verbs_all: true,
+            }),
+            allow_caller_credential: Some(vec!["*".into()]),
             grants: PlaneGrants::default(),
         },
     );
@@ -785,6 +848,20 @@ fn hook_shapes_match_the_spec() {
             phase: vec!["request".into()],
             fires_at: vec!["request".into()],
             groups: vec![],
+            attachments: vec![HookAttachmentView {
+                target: "pools.default".into(),
+                instance: None,
+                position: 0,
+            }],
+        },
+    );
+    assert_matches(
+        spec,
+        "HookAttachment",
+        &HookAttachmentView {
+            target: "pools.default".into(),
+            instance: Some("main".into()),
+            position: 1,
         },
     );
     assert_matches(
@@ -817,4 +894,663 @@ fn config_shapes_match_the_spec() {
             note: String::new(),
         },
     );
+}
+
+struct QueryParam {
+    name: &'static str,
+    always_sent: bool,
+    samples: &'static [&'static str],
+}
+
+enum RequestBodyKind {
+    None,
+    SchemaRef(&'static str),
+    InlineObject {
+        required_props: &'static [&'static str],
+        optional_props: &'static [&'static str],
+    },
+}
+
+struct ClientOperation {
+    method: &'static str,
+    path: &'static str,
+    req_body: RequestBodyKind,
+    resp_status: &'static str,
+    resp_schema: Option<&'static str>,
+    query_params: &'static [QueryParam],
+    idempotency_key: bool,
+    if_match: bool,
+}
+
+const CLIENT_OPERATIONS: &[ClientOperation] = &[
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/info",
+        req_body: RequestBodyKind::None,
+        resp_status: "200",
+        resp_schema: Some("InfoView"),
+        query_params: &[],
+        idempotency_key: false,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/keys",
+        req_body: RequestBodyKind::None,
+        resp_status: "200",
+        resp_schema: Some("KeyPageView"),
+        query_params: &[],
+        idempotency_key: false,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/keys",
+        req_body: RequestBodyKind::SchemaRef("CreateKeyReq"),
+        resp_status: "201",
+        resp_schema: Some("CreatedKeyView"),
+        query_params: &[],
+        idempotency_key: true,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/keys/{id}",
+        req_body: RequestBodyKind::None,
+        resp_status: "200",
+        resp_schema: Some("KeyView"),
+        query_params: &[],
+        idempotency_key: false,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/keys/{id}/rotate",
+        req_body: RequestBodyKind::None,
+        resp_status: "200",
+        resp_schema: Some("RotatedKeyView"),
+        query_params: &[],
+        idempotency_key: true,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/keys/{id}/revoke",
+        req_body: RequestBodyKind::None,
+        resp_status: "200",
+        resp_schema: Some("RevokeView"),
+        query_params: &[],
+        idempotency_key: true,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "delete",
+        path: "/api/v1/admin/keys/{id}",
+        req_body: RequestBodyKind::None,
+        resp_status: "204",
+        resp_schema: None,
+        query_params: &[],
+        idempotency_key: true,
+        if_match: true,
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/hooks",
+        req_body: RequestBodyKind::None,
+        resp_status: "200",
+        resp_schema: Some("Page_HookView"),
+        query_params: &[],
+        idempotency_key: false,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/plugins",
+        req_body: RequestBodyKind::None,
+        resp_status: "200",
+        resp_schema: Some("Page_PluginView"),
+        query_params: &[QueryParam {
+            name: "type",
+            always_sent: true,
+            samples: &[
+                "store",
+                "auth",
+                "hooks",
+                "secret",
+                "export",
+                "plane",
+                "transport",
+            ],
+        }],
+        idempotency_key: false,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/plugins",
+        req_body: RequestBodyKind::SchemaRef("InstallPluginReq"),
+        resp_status: "201",
+        resp_schema: Some("PluginInstallView"),
+        query_params: &[],
+        idempotency_key: true,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/plugins/inspect",
+        req_body: RequestBodyKind::SchemaRef("InspectPluginReq"),
+        resp_status: "200",
+        resp_schema: Some("PluginSchemaView"),
+        query_params: &[],
+        idempotency_key: false,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/plugins/reload",
+        req_body: RequestBodyKind::None,
+        resp_status: "200",
+        resp_schema: Some("PluginReloadView"),
+        query_params: &[],
+        idempotency_key: true,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/kinds",
+        req_body: RequestBodyKind::None,
+        resp_status: "200",
+        resp_schema: Some("KindsPage"),
+        query_params: &[
+            QueryParam {
+                name: "category",
+                always_sent: true,
+                samples: &["plane"],
+            },
+            QueryParam {
+                name: "cursor",
+                always_sent: false,
+                samples: &["cursor-1"],
+            },
+        ],
+        idempotency_key: false,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "get",
+        path: "/api/v1/admin/config",
+        req_body: RequestBodyKind::None,
+        resp_status: "200",
+        resp_schema: Some("EffectiveConfigView"),
+        query_params: &[],
+        idempotency_key: false,
+        if_match: false,
+    },
+    ClientOperation {
+        method: "post",
+        path: "/api/v1/admin/config/apply",
+        req_body: RequestBodyKind::InlineObject {
+            required_props: &["config"],
+            optional_props: &["providers"],
+        },
+        resp_status: "200",
+        resp_schema: Some("ConfigApplyView"),
+        query_params: &[],
+        idempotency_key: true,
+        if_match: true,
+    },
+];
+
+fn check_client_operations(spec: &serde_json::Value) -> Result<(), String> {
+    let paths = spec["paths"]
+        .as_object()
+        .ok_or_else(|| "OpenAPI spec missing `paths` object".to_string())?;
+    for op in CLIENT_OPERATIONS {
+        let item = paths
+            .get(op.path)
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| format!("missing path {}", op.path))?;
+        let method_obj = item
+            .get(op.method)
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| format!("missing operation {} {}", op.method.to_uppercase(), op.path))?;
+        match op.req_body {
+            RequestBodyKind::None => {
+                if method_obj
+                    .get("requestBody")
+                    .and_then(|b| b.get("required"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    return Err(format!(
+                        "{} {}: spec requires a requestBody that this client does not send",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+            }
+            RequestBodyKind::SchemaRef(req_name) => {
+                let expected = format!("#/components/schemas/{req_name}");
+                let actual = method_obj
+                    .get("requestBody")
+                    .and_then(|b| b.pointer("/content/application~1json/schema/$ref"))
+                    .and_then(|v| v.as_str());
+                if actual != Some(expected.as_str()) {
+                    return Err(format!(
+                        "{} {}: requestBody schema mismatch (expected {expected}, got {actual:?})",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+            }
+            RequestBodyKind::InlineObject {
+                required_props,
+                optional_props,
+            } => {
+                let schema = method_obj
+                    .get("requestBody")
+                    .and_then(|b| b.pointer("/content/application~1json/schema"))
+                    .ok_or_else(|| {
+                        format!(
+                            "{} {}: missing inline application/json requestBody schema",
+                            op.method.to_uppercase(),
+                            op.path
+                        )
+                    })?;
+                if schema.get("type").and_then(|v| v.as_str()) != Some("object") {
+                    return Err(format!(
+                        "{} {}: inline requestBody schema must be type `object`",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+                let props = schema
+                    .get("properties")
+                    .and_then(|p| p.as_object())
+                    .ok_or_else(|| {
+                        format!(
+                            "{} {}: inline requestBody schema missing `properties`",
+                            op.method.to_uppercase(),
+                            op.path
+                        )
+                    })?;
+                for &prop in required_props.iter().chain(optional_props.iter()) {
+                    let prop_schema = props.get(prop).ok_or_else(|| {
+                        format!(
+                            "{} {}: inline requestBody missing property `{prop}`",
+                            op.method.to_uppercase(),
+                            op.path
+                        )
+                    })?;
+                    if !schema_accepts(spec, prop_schema, &serde_json::json!({})) {
+                        return Err(format!(
+                            "{} {}: inline requestBody property `{prop}` rejects JSON object",
+                            op.method.to_uppercase(),
+                            op.path
+                        ));
+                    }
+                }
+                if let Some(req_arr) = schema.get("required").and_then(|r| r.as_array()) {
+                    for req_prop in req_arr.iter().filter_map(|v| v.as_str()) {
+                        if !required_props.contains(&req_prop) {
+                            return Err(format!(
+                                "{} {}: inline requestBody requires unexpected property `{req_prop}`",
+                                op.method.to_uppercase(),
+                                op.path
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let resp = method_obj
+            .get("responses")
+            .and_then(|r| r.get(op.resp_status))
+            .ok_or_else(|| {
+                format!(
+                    "{} {}: missing {} response",
+                    op.method.to_uppercase(),
+                    op.path,
+                    op.resp_status
+                )
+            })?;
+        if op.path == "/api/v1/admin/config" && op.method == "get" {
+            let etag_header = resp.pointer("/headers/ETag/schema").ok_or_else(|| {
+                "GET /api/v1/admin/config (200): missing ETag response header".to_string()
+            })?;
+            if !schema_accepts(
+                spec,
+                etag_header,
+                &serde_json::Value::String("\"dep_0123456789abcdef0123456789abcdef.1\"".into()),
+            ) {
+                return Err(
+                    "GET /api/v1/admin/config (200): ETag response header schema rejects quoted string".to_string(),
+                );
+            }
+            if let Some(pattern) = etag_header.get("pattern").and_then(|v| v.as_str()) {
+                if pattern != r#"^"dep_[0-9a-f]{32}\.[0-9]+"$"# {
+                    return Err(format!(
+                        "GET /api/v1/admin/config (200): ETag header pattern `{pattern}` diverged from expected deployment ETag pattern"
+                    ));
+                }
+            }
+        }
+        if let Some(resp_name) = op.resp_schema {
+            let expected = format!("#/components/schemas/{resp_name}");
+            let actual = resp
+                .pointer("/content/application~1json/schema/$ref")
+                .and_then(|v| v.as_str());
+            if actual != Some(expected.as_str()) {
+                return Err(format!(
+                    "{} {} ({}): response schema mismatch (expected {expected}, got {actual:?})",
+                    op.method.to_uppercase(),
+                    op.path,
+                    op.resp_status
+                ));
+            }
+        }
+        let all_params: Vec<&serde_json::Value> = item
+            .get("parameters")
+            .and_then(|p| p.as_array())
+            .into_iter()
+            .flatten()
+            .chain(
+                method_obj
+                    .get("parameters")
+                    .and_then(|p| p.as_array())
+                    .into_iter()
+                    .flatten(),
+            )
+            .map(|p| {
+                p.get("$ref")
+                    .and_then(|v| v.as_str())
+                    .and_then(|r| r.strip_prefix('#'))
+                    .and_then(|ptr| spec.pointer(ptr))
+                    .unwrap_or(p)
+            })
+            .collect();
+        for p in &all_params {
+            if p.get("required").and_then(|v| v.as_bool()) != Some(true) {
+                continue;
+            }
+            let loc = p.get("in").and_then(|v| v.as_str()).unwrap_or("");
+            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match loc {
+                "path" => {}
+                "query" => {
+                    if !op
+                        .query_params
+                        .iter()
+                        .any(|q| q.name == name && q.always_sent)
+                    {
+                        return Err(format!(
+                            "{} {}: spec requires query parameter `{name}` that this client does not always send",
+                            op.method.to_uppercase(),
+                            op.path
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "{} {}: spec requires {other} parameter `{name}` that this client does not send",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+            }
+        }
+        if op.idempotency_key {
+            let header_param = all_params
+                .iter()
+                .copied()
+                .find(|p| {
+                    p.get("in").and_then(|v| v.as_str()) == Some("header")
+                        && p.get("name").and_then(|v| v.as_str()) == Some("Idempotency-Key")
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{} {}: missing optional header parameter `Idempotency-Key`",
+                        op.method.to_uppercase(),
+                        op.path
+                    )
+                })?;
+            let header_schema = header_param.get("schema").ok_or_else(|| {
+                format!(
+                    "{} {}: header parameter `Idempotency-Key` missing schema",
+                    op.method.to_uppercase(),
+                    op.path
+                )
+            })?;
+            if !schema_accepts(
+                spec,
+                header_schema,
+                &serde_json::Value::String("op-2026_01:key.1".into()),
+            ) {
+                return Err(format!(
+                    "{} {}: header parameter `Idempotency-Key` schema rejects valid client key",
+                    op.method.to_uppercase(),
+                    op.path
+                ));
+            }
+            if let Some(min_len) = header_schema.get("minLength").and_then(|v| v.as_u64()) {
+                if min_len > 1 {
+                    return Err(format!(
+                        "{} {}: `Idempotency-Key` minLength={min_len} rejects valid 1-byte client keys",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+            }
+            if let Some(max_len) = header_schema.get("maxLength").and_then(|v| v.as_u64()) {
+                if max_len < 128 {
+                    return Err(format!(
+                        "{} {}: `Idempotency-Key` maxLength={max_len} rejects valid 128-byte client keys",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+            }
+            if let Some(pattern) = header_schema.get("pattern").and_then(|v| v.as_str()) {
+                if pattern != "^[A-Za-z0-9._:-]+$" {
+                    return Err(format!(
+                        "{} {}: `Idempotency-Key` pattern `{pattern}` diverged from client validation `^[A-Za-z0-9._:-]+$`",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+            }
+        }
+        if op.if_match {
+            let header_param = all_params
+                .iter()
+                .copied()
+                .find(|p| {
+                    p.get("in").and_then(|v| v.as_str()) == Some("header")
+                        && p.get("name").and_then(|v| v.as_str()) == Some("If-Match")
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{} {}: missing optional header parameter `If-Match`",
+                        op.method.to_uppercase(),
+                        op.path
+                    )
+                })?;
+            let header_schema = header_param.get("schema").ok_or_else(|| {
+                format!(
+                    "{} {}: header parameter `If-Match` missing schema",
+                    op.method.to_uppercase(),
+                    op.path
+                )
+            })?;
+            if !schema_accepts(
+                spec,
+                header_schema,
+                &serde_json::Value::String("\"v1\"".into()),
+            ) {
+                return Err(format!(
+                    "{} {}: header parameter `If-Match` schema rejects valid ETag",
+                    op.method.to_uppercase(),
+                    op.path
+                ));
+            }
+        }
+        for qp in op.query_params {
+            let param = qp.name;
+            let samples = qp.samples;
+            let param_obj = all_params
+                .iter()
+                .copied()
+                .find(|p| {
+                    p.get("in").and_then(|v| v.as_str()) == Some("query")
+                        && p.get("name").and_then(|v| v.as_str()) == Some(param)
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{} {}: missing query parameter `{param}`",
+                        op.method.to_uppercase(),
+                        op.path
+                    )
+                })?;
+            let param_schema = param_obj.get("schema").ok_or_else(|| {
+                format!(
+                    "{} {}: query parameter `{param}` missing schema",
+                    op.method.to_uppercase(),
+                    op.path
+                )
+            })?;
+            for &sample in samples {
+                if !schema_accepts(
+                    spec,
+                    param_schema,
+                    &serde_json::Value::String(sample.into()),
+                ) {
+                    return Err(format!(
+                        "{} {}: query parameter `{param}` schema rejects client value `{sample}`",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn all_client_operations_are_bound_in_openapi_paths() {
+    if let Err(err) = check_client_operations(spec()) {
+        panic!("OpenAPI operation binding check failed: {err}");
+    }
+}
+
+#[test]
+fn spec_contract_rejects_removed_plugins_inspect_operation() {
+    // Removing POST /api/v1/admin/plugins/inspect while keeping InspectPluginReq and
+    // PluginSchemaView in components.schemas must fail the contract gate.
+    let mut mutated = spec().clone();
+    mutated["paths"]
+        .as_object_mut()
+        .expect("paths object")
+        .remove("/api/v1/admin/plugins/inspect");
+    assert!(
+        mutated["components"]["schemas"]["InspectPluginReq"].is_object()
+            && mutated["components"]["schemas"]["PluginSchemaView"].is_object(),
+        "fixture must keep component schemas present"
+    );
+    let err = check_client_operations(&mutated)
+        .expect_err("removed /api/v1/admin/plugins/inspect operation must fail contract gate");
+    assert!(
+        err.contains("/api/v1/admin/plugins/inspect"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn spec_contract_rejects_incompatible_kinds_category_enum() {
+    let mut mutated = spec().clone();
+    let params = mutated["paths"]["/api/v1/admin/kinds"]["get"]["parameters"]
+        .as_array_mut()
+        .expect("kinds parameters");
+    let category = params
+        .iter_mut()
+        .find(|p| p["name"] == "category")
+        .expect("category parameter");
+    category["schema"]["enum"] = serde_json::json!(["auth", "store"]);
+    let err = check_client_operations(&mutated)
+        .expect_err("removing `plane` from GET /kinds category enum must fail contract gate");
+    assert!(err.contains("plane"), "unexpected error: {err}");
+}
+
+#[test]
+fn spec_contract_rejects_new_required_query_parameter() {
+    let mut mutated = spec().clone();
+    mutated["paths"]["/api/v1/admin/kinds"]["get"]["parameters"]
+        .as_array_mut()
+        .expect("kinds parameters")
+        .push(serde_json::json!({
+            "in": "query",
+            "name": "tenant",
+            "required": true,
+            "schema": { "type": "string" }
+        }));
+    let err = check_client_operations(&mutated)
+        .expect_err("adding a new required query parameter must fail contract gate");
+    assert!(err.contains("tenant"), "unexpected error: {err}");
+
+    // Marking an optional-on-page-1 query parameter (`cursor`) required must also fail.
+    let mut req_cursor = spec().clone();
+    let params = req_cursor["paths"]["/api/v1/admin/kinds"]["get"]["parameters"]
+        .as_array_mut()
+        .expect("kinds parameters");
+    let cursor = params
+        .iter_mut()
+        .find(|p| p["name"] == "cursor")
+        .expect("cursor parameter");
+    cursor["required"] = serde_json::json!(true);
+    let err = check_client_operations(&req_cursor)
+        .expect_err("requiring optional query parameter `cursor` must fail contract gate");
+    assert!(err.contains("cursor"), "unexpected error: {err}");
+}
+
+#[test]
+fn spec_contract_rejects_broken_config_apply_inline_body_and_missing_idempotency_key() {
+    let mut no_apply_body = spec().clone();
+    no_apply_body["paths"]["/api/v1/admin/config/apply"]["post"]
+        .as_object_mut()
+        .expect("config apply op")
+        .remove("requestBody");
+    let err = check_client_operations(&no_apply_body)
+        .expect_err("removing config apply inline requestBody must fail contract gate");
+    assert!(err.contains("/api/v1/admin/config/apply"), "{err}");
+
+    let mut no_idem = spec().clone();
+    let params = no_idem["paths"]["/api/v1/admin/keys"]["post"]["parameters"]
+        .as_array_mut()
+        .expect("post keys parameters");
+    params.retain(|p| p["name"] != "Idempotency-Key");
+    let err = check_client_operations(&no_idem)
+        .expect_err("removing Idempotency-Key from POST /keys must fail contract gate");
+    assert!(err.contains("Idempotency-Key"), "{err}");
+
+    let mut bad_pattern = spec().clone();
+    let apply_params = bad_pattern["paths"]["/api/v1/admin/config/apply"]["post"]["parameters"]
+        .as_array_mut()
+        .expect("config apply parameters");
+    let idem = apply_params
+        .iter_mut()
+        .find(|p| p["name"] == "Idempotency-Key")
+        .expect("Idempotency-Key parameter");
+    idem["schema"]["pattern"] = serde_json::json!("^[0-9]+$");
+    let err = check_client_operations(&bad_pattern)
+        .expect_err("tightening Idempotency-Key pattern must fail contract gate");
+    assert!(err.contains("pattern"), "{err}");
+
+    let mut no_if_match = spec().clone();
+    let del_params = no_if_match["paths"]["/api/v1/admin/keys/{id}"]["delete"]["parameters"]
+        .as_array_mut()
+        .expect("delete key parameters");
+    del_params.retain(|p| p["name"] != "If-Match");
+    let err = check_client_operations(&no_if_match)
+        .expect_err("removing If-Match from DELETE /keys/{id} must fail contract gate");
+    assert!(err.contains("If-Match"), "{err}");
 }

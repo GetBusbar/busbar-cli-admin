@@ -7,7 +7,8 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 export REAL_CARGO
 REAL_CARGO=$(command -v cargo)
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+export TEST_CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+export TEST_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RELEASE_CALLS="$WORK/calls"
 export RELEASE_CORE
 mkdir -p "$WORK/bin" "$WORK/client/release" "$WORK/core/crates/busbar-core-admin/src/v1/json"
@@ -39,9 +40,9 @@ if [ "${1:-}" = -C ]; then
   repo=$2
   shift 2
 fi
+while [ "${1:-}" = -c ]; do shift 2; done
 printf 'git %s\n' "$*" >> "$RELEASE_CALLS"
 if [ "$repo" = "$RELEASE_CORE" ]; then
-  while [ "${1:-}" = -c ]; do shift 2; done
   case "$1" in
     rev-parse)
       case "${2:-}" in
@@ -56,6 +57,7 @@ if [ "$repo" = "$RELEASE_CORE" ]; then
           printf 'object 9999999999999999999999999999999999999999\ntype commit\ntag v99.0.1\ntagger Fixture <fixture@example.invalid> 1700000000 +0000\n\nrelease: v99.0.1\n-----BEGIN SSH SIGNATURE-----\nfixture\n-----END SSH SIGNATURE-----\n' ;;
         *) exit 2 ;;
       esac ;;
+    show) cat "$RELEASE_CORE/${2#*:}" ;;
     verify-tag|diff|ls-files) exit 0 ;;
     *) exit 2 ;;
   esac
@@ -69,8 +71,13 @@ case "$1" in
     fi
     exit 1 ;;
   ls-files|reset) exit 0 ;;
-  rev-parse) [ "${2:-}" != HEAD ] || echo 1111111111111111111111111111111111111111 ;;
+  rev-parse)
+    case "${2:-}" in
+      HEAD) echo 1111111111111111111111111111111111111111 ;;
+      *) exit 1 ;;
+    esac ;;
   tag) echo v0.2.3 ;;
+  ls-remote) exit 0 ;;
   *) exit 2 ;;
 esac
 SH
@@ -79,10 +86,11 @@ cat > "$WORK/bin/cargo" <<'SH'
 set -euo pipefail
 printf 'cargo %s\n' "$*" >> "$RELEASE_CALLS"
 case "$*" in
-  'test --locked spec_contract -- --nocapture') exec "$REAL_CARGO" "$@" ;;
+  'update --workspace --offline') exec "$REAL_CARGO" "$@" ;;
+  'test --locked spec_contract -- --nocapture') CARGO_HOME="$TEST_CARGO_HOME" CARGO_TARGET_DIR="$TEST_CARGO_TARGET_DIR" exec "$REAL_CARGO" "$@" ;;
   'build --release --locked --bin '* )
     [ "$RELEASE_CASE" = integration-refusal ] || exit 28
-    printf '{"reason":"compiler-artifact","target":{"name":"%s","kind":["bin"]},"executable":"/fixture/%s"}\n' "$5" "$5"
+    printf '{"reason":"compiler-artifact","fresh":false,"target":{"name":"%s","kind":["bin"]},"executable":"/fixture/%s"}\n' "$5" "$5"
     ;;
   *) [ "$RELEASE_CASE" = integration-refusal ] || exit 28 ;;
 esac
@@ -92,7 +100,7 @@ export PATH="$WORK/bin:$PATH"
 export RELEASE_SPEC="$WORK/download.json"
 
 # Establish the positive control before interpreting any nonzero result as a contract refusal.
-(cd "$WORK/client" && BUSBAR_SPEC="$ROOT/openapi.json" "$REAL_CARGO" test --locked spec_contract -- --nocapture)
+(cd "$WORK/client" && CARGO_TARGET_DIR="$TEST_CARGO_TARGET_DIR" BUSBAR_SPEC="$ROOT/openapi.json" "$REAL_CARGO" test --locked spec_contract -- --nocapture)
 for scenario in downloaded-field-removed paired-field-removed integration-refusal; do
   export RELEASE_CASE=$scenario
   : > "$RELEASE_CALLS"
@@ -127,7 +135,10 @@ SH
   # Pre-commit refusal rolls back refreshed files to pre-run HEAD so they stay in sync and retryable.
   [ "$(cat "$WORK/client/.busbar-core")" = "$orig_core_ver" ]
   [ "$(jq -er '.info.version' "$WORK/client/openapi.json")" = "$orig_core_ver" ]
-  if grep -Eq '^git (tag|push|commit|add)( |$)' "$RELEASE_CALLS"; then
+  cmp -s "$WORK/client/Cargo.toml" "$ROOT/Cargo.toml"
+  cmp -s "$WORK/client/Cargo.lock" "$ROOT/Cargo.lock"
+  if grep -Eq '^git (push|commit|add)( |$)' "$RELEASE_CALLS" \
+    || grep -E '^git tag( |$)' "$RELEASE_CALLS" | grep -qv '^git tag -l '; then
     cat "$RELEASE_CALLS"; echo 'release mutation reached after qualification refusal' >&2; exit 1
   fi
 done

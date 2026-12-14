@@ -2,6 +2,7 @@
 # Retry an interrupted publication without invoking cargo or a remote service, verifying branch
 # preflight and cryptographic SSH tag signature + authorized signer enforcement on every path.
 set -euo pipefail
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -40,6 +41,13 @@ while [ "$i" -lt "${#args[@]}" ]; do
 done
 if [ "$sub" = push ]; then
   printf 'push %s\n' "${args[*]:$((i + 1))}" >> "$RETRY_WORK/calls"
+  exit 0
+fi
+if [ "$sub" = ls-remote ]; then
+  printf 'ls-remote %s\n' "${args[*]:$((i + 1))}" >> "$RETRY_WORK/calls"
+  if [ -n "${RETRY_REMOTE_TAG_OID:-}" ]; then
+    printf '%s\trefs/tags/v0.2.4\n' "$RETRY_REMOTE_TAG_OID"
+  fi
   exit 0
 fi
 exec "$REAL_GIT" "${args[@]}"
@@ -92,12 +100,12 @@ tag_obj=$(git -C "$WORK/client" rev-parse refs/tags/v0.2.4)
 [ "$(git -C "$WORK/client" cat-file -t refs/tags/v0.2.4)" = "tag" ]
 [ "$tag_obj" != "$release_commit" ]
 grep -q '^qualified ' "$WORK/calls"
-grep -qx "push --atomic origin ${release_commit}:refs/heads/main ${tag_obj}:refs/tags/v0.2.4" "$WORK/calls"
+grep -qx "push --atomic --no-follow-tags origin ${release_commit}:refs/heads/main ${tag_obj}:refs/tags/v0.2.4" "$WORK/calls"
 
 # 3. Retry with an already-signed authorized tag at release_commit verifies and pushes atomically.
 : > "$WORK/calls"
 (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core")
-grep -qx "push --atomic origin ${release_commit}:refs/heads/main ${tag_obj}:refs/tags/v0.2.4" "$WORK/calls"
+grep -qx "push --atomic --no-follow-tags origin ${release_commit}:refs/heads/main ${tag_obj}:refs/tags/v0.2.4" "$WORK/calls"
 
 # 4. Existing tag pointing to a different revision is refused before push.
 git -C "$WORK/client" tag -d v0.2.4 >/dev/null
@@ -159,15 +167,19 @@ grep -q 'failed SSH tag format or header verification' "$WORK/replay.log"
 if grep -q '^push' "$WORK/calls"; then echo 'replayed retry pushed' >&2; exit 1; fi
 git -C "$WORK/client" tag -d v0.2.3 >/dev/null
 
-# 9. Existing tag signed by an unauthorized key (k2) is refused before push.
+# 9. Existing tag signed by an unauthorized key (k2) is refused before push even when
+# repo-local gpg.ssh.program is poisoned to `true` or BUSBAR_ALLOWED_SIGNERS points at k2.
+printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k2.pub")" > "$WORK/rogue_signers"
 git -C "$WORK/client" tag -d v0.2.4 >/dev/null
 git -C "$WORK/client" -c gpg.format=ssh -c user.signingkey="$WORK/k2" tag -s -m "unauthorized" v0.2.4 "$release_commit"
+git -C "$WORK/client" config gpg.ssh.program true
 : > "$WORK/calls"
-if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unauth.log" 2>&1; then
-  echo 'retry accepted a tag signed by an unauthorized key' >&2; exit 1
+if (cd "$WORK/client" && BUSBAR_ALLOWED_SIGNERS="$WORK/rogue_signers" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unauth.log" 2>&1; then
+  echo 'retry accepted a tag signed by an unauthorized key or honored BUSBAR_ALLOWED_SIGNERS' >&2; exit 1
 fi
 grep -q 'failed signature verification' "$WORK/unauth.log"
 if grep -q '^push' "$WORK/calls"; then echo 'unauthorized retry pushed' >&2; exit 1; fi
+git -C "$WORK/client" config --unset gpg.ssh.program
 
 # 10. Creating a new tag with an unauthorized signing key fails verification, cleans up the local
 # tag, and never pushes.
@@ -182,3 +194,47 @@ if git -C "$WORK/client" rev-parse -q --verify refs/tags/v0.2.4 >/dev/null; then
   echo 'failed new tag was not cleaned up' >&2; exit 1
 fi
 if grep -q '^push' "$WORK/calls"; then echo 'unauthorized new tag pushed' >&2; exit 1; fi
+
+# 11. Maintenance commit landed after an interrupted push (release commit is no longer HEAD):
+# must refuse when origin lacks refs/tags/v0.2.4, when origin's tag OID does not match the
+# verified signed local tag (e.g. forged/lightweight/stale tag), or when v0.2.4 was cut for a
+# different openapi.json/.busbar-core than HEAD; succeed as idempotent no-op ONLY when the
+# verified signed tag at release_commit matches origin's exact tag OID and HEAD's spec/pin.
+git -C "$WORK/client" config user.signingkey "$WORK/k1"
+printf 'maintenance\n' > "$WORK/client/README.md"
+git -C "$WORK/client" add README.md
+git -C "$WORK/client" commit -qm "docs: maintenance note"
+
+# 11a. Missing local/remote tag -> refused.
+: > "$WORK/calls"
+if (cd "$WORK/client" && RETRY_REMOTE_TAG_OID="" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unpublished-head.log" 2>&1; then
+  echo 'release silently returned idempotent no-op while v0.2.4 was missing' >&2; exit 1
+fi
+grep -q 'local release tag v0.2.4 is missing' "$WORK/unpublished-head.log"
+if grep -q '^push' "$WORK/calls"; then echo 'unpublished non-HEAD pushed' >&2; exit 1; fi
+
+# 11b. Local tag signed at prev_commit (different openapi.json/.busbar-core: 1.5.0 vs 1.6.0)
+# and matching origin OID -> refused so a newer spec on main is never silently skipped.
+git -C "$WORK/client" -c gpg.format=ssh -c user.signingkey="$WORK/k1" tag -s -m "release: v0.2.4" v0.2.4 "$prev_commit"
+old_tag_obj=$(git -C "$WORK/client" rev-parse refs/tags/v0.2.4)
+: > "$WORK/calls"
+if (cd "$WORK/client" && RETRY_REMOTE_TAG_OID="$old_tag_obj" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/stale-spec-head.log" 2>&1; then
+  echo 'release silently skipped a newer spec when v0.2.4 pointed to an older spec commit' >&2; exit 1
+fi
+grep -q 'cut for a different openapi.json/.busbar-core' "$WORK/stale-spec-head.log"
+git -C "$WORK/client" tag -d v0.2.4 >/dev/null
+
+# 11c. Valid signed tag at release_commit, but origin advertises a mismatched (all-zero) OID -> refused.
+git -C "$WORK/client" -c gpg.format=ssh -c user.signingkey="$WORK/k1" tag -s -m "release: v0.2.4" v0.2.4 "$release_commit"
+valid_tag_obj=$(git -C "$WORK/client" rev-parse refs/tags/v0.2.4)
+: > "$WORK/calls"
+if (cd "$WORK/client" && RETRY_REMOTE_TAG_OID="0000000000000000000000000000000000000000" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/mismatched-oid.log" 2>&1; then
+  echo 'release accepted an unverified all-zero remote tag OID' >&2; exit 1
+fi
+grep -q 'not published on origin' "$WORK/mismatched-oid.log"
+
+# 11d. Valid signed tag at release_commit AND origin advertises that exact tag OID -> idempotent no-op.
+: > "$WORK/calls"
+(cd "$WORK/client" && RETRY_REMOTE_TAG_OID="$valid_tag_obj" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/published-head.log" 2>&1
+grep -q 'idempotent no-op' "$WORK/published-head.log"
+if grep -q '^push' "$WORK/calls"; then echo 'already-published no-op pushed' >&2; exit 1; fi

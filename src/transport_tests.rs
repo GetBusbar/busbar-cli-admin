@@ -14,7 +14,7 @@ fn key_ids_cannot_change_the_operation_path() {
         Client::key_path("vk_1", "/rotate").unwrap(),
         "/keys/vk_1/rotate"
     );
-    for id in ["", ".", ".."] {
+    for id in ["", ".", "..", ".\t.", ".\r.", ".\n.", "vk_a\tbc"] {
         assert!(Client::key_path(id, "").is_err());
     }
 }
@@ -268,10 +268,7 @@ fn pre_encoded_json_body_matches_the_json_builder_request() {
         String::from_utf8(request).unwrap().to_ascii_lowercase()
     });
     let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
-    let value: serde_json::Value = serde_json::from_str(r#"{ "a" : [1, 2.50] }"#).unwrap();
-    let view = client
-        .config_apply(serde_json::to_vec(&value).unwrap())
-        .unwrap();
+    let view = client.config_apply(b"{\"a\":[1,2.50]}".to_vec()).unwrap();
     assert!(view.applied);
     assert_eq!(view.config_version, 3);
     let request = worker.join().unwrap();
@@ -391,7 +388,7 @@ fn ring_is_in_no_build_of_the_cli() {
         .args(["tree", "--locked", "--all-features", "--target", "all"])
         .args([
             "--edges",
-            "normal,build",
+            "normal,build,dev",
             "--prefix",
             "none",
             "--invert",
@@ -414,31 +411,66 @@ fn ring_is_in_no_build_of_the_cli() {
 }
 
 /// Single-crypto-module guard: no non-AWS-LC crypto, TLS, or QUIC/chacha20 crate may enter any
-/// build of the CLI across any target or feature combination.
+/// build of the CLI across any target or feature combination. Covers the full union of
+/// `build.rs::BANNED_DIRECT` and `deny.toml`.
 #[test]
 fn no_non_module_crypto_crates_in_any_build() {
     const BANNED: &[&str] = &[
         "ring",
-        "chacha20",
-        "quinn",
-        "quinn-proto",
-        "jsonwebtoken",
-        "sha1",
-        "sha2",
-        "hmac",
-        "md5",
-        "md-5",
-        "digest",
-        "ed25519-dalek",
-        "p256",
-        "p384",
-        "rsa",
-        "aes-gcm",
-        "chacha20poly1305",
         "openssl",
         "openssl-sys",
         "native-tls",
+        "boring",
+        "boring-sys",
+        "libsodium-sys",
+        "sodiumoxide",
+        "sha1",
+        "sha2",
+        "sha3",
+        "md-5",
+        "md5",
+        "hmac",
+        "aes",
+        "aes-gcm",
+        "chacha20",
+        "chacha20poly1305",
+        "cipher",
+        "digest",
+        "hkdf",
+        "pbkdf2",
+        "p256",
+        "p384",
+        "p521",
+        "rsa",
+        "ed25519",
+        "ed25519-dalek",
+        "curve25519-dalek",
+        "x25519-dalek",
+        "blake2",
+        "blake3",
+        "rcgen",
+        "quinn",
+        "quinn-proto",
+        "jsonwebtoken",
     ];
+    // Keep the transitive graph policy a superset of build.rs's BANNED_DIRECT list so the two
+    // lists cannot silently drift apart.
+    let build_rs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs"))
+        .expect("read build.rs");
+    let direct_block = build_rs
+        .split("const BANNED_DIRECT: &[&str] = &[")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("BANNED_DIRECT array in build.rs");
+    for line in direct_block.lines() {
+        let trimmed = line.trim().trim_end_matches(',').trim();
+        if let Some(name) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            assert!(
+                BANNED.contains(&name),
+                "build.rs bans `{name}` directly, but transitive graph guard omits it"
+            );
+        }
+    }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let out = std::process::Command::new(cargo)
         .args([
@@ -448,7 +480,7 @@ fn no_non_module_crypto_crates_in_any_build() {
             "--target",
             "all",
             "--edges",
-            "normal,build",
+            "normal,build,dev",
             "--prefix",
             "none",
             "--format",
@@ -474,4 +506,1556 @@ fn no_non_module_crypto_crates_in_any_build() {
         "non-module crypto crates in build graph (AWS-LC only):\n{}",
         hits.join("\n")
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SpdxTok {
+    LParen,
+    RParen,
+    And,
+    Or,
+    Ident(String),
+}
+
+fn tokenize_spdx(expr: &str) -> Option<Vec<SpdxTok>> {
+    let mut raw: Vec<SpdxTok> = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut Vec<SpdxTok>| {
+        if cur.is_empty() {
+            return;
+        }
+        let word = std::mem::take(cur);
+        match word.as_str() {
+            "AND" => out.push(SpdxTok::And),
+            "OR" => out.push(SpdxTok::Or),
+            _ => out.push(SpdxTok::Ident(word)),
+        }
+    };
+    for ch in expr.chars() {
+        match ch {
+            '(' => {
+                flush(&mut cur, &mut raw);
+                raw.push(SpdxTok::LParen);
+            }
+            ')' => {
+                flush(&mut cur, &mut raw);
+                raw.push(SpdxTok::RParen);
+            }
+            '/' => {
+                flush(&mut cur, &mut raw);
+                raw.push(SpdxTok::Or);
+            }
+            c if c.is_whitespace() => flush(&mut cur, &mut raw),
+            c => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut raw);
+
+    // Fold `A WITH B` into a single `Ident("A WITH B")` atom.
+    let mut tokens: Vec<SpdxTok> = Vec::with_capacity(raw.len());
+    let mut iter = raw.into_iter();
+    while let Some(tok) = iter.next() {
+        if matches!(&tok, SpdxTok::Ident(w) if w == "WITH") {
+            let Some(SpdxTok::Ident(base)) = tokens.pop() else {
+                return None;
+            };
+            let Some(SpdxTok::Ident(exc)) = iter.next() else {
+                return None;
+            };
+            tokens.push(SpdxTok::Ident(format!("{base} WITH {exc}")));
+        } else {
+            tokens.push(tok);
+        }
+    }
+    Some(tokens)
+}
+
+fn spdx_expr_allowed(expr: &str, allowed: &[String]) -> bool {
+    fn parse_or(toks: &[SpdxTok], pos: &mut usize, allowed: &[String]) -> Option<bool> {
+        let mut lhs = parse_and(toks, pos, allowed)?;
+        while matches!(toks.get(*pos), Some(SpdxTok::Or)) {
+            *pos += 1;
+            let rhs = parse_and(toks, pos, allowed)?;
+            lhs = lhs || rhs;
+        }
+        Some(lhs)
+    }
+    fn parse_and(toks: &[SpdxTok], pos: &mut usize, allowed: &[String]) -> Option<bool> {
+        let mut lhs = parse_atom(toks, pos, allowed)?;
+        while matches!(toks.get(*pos), Some(SpdxTok::And)) {
+            *pos += 1;
+            let rhs = parse_atom(toks, pos, allowed)?;
+            lhs = lhs && rhs;
+        }
+        Some(lhs)
+    }
+    fn parse_atom(toks: &[SpdxTok], pos: &mut usize, allowed: &[String]) -> Option<bool> {
+        match toks.get(*pos)? {
+            SpdxTok::LParen => {
+                *pos += 1;
+                let inner = parse_or(toks, pos, allowed)?;
+                if matches!(toks.get(*pos), Some(SpdxTok::RParen)) {
+                    *pos += 1;
+                    Some(inner)
+                } else {
+                    None
+                }
+            }
+            SpdxTok::Ident(id) => {
+                *pos += 1;
+                Some(allowed.iter().any(|a| a == id))
+            }
+            _ => None,
+        }
+    }
+    let Some(toks) = tokenize_spdx(expr) else {
+        return false;
+    };
+    if toks.is_empty() {
+        return false;
+    }
+    let mut pos = 0;
+    matches!(parse_or(&toks, &mut pos, allowed), Some(true)) && pos == toks.len()
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TomlVal {
+    Str(String),
+    Bool(bool),
+    Num(String),
+    Array(Vec<TomlVal>),
+    Table(TomlTable),
+}
+
+type TomlTable = std::collections::BTreeMap<String, TomlVal>;
+
+struct TomlParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> TomlParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            src: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn skip_inline_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                self.pos += 1;
+            }
+            if self.peek() == Some(b'#') {
+                while let Some(b) = self.peek() {
+                    self.pos += 1;
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect(&mut self, ch: u8) -> Result<(), String> {
+        match self.peek() {
+            Some(b) if b == ch => {
+                self.pos += 1;
+                Ok(())
+            }
+            other => Err(format!(
+                "expected {:?} at byte {}, got {:?}",
+                ch as char,
+                self.pos,
+                other.map(|b| b as char)
+            )),
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        match self.peek() {
+            Some(b'"') => {
+                self.pos += 1;
+                let mut out = String::new();
+                while let Some(b) = self.peek() {
+                    self.pos += 1;
+                    match b {
+                        b'"' => return Ok(out),
+                        b'\\' => {
+                            let esc = self
+                                .peek()
+                                .ok_or_else(|| "unterminated escape in TOML string".to_string())?;
+                            self.pos += 1;
+                            match esc {
+                                b'"' => out.push('"'),
+                                b'\\' => out.push('\\'),
+                                b'n' => out.push('\n'),
+                                b'r' => out.push('\r'),
+                                b't' => out.push('\t'),
+                                other => {
+                                    return Err(format!(
+                                        "unsupported TOML escape \\{} at byte {}",
+                                        other as char, self.pos
+                                    ))
+                                }
+                            }
+                        }
+                        _ => {
+                            let start = self.pos - 1;
+                            while let Some(next) = self.peek() {
+                                if next == b'"' || next == b'\\' {
+                                    break;
+                                }
+                                self.pos += 1;
+                            }
+                            let chunk = std::str::from_utf8(&self.src[start..self.pos])
+                                .map_err(|e| format!("invalid UTF-8 in TOML string: {e}"))?;
+                            out.push_str(chunk);
+                        }
+                    }
+                }
+                Err("unterminated TOML basic string".to_string())
+            }
+            Some(b'\'') => {
+                self.pos += 1;
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b == b'\'' {
+                        let s = std::str::from_utf8(&self.src[start..self.pos])
+                            .map_err(|e| format!("invalid UTF-8 in TOML literal string: {e}"))?;
+                        self.pos += 1;
+                        return Ok(s.to_string());
+                    }
+                    self.pos += 1;
+                }
+                Err("unterminated TOML literal string".to_string())
+            }
+            _ => Err(format!("expected TOML string at byte {}", self.pos)),
+        }
+    }
+
+    fn parse_key(&mut self) -> Result<String, String> {
+        self.skip_inline_ws();
+        if matches!(self.peek(), Some(b'"' | b'\'')) {
+            return self.parse_string();
+        }
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(format!("expected TOML key at byte {}", self.pos));
+        }
+        Ok(std::str::from_utf8(&self.src[start..self.pos])
+            .expect("ASCII key")
+            .to_string())
+    }
+
+    fn parse_value(&mut self) -> Result<TomlVal, String> {
+        self.skip_ws_and_comments();
+        match self.peek() {
+            Some(b'"' | b'\'') => self.parse_string().map(TomlVal::Str),
+            Some(b'[') => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Ok(TomlVal::Array(items));
+                    }
+                    items.push(self.parse_value()?);
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(TomlVal::Array(items));
+                        }
+                        other => {
+                            return Err(format!(
+                                "expected ',' or ']' in TOML array at byte {}, got {:?}",
+                                self.pos,
+                                other.map(|b| b as char)
+                            ))
+                        }
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                let mut map = std::collections::BTreeMap::new();
+                loop {
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Ok(TomlVal::Table(map));
+                    }
+                    let key = self.parse_key()?;
+                    self.skip_inline_ws();
+                    self.expect(b'=')?;
+                    let val = self.parse_value()?;
+                    if map.insert(key.clone(), val).is_some() {
+                        return Err(format!("duplicate key `{key}` in TOML inline table"));
+                    }
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(TomlVal::Table(map));
+                        }
+                        other => {
+                            return Err(format!(
+                                "expected ',' or '}}' in TOML inline table at byte {}, got {:?}",
+                                self.pos,
+                                other.map(|b| b as char)
+                            ))
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if self.pos == start {
+                    return Err(format!("unexpected token in TOML at byte {}", self.pos));
+                }
+                let raw = std::str::from_utf8(&self.src[start..self.pos]).expect("ASCII bare val");
+                match raw {
+                    "true" => Ok(TomlVal::Bool(true)),
+                    "false" => Ok(TomlVal::Bool(false)),
+                    _ if raw.as_bytes()[0].is_ascii_digit()
+                        || matches!(raw.as_bytes()[0], b'+' | b'-') =>
+                    {
+                        Ok(TomlVal::Num(raw.to_string()))
+                    }
+                    _ => Err(format!("invalid TOML bare value `{raw}` at byte {start}")),
+                }
+            }
+            None => Err("unexpected EOF while parsing TOML value".to_string()),
+        }
+    }
+
+    fn parse_dotted_key(&mut self) -> Result<Vec<String>, String> {
+        let mut parts = vec![self.parse_key()?];
+        loop {
+            self.skip_inline_ws();
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                parts.push(self.parse_key()?);
+            } else {
+                break;
+            }
+        }
+        Ok(parts)
+    }
+
+    fn parse_document(&mut self) -> Result<std::collections::BTreeMap<String, TomlTable>, String> {
+        let mut sections: std::collections::BTreeMap<String, TomlTable> =
+            std::collections::BTreeMap::new();
+        let mut current = String::new();
+        let mut aot_seq = 0usize;
+        loop {
+            self.skip_ws_and_comments();
+            let Some(b) = self.peek() else {
+                break;
+            };
+            if b == b'[' {
+                self.pos += 1;
+                let is_aot = self.peek() == Some(b'[');
+                if is_aot {
+                    self.pos += 1;
+                }
+                let parts = self.parse_dotted_key()?;
+                self.skip_inline_ws();
+                self.expect(b']')?;
+                if is_aot {
+                    self.expect(b']')?;
+                    aot_seq += 1;
+                    current = format!("__aot_{aot_seq}_{}", parts.join("."));
+                } else {
+                    current = parts.join(".");
+                }
+                sections.entry(current.clone()).or_default();
+                self.skip_inline_ws();
+                if matches!(self.peek(), Some(b'#')) {
+                    self.skip_ws_and_comments();
+                } else if !matches!(self.peek(), None | Some(b'\r' | b'\n')) {
+                    return Err(format!(
+                        "unexpected trailing token after [{current}] at byte {}",
+                        self.pos
+                    ));
+                }
+            } else {
+                let parts = self.parse_dotted_key()?;
+                let key = parts.join(".");
+                self.skip_inline_ws();
+                self.expect(b'=')?;
+                let val = self.parse_value()?;
+                let table = sections.entry(current.clone()).or_default();
+                if table.insert(key.clone(), val).is_some() {
+                    return Err(format!("duplicate TOML key `{current}.{key}`"));
+                }
+                self.skip_inline_ws();
+                if matches!(self.peek(), Some(b'#')) {
+                    self.skip_ws_and_comments();
+                } else if !matches!(self.peek(), None | Some(b'\r' | b'\n')) {
+                    return Err(format!(
+                        "unexpected trailing token after `{key}` at byte {}",
+                        self.pos
+                    ));
+                }
+            }
+        }
+        Ok(sections)
+    }
+}
+
+fn toml_str_list(val: &TomlVal, ctx: &str) -> Result<Vec<String>, String> {
+    let TomlVal::Array(items) = val else {
+        return Err(format!("{ctx} must be an array of strings"));
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            TomlVal::Str(s) => Ok(s.clone()),
+            _ => Err(format!("{ctx} contains a non-string entry: {item:?}")),
+        })
+        .collect()
+}
+
+fn version_matches_prefix(version: &str, prefix: &str) -> bool {
+    version == prefix
+        || version
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+struct DenyPolicy {
+    allowed_licenses: Vec<String>,
+    banned_crates: Vec<(String, Option<String>, Vec<String>)>,
+    denied_features: Vec<(String, Vec<String>)>,
+    skip_versions: Vec<(String, String)>,
+    allowed_registries: Vec<String>,
+    allowed_git: Vec<String>,
+    multiple_versions: String,
+    wildcards: String,
+    unknown_registry: String,
+    unknown_git: String,
+}
+
+fn parse_deny_toml(raw: &str) -> Result<DenyPolicy, String> {
+    let sections = TomlParser::new(raw).parse_document()?;
+    for sec in sections.keys() {
+        if !matches!(sec.as_str(), "licenses" | "bans" | "sources") {
+            return Err(format!(
+                "unsupported or unenforced deny.toml section [{sec}]"
+            ));
+        }
+    }
+    let licenses = sections
+        .get("licenses")
+        .ok_or_else(|| "deny.toml missing [licenses] section".to_string())?;
+    for key in licenses.keys() {
+        if !matches!(key.as_str(), "version" | "allow" | "confidence-threshold") {
+            return Err(format!(
+                "unsupported/unenforced [licenses].{key} in deny.toml"
+            ));
+        }
+    }
+    let allowed_licenses = toml_str_list(
+        licenses
+            .get("allow")
+            .ok_or_else(|| "deny.toml missing [licenses].allow".to_string())?,
+        "[licenses].allow",
+    )?;
+
+    let bans = sections
+        .get("bans")
+        .ok_or_else(|| "deny.toml missing [bans] section".to_string())?;
+    for key in bans.keys() {
+        if !matches!(
+            key.as_str(),
+            "multiple-versions"
+                | "wildcards"
+                | "allow-wildcard-paths"
+                | "deny"
+                | "features"
+                | "skip"
+        ) {
+            return Err(format!("unsupported/unenforced [bans].{key} in deny.toml"));
+        }
+    }
+    let req_str = |table: &std::collections::BTreeMap<String, TomlVal>,
+                   key: &str,
+                   ctx: &str|
+     -> Result<String, String> {
+        match table.get(key) {
+            Some(TomlVal::Str(s)) => Ok(s.clone()),
+            _ => Err(format!("{ctx} missing string key `{key}`")),
+        }
+    };
+    let multiple_versions = req_str(bans, "multiple-versions", "[bans]")?;
+    let wildcards = req_str(bans, "wildcards", "[bans]")?;
+
+    let mut banned_crates = Vec::new();
+    let TomlVal::Array(deny_items) = bans
+        .get("deny")
+        .ok_or_else(|| "deny.toml missing [bans].deny".to_string())?
+    else {
+        return Err("[bans].deny must be an array".to_string());
+    };
+    for (idx, item) in deny_items.iter().enumerate() {
+        let TomlVal::Table(tbl) = item else {
+            return Err(format!("[bans].deny[{idx}] must be an inline table"));
+        };
+        let spec = req_str(tbl, "crate", &format!("[bans].deny[{idx}]"))?;
+        let (name, ver) = match spec.split_once('@') {
+            Some((n, v)) => (n.to_string(), Some(v.to_string())),
+            None => (spec, None),
+        };
+        let wrappers = match tbl.get("wrappers") {
+            Some(v) => toml_str_list(v, &format!("[bans].deny[{idx}].wrappers"))?,
+            None => Vec::new(),
+        };
+        banned_crates.push((name, ver, wrappers));
+    }
+
+    let mut denied_features = Vec::new();
+    let TomlVal::Array(feat_items) = bans
+        .get("features")
+        .ok_or_else(|| "deny.toml missing [bans].features".to_string())?
+    else {
+        return Err("[bans].features must be an array".to_string());
+    };
+    for (idx, item) in feat_items.iter().enumerate() {
+        let TomlVal::Table(tbl) = item else {
+            return Err(format!("[bans].features[{idx}] must be an inline table"));
+        };
+        let name = req_str(tbl, "crate", &format!("[bans].features[{idx}]"))?;
+        let denied = toml_str_list(
+            tbl.get("deny")
+                .ok_or_else(|| format!("[bans].features[{idx}] missing `deny` array"))?,
+            &format!("[bans].features[{idx}].deny"),
+        )?;
+        if denied.is_empty() {
+            return Err(format!("[bans].features[{idx}].deny must not be empty"));
+        }
+        denied_features.push((name, denied));
+    }
+
+    let mut skip_versions = Vec::new();
+    if let Some(skip_val) = bans.get("skip") {
+        let TomlVal::Array(skip_items) = skip_val else {
+            return Err("[bans].skip must be an array".to_string());
+        };
+        for (idx, item) in skip_items.iter().enumerate() {
+            let TomlVal::Table(tbl) = item else {
+                return Err(format!("[bans].skip[{idx}] must be an inline table"));
+            };
+            let spec = req_str(tbl, "crate", &format!("[bans].skip[{idx}]"))?;
+            let (name, ver) = spec
+                .split_once('@')
+                .ok_or_else(|| format!("[bans].skip[{idx}].crate must be crate@version"))?;
+            skip_versions.push((name.to_string(), ver.to_string()));
+        }
+    }
+
+    let sources = sections
+        .get("sources")
+        .ok_or_else(|| "deny.toml missing [sources] section".to_string())?;
+    for key in sources.keys() {
+        if !matches!(
+            key.as_str(),
+            "unknown-registry" | "unknown-git" | "allow-registry" | "allow-git"
+        ) {
+            return Err(format!(
+                "unsupported/unenforced [sources].{key} in deny.toml"
+            ));
+        }
+    }
+    let unknown_registry = req_str(sources, "unknown-registry", "[sources]")?;
+    let unknown_git = req_str(sources, "unknown-git", "[sources]")?;
+    let allowed_registries = toml_str_list(
+        sources
+            .get("allow-registry")
+            .ok_or_else(|| "deny.toml missing [sources].allow-registry".to_string())?,
+        "[sources].allow-registry",
+    )?;
+    let allowed_git = toml_str_list(
+        sources
+            .get("allow-git")
+            .ok_or_else(|| "deny.toml missing [sources].allow-git".to_string())?,
+        "[sources].allow-git",
+    )?;
+
+    Ok(DenyPolicy {
+        allowed_licenses,
+        banned_crates,
+        denied_features,
+        skip_versions,
+        allowed_registries,
+        allowed_git,
+        multiple_versions,
+        wildcards,
+        unknown_registry,
+        unknown_git,
+    })
+}
+
+fn check_source_allowed(source: Option<&str>, policy: &DenyPolicy) -> bool {
+    let Some(src) = source else {
+        return false;
+    };
+    if let Some(reg) = src.strip_prefix("registry+") {
+        return policy.allowed_registries.iter().any(|a| a == reg);
+    }
+    if let Some(git) = src.strip_prefix("git+") {
+        return policy
+            .allowed_git
+            .iter()
+            .any(|a| git.starts_with(a.as_str()));
+    }
+    false
+}
+
+fn manifest_has_wildcard_dependency(raw: &str) -> Result<bool, String> {
+    let sections = TomlParser::new(raw).parse_document()?;
+    let is_star = |v: &TomlVal| matches!(v, TomlVal::Str(s) if s.trim() == "*");
+    for (sec, table) in &sections {
+        let is_dotted_dep = sec.contains("dependencies.")
+            || sec.contains("dev-dependencies.")
+            || sec.contains("build-dependencies.");
+        let is_dep_section = is_dotted_dep
+            || sec == "dependencies"
+            || sec == "dev-dependencies"
+            || sec == "build-dependencies"
+            || sec.ends_with(".dependencies")
+            || sec.ends_with(".dev-dependencies")
+            || sec.ends_with(".build-dependencies");
+        if !is_dep_section {
+            continue;
+        }
+        if is_dotted_dep {
+            if table.get("version").is_some_and(is_star) {
+                return Ok(true);
+            }
+            continue;
+        }
+        for (key, val) in table {
+            if is_star(val) && (!key.contains('.') || key.ends_with(".version")) {
+                return Ok(true);
+            }
+            if let TomlVal::Table(inner) = val {
+                if inner.get("version").is_some_and(is_star) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Enforces every section of `deny.toml` (`[licenses]`, `[bans]`, `[sources]`) directly during
+/// `cargo test --locked` against `Cargo.toml`, `Cargo.lock`, `cargo tree`, and `cargo metadata`
+/// for both default and FIPS builds (including workspace dev-dependencies compiled by `cargo test`).
+#[test]
+fn deny_toml_policy_is_enforced_across_all_builds() {
+    let deny_raw =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/deny.toml")).unwrap();
+    let policy = parse_deny_toml(&deny_raw).expect("parse deny.toml");
+    assert_eq!(policy.unknown_registry, "deny");
+    assert_eq!(policy.unknown_git, "deny");
+    assert_eq!(policy.multiple_versions, "deny");
+    assert_eq!(policy.wildcards, "deny");
+    assert!(!policy.allowed_licenses.is_empty());
+    assert!(!policy.banned_crates.is_empty());
+    assert!(!policy.denied_features.is_empty());
+    assert!(!policy.allowed_registries.is_empty());
+    assert!(policy.allowed_git.is_empty());
+
+    // [bans].wildcards = "deny": refuse wildcard version requirements in Cargo.toml regardless of
+    // TOML whitespace, quoting, or table style.
+    let cargo_toml =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    assert!(
+        !manifest_has_wildcard_dependency(&cargo_toml).expect("parse Cargo.toml"),
+        "Cargo.toml contains a wildcard dependency version"
+    );
+
+    // [sources]: every sourced package in Cargo.lock (even optional/inactive entries) must come
+    // from an allowed registry (never git+ or an unapproved registry).
+    let cargo_lock =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock")).unwrap();
+    for line in cargo_lock.lines() {
+        if let Some(rest) = line.trim().strip_prefix("source = \"") {
+            let src = rest.trim_end_matches('"');
+            assert!(
+                check_source_allowed(Some(src), &policy),
+                "Cargo.lock contains disallowed dependency source: {src}"
+            );
+        }
+    }
+
+    // Evaluate [sources], [licenses], [bans].deny/wrappers/features/multiple-versions on the
+    // exact compiled dependency graph (via `cargo tree --edges normal,build,dev`, covering
+    // workspace dev-dependencies compiled by `cargo test` while excluding unactivated weak
+    // optional deps such as `rustls-webpki`'s `ring?/alloc`) paired with `cargo metadata --locked`
+    // for BOTH default and FIPS-only feature sets.
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let feature_sets: &[&[&str]] = &[&[], &["--no-default-features", "--features", "fips"]];
+    for extra in feature_sets {
+        let mut tree_args = vec![
+            "tree",
+            "--locked",
+            "--target",
+            "all",
+            "--edges",
+            "normal,build,dev",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ];
+        tree_args.extend_from_slice(extra);
+        let tree_out = std::process::Command::new(&cargo)
+            .args(&tree_args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(
+            tree_out.status.success(),
+            "cargo {:?} failed: {}",
+            tree_args,
+            String::from_utf8_lossy(&tree_out.stderr)
+        );
+        let mut compiled: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        for line in String::from_utf8_lossy(&tree_out.stdout).lines() {
+            let mut parts = line.split_whitespace();
+            let Some(name) = parts.next() else {
+                continue;
+            };
+            let Some(ver_raw) = parts.next() else {
+                continue;
+            };
+            let ver = ver_raw.strip_prefix('v').unwrap_or(ver_raw);
+            compiled.insert((name.to_string(), ver.to_string()));
+        }
+        assert!(!compiled.is_empty(), "cargo tree returned no packages");
+        if extra.contains(&"fips") {
+            assert!(
+                compiled.iter().any(|(name, _)| name == "aws-lc-fips-sys"),
+                "FIPS feature build must compile aws-lc-fips-sys"
+            );
+        } else {
+            assert!(
+                !compiled.iter().any(|(name, _)| name == "aws-lc-fips-sys"),
+                "default non-fips build must not pull in aws-lc-fips-sys"
+            );
+        }
+
+        let mut meta_args = vec!["metadata", "--locked", "--format-version", "1"];
+        meta_args.extend_from_slice(extra);
+        let out = std::process::Command::new(&cargo)
+            .args(&meta_args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cargo {:?} failed: {}",
+            meta_args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let meta: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("valid cargo metadata JSON");
+        let packages: std::collections::BTreeMap<&str, &serde_json::Value> = meta["packages"]
+            .as_array()
+            .expect("packages array")
+            .iter()
+            .map(|p| (p["id"].as_str().expect("pkg id"), p))
+            .collect();
+        let pkg_by_nv: std::collections::BTreeMap<(&str, &str), &str> = packages
+            .iter()
+            .map(|(&id, p)| {
+                (
+                    (
+                        p["name"].as_str().expect("pkg name"),
+                        p["version"].as_str().expect("pkg version"),
+                    ),
+                    id,
+                )
+            })
+            .collect();
+        let resolve = &meta["resolve"];
+        let root_id = resolve["root"].as_str().expect("resolve.root");
+        let nodes: std::collections::BTreeMap<&str, &serde_json::Value> = resolve["nodes"]
+            .as_array()
+            .expect("resolve.nodes")
+            .iter()
+            .map(|n| (n["id"].as_str().expect("node id"), n))
+            .collect();
+
+        let active: std::collections::BTreeSet<&str> = compiled
+            .iter()
+            .map(|(n, v)| {
+                *pkg_by_nv
+                    .get(&(n.as_str(), v.as_str()))
+                    .unwrap_or_else(|| panic!("compiled crate {n}@{v} missing from cargo metadata"))
+            })
+            .collect();
+        let mut parents: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for &id in &active {
+            let parent_name = packages[id]["name"].as_str().expect("pkg name");
+            if let Some(deps) = nodes[id]["dependencies"].as_array() {
+                for dep in deps {
+                    let dep_id = dep.as_str().expect("dep id");
+                    if active.contains(dep_id) {
+                        parents.entry(dep_id).or_default().push(parent_name);
+                    }
+                }
+            }
+        }
+
+        let mut versions_by_name: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for &id in &active {
+            let pkg = packages[id];
+            let name = pkg["name"].as_str().expect("pkg name");
+            let version = pkg["version"].as_str().expect("pkg version");
+            versions_by_name.entry(name).or_default().push(version);
+
+            if id != root_id {
+                let source = pkg["source"].as_str();
+                assert!(
+                    check_source_allowed(source, &policy),
+                    "active package {name}@{version} has disallowed source {source:?}"
+                );
+                let license = pkg["license"].as_str().unwrap_or("");
+                assert!(
+                    spdx_expr_allowed(license, &policy.allowed_licenses),
+                    "active package {name}@{version} license {license:?} violates deny.toml [licenses].allow"
+                );
+            }
+
+            // [bans].deny + wrappers
+            for (banned_name, banned_ver, wrappers) in &policy.banned_crates {
+                if name == banned_name
+                    && banned_ver
+                        .as_deref()
+                        .is_none_or(|p| version_matches_prefix(version, p))
+                {
+                    if wrappers.is_empty() {
+                        panic!("banned crate {name}@{version} present in active graph ({extra:?})");
+                    }
+                    let direct_parents = parents.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                    for &parent in direct_parents {
+                        assert!(
+                            wrappers.iter().any(|w| w == parent),
+                            "crate {name}@{version} depended on by `{parent}`, outside deny.toml wrappers {wrappers:?}"
+                        );
+                    }
+                }
+            }
+
+            // [bans].features
+            let enabled: Vec<&str> = nodes[id]["features"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            for (feat_crate, denied_feats) in &policy.denied_features {
+                if name == feat_crate {
+                    for feat in denied_feats {
+                        assert!(
+                            !enabled.contains(&feat.as_str()),
+                            "crate {name}@{version} enabled denied feature `{feat}` ({extra:?})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // [bans].multiple-versions = "deny" (honoring deny.toml skip list)
+        for (name, mut vers) in versions_by_name {
+            vers.sort_unstable();
+            vers.dedup();
+            if vers.len() > 1 {
+                let unskipped: Vec<&str> = vers
+                    .iter()
+                    .copied()
+                    .filter(|v| {
+                        !policy
+                            .skip_versions
+                            .iter()
+                            .any(|(sn, sv)| sn == name && version_matches_prefix(v, sv))
+                    })
+                    .collect();
+                assert!(
+                    unskipped.len() <= 1,
+                    "duplicate crate `{name}` versions {vers:?} not covered by deny.toml skip ({extra:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn deny_toml_policy_evaluators_reject_violations() {
+    let deny_raw =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/deny.toml")).unwrap();
+    let policy = parse_deny_toml(&deny_raw).expect("parse deny.toml");
+
+    // Compact/reformatted TOML (no spaces around `=`, single quotes, inline arrays) must parse
+    // identically without silently dropping any rule, and malformed entries must fail closed.
+    let compact = r#"
+[licenses]
+allow=['MIT',"Apache-2.0"]
+[bans]
+multiple-versions="deny"
+wildcards='deny'
+deny=[{crate="ring",reason="no ring"},{crate='aws-lc-rs',wrappers=['busbar-admin']}]
+features=[{crate="reqwest",deny=["http3",'default-tls']}]
+skip=[{crate="syn@2"}]
+[sources]
+unknown-registry="deny"
+unknown-git='deny'
+allow-registry=["https://github.com/rust-lang/crates.io-index"]
+allow-git=[]
+"#;
+    let parsed_compact = parse_deny_toml(compact).expect("compact valid TOML must parse");
+    assert_eq!(parsed_compact.allowed_licenses, vec!["MIT", "Apache-2.0"]);
+    assert_eq!(parsed_compact.banned_crates.len(), 2);
+    assert_eq!(parsed_compact.banned_crates[0].0, "ring");
+    assert_eq!(parsed_compact.banned_crates[1].2, vec!["busbar-admin"]);
+    assert_eq!(
+        parsed_compact.denied_features,
+        vec![(
+            "reqwest".to_string(),
+            vec!["http3".to_string(), "default-tls".to_string()]
+        )]
+    );
+    assert!(
+        parse_deny_toml(&compact.replace(r#"crate="ring""#, r#"name="ring""#)).is_err(),
+        "malformed [bans].deny entry missing `crate` must fail closed instead of dropping the ban"
+    );
+    assert!(
+        parse_deny_toml(&compact.replace(r#"deny=["http3",'default-tls']"#, "deny=[]")).is_err(),
+        "empty [bans].features deny list must fail closed"
+    );
+    assert!(
+        parse_deny_toml(&format!("{compact}\n[advisories]\nignore=[]\n")).is_err(),
+        "unenforced section in deny.toml must fail closed"
+    );
+
+    // Sources: crates.io allowed; git and unknown registries refused.
+    assert!(check_source_allowed(
+        Some("registry+https://github.com/rust-lang/crates.io-index"),
+        &policy
+    ));
+    assert!(!check_source_allowed(
+        Some("git+https://github.com/example/crate#deadbeef"),
+        &policy
+    ));
+    assert!(!check_source_allowed(
+        Some("registry+https://evil.example/index"),
+        &policy
+    ));
+    assert!(!check_source_allowed(None, &policy));
+
+    // SPDX license evaluator: valid compound expressions pass; copyleft/unlisted fail.
+    assert!(spdx_expr_allowed(
+        "MIT OR Apache-2.0",
+        &policy.allowed_licenses
+    ));
+    assert!(spdx_expr_allowed(
+        "Apache-2.0/MIT",
+        &policy.allowed_licenses
+    ));
+    assert!(spdx_expr_allowed(
+        "Apache-2.0 WITH LLVM-exception OR MIT",
+        &policy.allowed_licenses
+    ));
+    assert!(spdx_expr_allowed(
+        "(MIT OR Apache-2.0) AND Unicode-3.0",
+        &policy.allowed_licenses
+    ));
+    assert!(!spdx_expr_allowed("GPL-3.0-only", &policy.allowed_licenses));
+    assert!(!spdx_expr_allowed(
+        "MIT AND GPL-3.0-only",
+        &policy.allowed_licenses
+    ));
+    assert!(!spdx_expr_allowed("", &policy.allowed_licenses));
+    assert!(!spdx_expr_allowed("(MIT", &policy.allowed_licenses));
+
+    // Version prefix matching does not bleed across digits.
+    assert!(version_matches_prefix("0.22.1", "0.22"));
+    assert!(!version_matches_prefix("0.220.0", "0.22"));
+    assert!(version_matches_prefix("2.0.119", "2"));
+
+    // Wildcard detection parses full TOML: arbitrary whitespace, quoted keys, dotted keys, and
+    // target-scoped dependency tables are all handled without missing a wildcard.
+    assert!(manifest_has_wildcard_dependency("[dependencies]\nfoo=\"*\"\n").unwrap());
+    assert!(manifest_has_wildcard_dependency(
+        "[dev-dependencies]\nfoo={version=\"*\",features=[\"a\"]}\n"
+    )
+    .unwrap());
+    assert!(
+        manifest_has_wildcard_dependency("[dependencies]\nfoo = { \"version\" = \"*\" }\n")
+            .unwrap()
+    );
+    assert!(manifest_has_wildcard_dependency(
+        "[target.'cfg(unix)'.dependencies]\nbar = { 'version' = '*' }\n"
+    )
+    .unwrap());
+    assert!(manifest_has_wildcard_dependency("[dependencies]\nfoo.version = \"*\"\n").unwrap());
+    assert!(manifest_has_wildcard_dependency("[dependencies.foo]\n\"version\"='*'\n").unwrap());
+    assert!(!manifest_has_wildcard_dependency(
+        "[dependencies]\nfoo = \"1\"\nbar = { version = \"2.0\" }\n"
+    )
+    .unwrap());
+}
+
+#[test]
+fn plane_grant_fields_rejects_oversized_cursor() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0; 4096];
+        let _ = stream.read(&mut buf);
+        let huge_cursor = "c".repeat(4097);
+        let body = format!(
+            r#"{{"items":[{{"kind":"llm","category":"plane","grant_field":"allowed_models"}}],"next_cursor":"{huge_cursor}"}}"#
+        );
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let err = client
+        .plane_grant_fields()
+        .expect_err("oversized pagination cursor must be rejected");
+    assert!(
+        err.to_string().contains("4096 bytes"),
+        "unexpected error: {err}"
+    );
+    worker.join().unwrap();
+
+    // Grant field names are also strictly length-bounded so a gateway cannot exhaust memory via
+    // multi-megabyte `allowed_...` identifiers.
+    let valid_128 = format!("allowed_{}", "a".repeat(120));
+    let invalid_129 = format!("allowed_{}", "a".repeat(121));
+    assert!(is_plane_grant_field(&valid_128));
+    assert!(!is_plane_grant_field(&invalid_129));
+}
+
+#[test]
+fn plane_grant_fields_fails_closed_on_oversized_grant_field() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0; 4096];
+        let _ = stream.read(&mut buf);
+        let huge_field = format!("allowed_{}", "a".repeat(121));
+        let body = format!(
+            r#"{{"items":[{{"kind":"llm","category":"plane","grant_field":"allowed_models"}},{{"kind":"x","category":"plane","grant_field":"{huge_field}"}}],"next_cursor":null}}"#
+        );
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let err = client.plane_grant_fields().expect_err(
+        "oversized plane grant_field must fail closed rather than silently dropping a plane",
+    );
+    assert!(
+        err.to_string()
+            .contains("invalid or oversized plane grant_field"),
+        "unexpected error: {err}"
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn tls_option_validation_rejects_contradictory_and_incomplete_flags() {
+    let pem_path = std::env::temp_dir().join(format!("busbar-bad-pem-{}", std::process::id()));
+    std::fs::write(&pem_path, b"not a pem").unwrap();
+
+    // --insecure + --ca-cert must be refused instead of silently disabling CA verification.
+    let err = Client::new(
+        "https://localhost:8081",
+        "token",
+        Tls {
+            insecure: true,
+            ca_cert: Some(&pem_path),
+            client_cert: None,
+            client_key: None,
+        },
+    )
+    .err()
+    .expect("--insecure + --ca-cert must fail");
+    assert!(err.to_string().contains("--ca-cert"), "{err:#}");
+
+    // Invalid PEM in --ca-cert must fail locally.
+    let err = Client::new(
+        "https://localhost:8081",
+        "token",
+        Tls {
+            insecure: false,
+            ca_cert: Some(&pem_path),
+            client_cert: None,
+            client_key: None,
+        },
+    )
+    .err()
+    .expect("invalid --ca-cert PEM must fail");
+    assert!(err.to_string().contains("PEM"), "{err:#}");
+
+    // Half-paired mTLS flags must fail locally.
+    for (cert, key) in [
+        (Some(pem_path.as_path()), None),
+        (None, Some(pem_path.as_path())),
+    ] {
+        let err = Client::new(
+            "https://localhost:8081",
+            "token",
+            Tls {
+                insecure: false,
+                ca_cert: None,
+                client_cert: cert,
+                client_key: key,
+            },
+        )
+        .err()
+        .expect("half-paired mTLS must fail");
+        assert!(err.to_string().contains("provided together"), "{err:#}");
+    }
+
+    let _ = std::fs::remove_file(&pem_path);
+}
+
+#[test]
+fn tls_handshake_error_reports_tls_failure_not_unreachable() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        // Drain the full hybrid PQ ClientHello (~2.6 KiB) before replying so the kernel never
+        // sends a TCP RST on close.
+        let mut hello = [0u8; 8192];
+        let _ = stream.read(&mut hello);
+        // TLS fatal handshake_failure(40) alert record.
+        let _ = stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+        let _ = stream.flush();
+        let _ = stream.read(&mut hello);
+    });
+    let client = Client::new(&format!("https://{address}"), "token", Tls::default()).unwrap();
+    let err = client
+        .info()
+        .expect_err("TLS alert on https endpoint must fail TLS handshake");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("TLS handshake with"),
+        "expected distinct TLS handshake error, got: {msg}"
+    );
+    assert!(
+        msg.contains("HandshakeFailure") || msg.contains("alert"),
+        "expected underlying rustls alert detail, got: {msg}"
+    );
+    assert!(
+        !msg.contains("no gateway reachable"),
+        "TLS handshake failure must not be misreported as unreachable: {msg}"
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn plane_grant_fields_stops_on_repeated_cursor() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_bg = Arc::clone(&requests);
+    let worker = std::thread::spawn(move || {
+        let body = r#"{"items":[{"kind":"llm","category":"plane","grant_field":"allowed_models"}],"next_cursor":"stuck"}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        // Accept up to 2 requests — the client must abort on the 2nd response without looping.
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            requests_bg.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0; 4096];
+            let _ = stream.read(&mut buf);
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let err = client
+        .plane_grant_fields()
+        .expect_err("repeated next_cursor must fail immediately");
+    assert!(
+        err.to_string().contains("repeated cursor"),
+        "unexpected error: {err}"
+    );
+    worker.join().unwrap();
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "client should stop on the first repeated cursor (2 requests, not 100)"
+    );
+}
+
+#[test]
+fn idempotency_key_validation_and_mutation_header_semantics() {
+    use std::io::{Read as _, Write as _};
+
+    // Invalid keys must be refused locally before any network traffic.
+    let too_long = "a".repeat(129);
+    for bad in ["", "has space", "bad/slash", "bad\r\nheader", &too_long] {
+        let base = Client::new("http://127.0.0.1:1", "token", Tls::default()).unwrap();
+        let err = base
+            .with_idempotency_key(bad)
+            .err()
+            .expect("invalid idempotency key must be rejected");
+        assert!(err.to_string().contains("--idempotency-key"), "{err}");
+    }
+
+    // Valid key must ride on mutating requests (POST /keys/{id}/rotate) and NOT on read-only
+    // requests (GET /info, GET /kinds?category=plane), and an uncertain 5xx must advise replay
+    // with the same --idempotency-key.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let responses = [
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 36\r\nConnection: close\r\n\r\n{\"items\":[],\"next_cursor\":null}     ",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52\r\nConnection: close\r\n\r\n{\"id\":\"vk_1\",\"name\":\"svc\",\"token\":\"bbk_rotated_123\"}",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ];
+        for reply in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            seen.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+        seen
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key("op-2026_01:key.1")
+        .unwrap();
+
+    // 1. Read-only GET /kinds must NOT carry Idempotency-Key.
+    assert!(client.plane_grant_fields().unwrap().is_empty());
+
+    // 2. Mutating POST /keys/{id}/rotate MUST carry Idempotency-Key.
+    let rotated = client.rotate_key("vk_1").unwrap();
+    assert_eq!(rotated.token.as_ref().unwrap().expose(), "bbk_rotated_123");
+
+    // 3. Uncertain 5xx on a mutation with --idempotency-key must guide safe replay.
+    let err = client
+        .rotate_key("vk_1")
+        .expect_err("503 on rotate must fail");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("retry with the same --idempotency-key"),
+        "expected safe replay guidance, got: {rendered}"
+    );
+
+    let seen = worker.join().unwrap();
+    assert!(
+        !seen[0].contains("idempotency-key:"),
+        "read-only GET /kinds must not send Idempotency-Key: {}",
+        seen[0]
+    );
+    assert!(
+        seen[1].contains("idempotency-key: op-2026_01:key.1"),
+        "mutating POST /rotate must send Idempotency-Key: {}",
+        seen[1]
+    );
+    assert!(
+        seen[2].contains("idempotency-key: op-2026_01:key.1"),
+        "retried mutating POST /rotate must send Idempotency-Key: {}",
+        seen[2]
+    );
+}
+
+#[test]
+fn if_match_and_interrupted_body_and_idempotency_conflict_semantics() {
+    use std::io::{Read as _, Write as _};
+
+    // Invalid --if-match values must fail locally.
+    let too_long = "a".repeat(513);
+    for bad in ["", "   ", "bad\r\nheader", "bad\x7fdel", &too_long] {
+        let base = Client::new("http://127.0.0.1:1", "token", Tls::default()).unwrap();
+        let err = base
+            .with_if_match(bad)
+            .err()
+            .expect("invalid --if-match must fail");
+        assert!(err.to_string().contains("--if-match"), "{err}");
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let in_flight = r#"{"code":"BUSBAR-0001","error":{"code":"conflict","reason":"idempotency_in_flight","message":"secret-canary-do-not-echo","request_id":"req_1","retryable":true,"details":{}}}"#;
+        let mismatch = r#"{"code":"BUSBAR-0002","error":{"code":"conflict","reason":"idempotency_mismatch","message":"secret-canary-do-not-echo","request_id":"req_2","retryable":false,"details":{}}}"#;
+        let stale = r#"{"code":"BUSBAR-0003","error":{"code":"version_conflict","reason":"stale_if_match","message":"secret-canary-do-not-echo","request_id":"req_3","retryable":false,"details":{}}}"#;
+        let responses = [
+            // 1. Truncated 200 body on rotate_key with --idempotency-key -> must advise replay.
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52\r\nConnection: close\r\n\r\n{\"id\":\"vk_1\",\"token\":\"bbk_trun".to_string(),
+            // 2. 409 idempotency_in_flight with Retry-After -> surface wait interval & retry same key.
+            format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nRetry-After: 5\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                in_flight.len(),
+                in_flight
+            ),
+            // 3. 409 idempotency_mismatch -> must NOT advise blind retry with same key.
+            format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                mismatch.len(),
+                mismatch
+            ),
+            // 4. DELETE with stale --if-match receives Busbar 1.6.0's 409 version_conflict (NOT uncertain).
+            format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                stale.len(),
+                stale
+            ),
+            // 5. POST /config/apply with stale --if-match receives 409 version_conflict.
+            format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                stale.len(),
+                stale
+            ),
+            // 6. DELETE receiving 428 Precondition Required.
+            "HTTP/1.1 428 Precondition Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            // 7. GET /config returning ETag header verbatim.
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"dep_0123456789abcdef0123456789abcdef.7\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+        ];
+        for reply in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            seen.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+        seen
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key("op-2026_01:key.2")
+        .unwrap()
+        .with_if_match("\"gen-7\"")
+        .unwrap();
+
+    // 1. Truncated 200 body on keyed rotate advises same-key replay.
+    let err = client.rotate_key("vk_1").expect_err("truncated body fails");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("retry with the same --idempotency-key"),
+        "interrupted body must advise replay: {rendered}"
+    );
+    assert!(!rendered.contains("bbk_trun"), "secret leaked: {rendered}");
+
+    // 2. 409 idempotency_in_flight surfaces Retry-After and advises retrying with same key, never echoes body.
+    let err = client.rotate_key("vk_1").expect_err("409 in-flight fails");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("still in flight"), "{rendered}");
+    assert!(rendered.contains("wait 5s"), "{rendered}");
+    assert!(
+        rendered.contains("retry with the same --idempotency-key"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("secret-canary"), "{rendered}");
+
+    // 3. 409 idempotency_mismatch reports mismatch without telling caller to retry same bytes.
+    let err = client.rotate_key("vk_1").expect_err("409 mismatch fails");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("different request bytes"), "{rendered}");
+    assert!(
+        !rendered.contains("retry with the same --idempotency-key"),
+        "mismatch must not advise same-key retry: {rendered}"
+    );
+    assert!(!rendered.contains("secret-canary"), "{rendered}");
+
+    // 4. DELETE with stale --if-match reports definite 409 version_conflict (never uncertain).
+    let err = client
+        .delete_key("vk_1")
+        .expect_err("409 version_conflict must fail");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("version conflict"), "{rendered}");
+    assert!(rendered.contains("nothing changed"), "{rendered}");
+    assert!(rendered.contains("--if-match"), "{rendered}");
+    assert!(
+        !rendered.contains("uncertain"),
+        "stale 409 must not be reported as uncertain: {rendered}"
+    );
+    assert!(!rendered.contains("secret-canary"), "{rendered}");
+
+    // 5. POST /config/apply with stale --if-match reports definite 409 version_conflict.
+    let err = client
+        .config_apply(br#"{"config":{}}"#.to_vec())
+        .expect_err("409 version_conflict on config apply must fail");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("version conflict"), "{rendered}");
+    assert!(rendered.contains("nothing changed"), "{rendered}");
+    assert!(!rendered.contains("secret-canary"), "{rendered}");
+
+    // 6. 428 Precondition Required reports --if-match requirement.
+    let err = client.delete_key("vk_1").expect_err("428 must fail");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("requires an --if-match"), "{rendered}");
+
+    // 7. GET /config ETag is returned verbatim.
+    let etag = client.config_etag().unwrap();
+    assert_eq!(etag, "\"dep_0123456789abcdef0123456789abcdef.7\"");
+
+    let seen = worker.join().unwrap();
+    assert!(
+        seen[3].contains("if-match: \"gen-7\""),
+        "DELETE /keys/vk_1 must send If-Match header: {}",
+        seen[3]
+    );
+    assert!(
+        seen[4].contains("if-match: \"gen-7\""),
+        "POST /config/apply must send If-Match header: {}",
+        seen[4]
+    );
+    assert!(
+        !seen[6].contains("if-match:"),
+        "read-only GET /config must not send If-Match: {}",
+        seen[6]
+    );
+}
+
+#[test]
+fn read_bounded_enforces_end_to_end_deadline_across_slow_chunks() {
+    struct SlowReader(usize);
+    impl std::io::Read for SlowReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(15));
+            self.0 += 1;
+            buf[0] = b'x';
+            Ok(1)
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(40);
+    let err = read_bounded(SlowReader(0), 1024, 16, Some(deadline))
+        .expect_err("slow chunked body exceeding end-to-end deadline must time out");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn config_etag_rejects_wildcard_and_429_surfaces_retry_after() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let responses = [
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"bogus\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ];
+        for reply in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0; 4096];
+            let _ = stream.read(&mut buf);
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    let client = Client::new(
+        &format!("http://localhost:{}", address.port()),
+        "token",
+        Tls::default(),
+    )
+    .unwrap();
+    let err = client
+        .config_etag()
+        .expect_err("wildcard ETag `*` must be refused");
+    assert!(err.to_string().contains("wildcard"), "{err}");
+
+    let err = client
+        .config_etag()
+        .expect_err("non-deployment quoted ETag must be refused");
+    assert!(err.to_string().contains("malformed"), "{err}");
+
+    let err = client
+        .config()
+        .expect_err("non-object JSON array for GET /config must be refused");
+    assert!(err.to_string().contains("JSON object"), "{err}");
+
+    let err = client.info().expect_err("429 must fail");
+    assert!(err.to_string().contains("wait 12s"), "{err}");
+
+    worker.join().unwrap();
 }

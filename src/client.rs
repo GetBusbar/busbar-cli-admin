@@ -52,7 +52,8 @@ pub(crate) fn read_local(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let file = open_regular_nonblocking(path, label)?;
     let hint = size_hint(&file, limit + 1);
-    let bytes = read_bounded(file, limit + 1, hint).with_context(|| format!("reading {label}"))?;
+    let bytes =
+        read_bounded(file, limit + 1, hint, None).with_context(|| format!("reading {label}"))?;
     anyhow::ensure!(
         bytes.len() as u64 <= limit,
         "{label} exceeds its {limit}-byte limit"
@@ -61,10 +62,12 @@ pub(crate) fn read_local(
 }
 
 /// Read at most `cap` bytes, wiping each old allocation before freeing it on growth.
+/// When `deadline` is `Some`, fails with `TimedOut` if reading runs past the end-to-end deadline.
 fn read_bounded(
     reader: impl std::io::Read,
     cap: u64,
     hint: usize,
+    deadline: Option<std::time::Instant>,
 ) -> std::io::Result<Zeroizing<Vec<u8>>> {
     let mut reader = reader.take(cap);
     let cap = usize::try_from(cap).map_err(|_| {
@@ -76,12 +79,24 @@ fn read_bounded(
     let mut bytes = Zeroizing::new(Vec::with_capacity(hint.min(cap)));
     let mut chunk = Zeroizing::new([0u8; 8192]);
     loop {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request deadline exceeded while reading response body",
+            ));
+        }
         let n = match reader.read(&mut chunk[..]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request deadline exceeded while reading response body",
+            ));
+        }
         let required = bytes.len() + n;
         if required > bytes.capacity() {
             let capacity = bytes.capacity().saturating_mul(2).min(cap).max(required);
@@ -206,8 +221,49 @@ pub(crate) fn plugin_upload_body(
 
 /// Header the admin plane authenticates on (the API also accepts `Authorization: Bearer <token>`).
 const X_ADMIN_TOKEN: &str = "x-admin-token";
+/// Header carrying a caller-supplied replay key for mutating admin operations (Busbar 1.6.0).
+const IDEMPOTENCY_KEY: &str = "idempotency-key";
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+/// Header carrying a caller-supplied ETag for optimistic concurrency (`config apply`, `keys delete`).
+const IF_MATCH: &str = "if-match";
+const MAX_IF_MATCH_BYTES: usize = 512;
 const ADMIN_PREFIX: &str = "/api/v1/admin";
 const MAX_PEM_BYTES: u64 = 1024 * 1024;
+
+/// Validate an `Idempotency-Key` value against the Busbar 1.6.0 OpenAPI contract
+/// (`1..=128` ASCII bytes matching `^[A-Za-z0-9._:-]+$`).
+pub fn is_valid_idempotency_key(key: &str) -> bool {
+    (1..=MAX_IDEMPOTENCY_KEY_BYTES).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Validate a quoted Busbar 1.6.0 deployment configuration ETag (`^"dep_[0-9a-f]{32}\.[0-9]+"$`).
+fn is_valid_config_etag(etag: &str) -> bool {
+    let Some(inner) = etag
+        .strip_prefix("\"dep_")
+        .and_then(|s| s.strip_suffix('"'))
+    else {
+        return false;
+    };
+    let Some((hex, gen_str)) = inner.split_once('.') else {
+        return false;
+    };
+    hex.len() == 32
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && !gen_str.is_empty()
+        && gen_str.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Validate an `If-Match` ETag header value (non-empty printable ASCII, bounded to 512 bytes).
+pub fn is_valid_if_match(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_IF_MATCH_BYTES
+        && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
 
 /// TLS / transport knobs, mirroring the Terraform provider (`insecure`, `ca_cert_pem`,
 /// `client_cert_pem` + `client_key_pem`) for parity — here the cert inputs are file paths.
@@ -223,6 +279,46 @@ pub struct Tls<'a> {
 pub struct Client {
     http: HttpClient,
     endpoint: String,
+    idempotency_key: Option<HeaderValue>,
+    if_match: Option<HeaderValue>,
+}
+
+/// TCP + TLS connect deadline so dead or blackholed gateways fail predictably without starving
+/// TLS setup on busy hosts.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default total request timeout for ordinary metadata, key, and status calls.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cumulative timeout budget across all pages of `GET /kinds?category=plane` grant discovery so
+/// slow paginated responses cannot stall `keys create` indefinitely before minting.
+const MAX_GRANT_DISCOVERY_BUDGET: Duration = Duration::from_secs(60);
+/// Extended transfer timeout for large JSON uploads (plugin tarballs up to 128 MiB / ~171 MiB
+/// base64 and config applies up to 32 MiB) so legitimate installs over slower links do not abort
+/// mid-transfer as uncertain mutations.
+const LARGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Extract a `rustls::Error` (or tokio-rustls handshake EOF) from anywhere in a
+/// reqwest/hyper-rustls/std::io error chain so TLS handshake and certificate verification
+/// failures are reported distinctly from unreachable hosts.
+fn tls_error_detail(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    fn inspect(e: &(dyn std::error::Error + 'static)) -> Option<String> {
+        if let Some(tls) = e.downcast_ref::<rustls::Error>() {
+            return Some(tls.to_string());
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if let Some(inner) = io.get_ref() {
+                if let Some(found) = inspect(inner) {
+                    return Some(found);
+                }
+            }
+            if io.kind() == std::io::ErrorKind::UnexpectedEof
+                && io.to_string().contains("tls handshake")
+            {
+                return Some(io.to_string());
+            }
+        }
+        e.source().and_then(inspect)
+    }
+    inspect(err)
 }
 
 impl Client {
@@ -278,7 +374,8 @@ impl Client {
         crate::tls::install()?;
         let mut builder = HttpClient::builder()
             .default_headers(headers)
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
             // Never follow redirects. The admin token rides as the custom `x-admin-token` header,
             // and reqwest strips `Authorization` across a cross-origin redirect but NOT custom
             // headers — so a malicious or MITM'd 3xx to another host would exfiltrate the token.
@@ -287,13 +384,24 @@ impl Client {
             .user_agent(concat!("busbar-admin/", env!("CARGO_PKG_VERSION")));
 
         if tls.insecure {
+            anyhow::ensure!(
+                tls.ca_cert.is_none(),
+                "--insecure cannot be combined with --ca-cert"
+            );
             builder = builder.danger_accept_invalid_certs(true);
         }
         if let Some(ca) = tls.ca_cert {
             let pem = read_local(ca, MAX_PEM_BYTES, "--ca-cert")?;
-            let cert = reqwest::Certificate::from_pem(&pem)
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
                 .with_context(|| format!("parsing --ca-cert {} as PEM", ca.display()))?;
-            builder = builder.add_root_certificate(cert);
+            anyhow::ensure!(
+                !certs.is_empty(),
+                "--ca-cert {} contains no PEM certificates",
+                ca.display()
+            );
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
         }
         match (tls.client_cert, tls.client_key) {
             (Some(cert), Some(key)) => {
@@ -319,15 +427,82 @@ impl Client {
 
         if parsed.scheme() == "http" {
             // Cleartext http:// is permitted only for loopback endpoints; disable inherited proxy
-            // settings so admin credentials can never be forwarded off-host over cleartext HTTP.
+            // settings and pin `localhost` directly to loopback addresses (127.0.0.1 / ::1) so a
+            // poisoned hosts file or DNS resolver can never route cleartext credentials off-host.
             builder = builder.no_proxy();
+            if let Some(host) = parsed.host_str() {
+                if host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+                    let port = parsed.port_or_known_default().unwrap_or(80);
+                    builder = builder.resolve_to_addrs(
+                        host,
+                        &[
+                            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+                            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+                        ],
+                    );
+                }
+            }
         }
         if skip_built_in_roots(parsed.scheme()) {
             builder = builder.tls_built_in_root_certs(false);
         }
 
         let http = builder.build().context("building the HTTP client")?;
-        Ok(Self { http, endpoint })
+        Ok(Self {
+            http,
+            endpoint,
+            idempotency_key: None,
+            if_match: None,
+        })
+    }
+
+    /// Attach a caller-supplied `Idempotency-Key` header to mutating requests (and `plugins
+    /// inspect`) so uncertain mutations (including `keys create` and `keys rotate`) can be safely
+    /// replayed with identical request bytes to recover the original response within the gateway's
+    /// replay window.
+    pub fn with_idempotency_key(mut self, key: &str) -> Result<Self> {
+        anyhow::ensure!(
+            is_valid_idempotency_key(key),
+            "--idempotency-key must be 1..={MAX_IDEMPOTENCY_KEY_BYTES} ASCII characters matching ^[A-Za-z0-9._:-]+$"
+        );
+        let value = HeaderValue::from_str(key)
+            .context("--idempotency-key contains characters invalid for an HTTP header")?;
+        self.idempotency_key = Some(value);
+        Ok(self)
+    }
+
+    /// Whether the caller configured an `Idempotency-Key` header for replayable requests.
+    pub fn has_idempotency_key(&self) -> bool {
+        self.idempotency_key.is_some()
+    }
+
+    /// Attach a caller-supplied `If-Match` ETag header to mutating requests that support
+    /// optimistic concurrency control (`config apply`, `keys delete`).
+    pub fn with_if_match(mut self, etag: &str) -> Result<Self> {
+        anyhow::ensure!(
+            is_valid_if_match(etag),
+            "--if-match must be a nonempty printable ASCII ETag value (<= {MAX_IF_MATCH_BYTES} bytes)"
+        );
+        let value = HeaderValue::from_str(etag)
+            .context("--if-match contains characters invalid for an HTTP header")?;
+        self.if_match = Some(value);
+        Ok(self)
+    }
+
+    fn uncertain_mutation_context(&self) -> &'static str {
+        if self.idempotency_key.is_some() {
+            "mutation outcome is uncertain; retry with the same --idempotency-key and identical request bytes to replay the original response within the gateway's replay window, or inspect gateway state first"
+        } else {
+            "mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly"
+        }
+    }
+
+    fn undecodable_mutation_context(&self) -> &'static str {
+        if self.idempotency_key.is_some() {
+            "gateway acknowledged the operation, but its response could not be decoded; retry with the same --idempotency-key and identical request bytes to replay the original response within the gateway's replay window, or inspect gateway state first"
+        } else {
+            "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly"
+        }
     }
 
     fn url(&self, rel: &str) -> String {
@@ -338,81 +513,193 @@ impl Client {
         url
     }
 
-    /// Execute a prepared request, mapping transport + HTTP errors onto helpful messages.
-    fn execute(&self, req: RequestBuilder, mutation: bool, rel: &str) -> Result<Response> {
+    /// Build and dispatch a prepared request under a true end-to-end deadline, returning the raw
+    /// HTTP response before status-code classification.
+    fn execute_raw(
+        &self,
+        mut req: RequestBuilder,
+        mutation: bool,
+    ) -> Result<(Response, Method, std::time::Instant)> {
+        if mutation {
+            if let Some(key) = &self.idempotency_key {
+                req = req.header(IDEMPOTENCY_KEY, key.clone());
+            }
+            if let Some(etag) = &self.if_match {
+                req = req.header(IF_MATCH, etag.clone());
+            }
+        }
         // Building cannot dispatch a request, so it must never imply an uncertain mutation.
-        let request = req.build().map_err(|e| self.transport_error(e))?;
+        let mut request = req.build().map_err(|e| self.transport_error(e))?;
+        // Set an explicit per-request timeout on every request so reqwest applies its async
+        // total-request deadline across headers + body (not only a per-chunk blocking read timer).
+        let timeout = *request.timeout_mut().get_or_insert(DEFAULT_REQUEST_TIMEOUT);
+        let deadline = std::time::Instant::now() + timeout;
         let method = request.method().clone();
         let resp = self.http.execute(request).map_err(|e| {
             let uncertain = mutation && !e.is_connect() && !e.is_builder();
             let error = self.transport_error(e);
             if uncertain {
-                error.context("mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly")
+                error.context(self.uncertain_mutation_context())
             } else {
                 error
             }
         })?;
+        Ok((resp, method, deadline))
+    }
+
+    /// Execute a prepared request under a true end-to-end deadline, mapping transport + HTTP errors
+    /// onto helpful messages.
+    fn execute(
+        &self,
+        req: RequestBuilder,
+        mutation: bool,
+        rel: &str,
+    ) -> Result<(Response, std::time::Instant)> {
+        let (resp, method, deadline) = self.execute_raw(req, mutation)?;
         let status = resp.status();
-        self.check_status(resp, &method, rel).map_err(|error| {
-            // A 5xx (often a proxy's 502/504) can follow a mutation the gateway already
-            // committed; only a 4xx is a definite refusal.
-            if mutation && status.is_server_error() {
-                error.context("mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly")
-            } else {
-                error
-            }
-        })
+        let resp = self
+            .check_status(resp, &method, rel, deadline)
+            .map_err(|error| {
+                // A 5xx (often a proxy's 502/504) can follow a mutation the gateway already
+                // committed; only a 4xx is a definite refusal.
+                if mutation && status.is_server_error() {
+                    error.context(self.uncertain_mutation_context())
+                } else {
+                    error
+                }
+            })?;
+        Ok((resp, deadline))
     }
 
     /// Turn a reqwest transport error into an actionable message (connection refused, DNS, TLS…).
     fn transport_error(&self, e: reqwest::Error) -> anyhow::Error {
         let e = e.without_url();
-        if e.is_connect() {
-            return anyhow!(
-                "no gateway reachable at {} (connection failed): {e}",
-                self.endpoint
-            );
-        }
         if e.is_timeout() {
             return anyhow!("request to {} timed out", self.endpoint);
         }
-        anyhow!("request to {} failed: {e}", self.endpoint)
+        if e.is_connect() {
+            if let Some(detail) = tls_error_detail(&e) {
+                return anyhow!("TLS handshake with {} failed: {detail}", self.endpoint);
+            }
+            let endpoint = self.endpoint.clone();
+            return anyhow::Error::new(e).context(format!(
+                "no gateway reachable at {endpoint} (connection failed)"
+            ));
+        }
+        let endpoint = self.endpoint.clone();
+        anyhow::Error::new(e).context(format!("request to {endpoint} failed"))
     }
 
-    /// Report HTTP status without echoing untrusted response bodies; 401/403 get dedicated hints.
-    fn check_status(&self, resp: Response, method: &Method, rel: &str) -> Result<Response> {
+    /// Report HTTP status without echoing untrusted response bodies; 401/403/409/428 get
+    /// dedicated fixed hints.
+    fn check_status(
+        &self,
+        resp: Response,
+        method: &Method,
+        rel: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Response> {
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
         }
-        if status == StatusCode::CONFLICT
-            && ((method == Method::POST && rel.ends_with("/rotate")) || method == Method::DELETE)
-        {
-            if let Some(message) = Self::committed_mutation(resp, method, rel) {
-                return Err(anyhow!(message));
+        let retry_after_secs: Option<u64> = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&secs| (1..=3600).contains(&secs));
+        let committed_conflict_op =
+            (method == Method::POST && rel.ends_with("/rotate")) || method == Method::DELETE;
+        if status == StatusCode::CONFLICT {
+            if let Some(body) = Self::read_small_conflict_body(resp, deadline) {
+                if self.if_match.is_some() {
+                    if let Some(message) = Self::stale_if_match_conflict(&body) {
+                        return Err(anyhow!(message));
+                    }
+                }
+                if let Some(message) = Self::action_in_flight_conflict(&body) {
+                    return Err(anyhow!(message));
+                }
+                if committed_conflict_op {
+                    if let Some(message) = Self::committed_mutation(&body, method, rel) {
+                        return Err(anyhow!(message));
+                    }
+                }
+                if self.idempotency_key.is_some() {
+                    if let Some(message) = Self::idempotency_conflict(&body, retry_after_secs) {
+                        return Err(anyhow!(message));
+                    }
+                }
             }
-            return Err(anyhow!("gateway returned {status}; response body withheld because it may contain credentials; mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly"));
+            if committed_conflict_op {
+                return Err(anyhow!(
+                    "gateway returned {status}; response body withheld because it may contain credentials; {}",
+                    self.uncertain_mutation_context()
+                ));
+            }
         }
         let msg = match status {
             StatusCode::UNAUTHORIZED => format!("admin token rejected ({status})"),
             StatusCode::FORBIDDEN => format!("admin token lacks the required scope ({status})"),
+            StatusCode::PRECONDITION_REQUIRED => format!(
+                "gateway requires an --if-match ETag for this operation ({status})"
+            ),
+            StatusCode::TOO_MANY_REQUESTS => match retry_after_secs {
+                Some(secs) => format!(
+                    "gateway rate limited this request ({status}); wait {secs}s before retrying"
+                ),
+                None => format!(
+                    "gateway rate limited this request ({status}); wait briefly before retrying"
+                ),
+            },
             _ => format!("gateway returned {status}; response body withheld because it may contain credentials"),
         };
         Err(anyhow!(msg))
     }
 
-    /// Recognize only the committed contract, with a small bounded, zeroized body.
-    /// All text rendered to the operator is fixed, never supplied by the server.
-    fn committed_mutation(resp: Response, method: &Method, rel: &str) -> Option<&'static str> {
+    /// Read a small bounded 409 error body into zeroized memory for fixed-code classification.
+    fn read_small_conflict_body(
+        resp: Response,
+        deadline: std::time::Instant,
+    ) -> Option<Zeroizing<Vec<u8>>> {
         const LIMIT: u64 = 16 * 1024;
         if resp.content_length().is_some_and(|length| length > LIMIT) {
             return None;
         }
-        let mut body = Zeroizing::new(Vec::with_capacity(LIMIT as usize + 1));
-        resp.take(LIMIT + 1).read_to_end(&mut body).ok()?;
+        let body = read_bounded(resp, LIMIT + 1, LIMIT as usize + 1, Some(deadline)).ok()?;
         if body.len() as u64 > LIMIT {
             return None;
         }
+        Some(body)
+    }
+
+    /// Classify Busbar 1.6.0's stale `If-Match` 409 `version_conflict` (`stale_if_match`) as a
+    /// definite no-effect refusal without echoing server-supplied text.
+    fn stale_if_match_conflict(body: &[u8]) -> Option<&'static str> {
+        #[derive(Deserialize)]
+        struct ErrorBody {
+            code: Secret,
+            #[serde(default)]
+            reason: Option<Secret>,
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            error: ErrorBody,
+        }
+        let value: Envelope = serde_json::from_slice(body).ok()?;
+        let code = value.error.code.expose();
+        let reason = value.error.reason.as_ref().map(Secret::expose);
+        if code == "version_conflict" || reason == Some("stale_if_match") {
+            Some("version conflict (409 Conflict): target changed since the ETag supplied via --if-match; nothing changed — re-read the current ETag and retry")
+        } else {
+            None
+        }
+    }
+
+    /// Recognize only the committed contract from a bounded, zeroized 409 body.
+    /// All text rendered to the operator is fixed, never supplied by the server.
+    fn committed_mutation(body: &[u8], method: &Method, rel: &str) -> Option<&'static str> {
         // Error bodies can carry credentials in any field. The same string type
         // used for minted credentials decodes JSON escapes and wipes on drop.
         #[derive(Deserialize)]
@@ -430,7 +717,7 @@ impl Client {
             recovery: Secret,
             credential_recoverable: bool,
         }
-        let value: Applied = serde_json::from_slice(&body).ok()?;
+        let value: Applied = serde_json::from_slice(body).ok()?;
         if value.error.code.expose() != "mutation_applied"
             || value.effect.expose() != "applied"
             || value.credential_recoverable
@@ -455,10 +742,65 @@ impl Client {
         }
     }
 
+    /// Classify Busbar 1.6.0's non-retryable concurrent action conflict (`error.reason =
+    /// "action_in_flight"` / `retryable: false`) without echoing server-supplied text so recovery
+    /// automation never retries a conflict the gateway marked non-retryable.
+    fn action_in_flight_conflict(body: &[u8]) -> Option<&'static str> {
+        #[derive(Deserialize)]
+        struct ErrorBody {
+            code: Secret,
+            #[serde(default)]
+            reason: Option<Secret>,
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            error: ErrorBody,
+        }
+        let value: Envelope = serde_json::from_slice(body).ok()?;
+        let code = value.error.code.expose();
+        let reason = value.error.reason.as_ref().map(Secret::expose);
+        if reason == Some("action_in_flight") || code == "action_in_flight" {
+            Some("another action on this resource is already in flight (409 Conflict, not retryable); inspect current gateway state before issuing a new request")
+        } else {
+            None
+        }
+    }
+
+    /// Classify fixed Busbar 1.6.0 `Idempotency-Key` 409 conflict codes from a bounded zeroized
+    /// error body without ever echoing server-supplied text.
+    fn idempotency_conflict(body: &[u8], retry_after_secs: Option<u64>) -> Option<String> {
+        #[derive(Deserialize)]
+        struct ErrorBody {
+            code: Secret,
+            #[serde(default)]
+            reason: Option<Secret>,
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            error: ErrorBody,
+        }
+        let value: Envelope = serde_json::from_slice(body).ok()?;
+        let code = value.error.code.expose();
+        let reason = value.error.reason.as_ref().map(Secret::expose);
+        if reason == Some("idempotency_in_flight") {
+            let wait = match retry_after_secs {
+                Some(secs) => format!("wait {secs}s"),
+                None => "wait briefly".to_string(),
+            };
+            Some(format!(
+                "request with this --idempotency-key is still in flight (409 Conflict); {wait} and retry with the same --idempotency-key and identical request bytes, never a new key"
+            ))
+        } else if reason == Some("idempotency_mismatch") || code == "idempotency_mismatch" {
+            Some("this --idempotency-key was already used with different request bytes (409 Conflict); inspect gateway state or choose a new --idempotency-key if starting a different action".to_string())
+        } else {
+            None
+        }
+    }
+
     /// GET a relative admin path and decode the JSON body into `T`.
     fn get<T: DeserializeOwned>(&self, rel: &str) -> Result<T> {
-        let resp = self.execute(self.http.get(self.url(rel)), false, rel)?;
-        Self::decode(resp)
+        let (resp, deadline) = self.execute(self.http.get(self.url(rel)), false, rel)?;
+        Self::decode(resp, deadline)
     }
 
     /// Send a request with a JSON body (or none) and decode into `T`.
@@ -472,10 +814,8 @@ impl Client {
         if let Some(b) = body {
             req = req.json(b);
         }
-        let resp = self.execute(req, true, rel)?;
-        Self::decode(resp).context(
-            "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly",
-        )
+        let (resp, deadline) = self.execute(req, true, rel)?;
+        Self::decode(resp, deadline).context(self.undecodable_mutation_context())
     }
 
     /// Send an already-encoded JSON body and decode into `T`. The request is the one
@@ -490,23 +830,22 @@ impl Client {
         let req = self
             .http
             .request(method, self.url(rel))
+            .timeout(LARGE_UPLOAD_TIMEOUT)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(body);
-        let resp = self.execute(req, mutation, rel)?;
-        let decoded = Self::decode(resp);
+        let (resp, deadline) = self.execute(req, mutation, rel)?;
+        let decoded = Self::decode(resp, deadline);
         if !mutation {
             decoded
         } else {
-            decoded.context(
-                "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly",
-            )
+            decoded.context(self.undecodable_mutation_context())
         }
     }
 
     /// Send a request expecting NO body back (204). Returns Ok(()) on success.
     fn send_no_content(&self, method: Method, rel: &str) -> Result<()> {
         let req = self.http.request(method, self.url(rel));
-        let resp = self.execute(req, true, rel)?;
+        let (resp, _) = self.execute(req, true, rel)?;
         anyhow::ensure!(
             resp.status() == StatusCode::NO_CONTENT,
             "gateway returned {}; deletion not confirmed (expected 204 No Content); inspect gateway state before retrying; do not retry blindly",
@@ -519,8 +858,8 @@ impl Client {
     /// rotate body holds a once-shown credential, and serde quotes the offending value
     /// (`invalid type: string "…"`). Only the error class, its position and the body length are
     /// reported, which is enough to diagnose a version skew without printing a secret.
-    fn decode<T: DeserializeOwned>(resp: Response) -> Result<T> {
-        let body = Self::read_body(resp)?;
+    fn decode<T: DeserializeOwned>(resp: Response, deadline: std::time::Instant) -> Result<T> {
+        let body = Self::read_body(resp, deadline)?;
         serde_json::from_slice(&body).map_err(|e| {
             let class = match e.classify() {
                 serde_json::error::Category::Io => "an I/O error",
@@ -538,12 +877,12 @@ impl Client {
         })
     }
 
-    fn read_body(resp: Response) -> Result<Zeroizing<Vec<u8>>> {
+    fn read_body(resp: Response, deadline: std::time::Instant) -> Result<Zeroizing<Vec<u8>>> {
         const LIMIT: u64 = 32 * 1024 * 1024;
         let length = resp.content_length().unwrap_or(0);
         anyhow::ensure!(length <= LIMIT, "gateway response exceeds the 32 MiB limit");
         let hint = usize::try_from(length).unwrap_or(0);
-        let body = read_bounded(resp, LIMIT + 1, hint)
+        let body = read_bounded(resp, LIMIT + 1, hint, Some(deadline))
             .map_err(|e| anyhow!("reading the gateway response body failed ({})", e.kind()))?;
         anyhow::ensure!(
             body.len() as u64 <= LIMIT,
@@ -588,8 +927,8 @@ impl Client {
 
     fn key_path(id: &str, suffix: &str) -> Result<String> {
         anyhow::ensure!(
-            !id.is_empty() && !matches!(id, "." | ".."),
-            "key id must be a nonempty identifier, not a dot path segment"
+            !id.is_empty() && !matches!(id, "." | "..") && !id.chars().any(char::is_control),
+            "key id must be a nonempty identifier without control characters or dot path segments"
         );
         let mut url = reqwest::Url::parse("http://localhost/keys/")?;
         url.path_segments_mut()
@@ -636,14 +975,14 @@ impl Client {
     /// `GET /api/v1/admin/plugins?type=` — the plugin catalog for one plugin type
     /// (`auth` | `hooks` | `secret` | `store` | `export` | `plane` | `transport`).
     pub fn list_plugins(&self, plugin_type: &str) -> Result<PluginPage> {
-        let resp = self.execute(
+        let (resp, deadline) = self.execute(
             self.http
                 .get(self.url("/plugins"))
                 .query(&[("type", plugin_type)]),
             false,
             "/plugins",
         )?;
-        Self::decode(resp)
+        Self::decode(resp, deadline)
     }
 
     /// `POST /api/v1/admin/plugins` — install a signed plugin tarball (bytes ride as base64;
@@ -655,9 +994,20 @@ impl Client {
     /// `POST /api/v1/admin/plugins/inspect` — STATELESS preview of a candidate plugin tarball
     /// (bytes ride as base64). The engine verifies the signature and parses the manifest WITHOUT
     /// installing anything, returning the manifest's settings schema plus name/version/kind/trust.
-    /// An untrusted/rejected candidate is reported (via `trust`), never refused.
+    /// An untrusted/rejected candidate is reported (via `trust`), never refused. Supports optional
+    /// `Idempotency-Key` per OpenAPI without classifying transport failures as uncertain mutations.
     pub fn inspect_plugin(&self, body: Vec<u8>) -> Result<InspectView> {
-        self.send_json_body(Method::POST, "/plugins/inspect", body, false)
+        let mut req = self
+            .http
+            .request(Method::POST, self.url("/plugins/inspect"))
+            .timeout(LARGE_UPLOAD_TIMEOUT)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(body);
+        if let Some(key) = &self.idempotency_key {
+            req = req.header(IDEMPOTENCY_KEY, key.clone());
+        }
+        let (resp, deadline) = self.execute(req, false, "/plugins/inspect")?;
+        Self::decode(resp, deadline)
     }
 
     /// `POST /api/v1/admin/plugins/reload` — re-scan the plugins directory and return the
@@ -674,34 +1024,66 @@ impl Client {
     /// `GET /api/v1/admin/kinds?category=plane` — discover every declared plane's `grant_field`
     /// (`allowed_<root term>`), paginating across all pages.
     pub fn plane_grant_fields(&self) -> Result<Vec<String>> {
-        let mut fields = Vec::new();
+        const MAX_PLANE_GRANT_FIELDS: usize = 4096;
+        const MAX_CURSOR_BYTES: usize = 4096;
+        let deadline = std::time::Instant::now() + MAX_GRANT_DISCOVERY_BUDGET;
+        let mut seen_fields = std::collections::BTreeSet::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::BTreeSet::new();
         let mut pages = 0usize;
         loop {
             anyhow::ensure!(pages < 100, "GET /kinds pagination exceeded 100 pages");
             pages += 1;
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "GET /kinds pagination exceeded {}s cumulative timeout",
+                        MAX_GRANT_DISCOVERY_BUDGET.as_secs()
+                    )
+                })?;
             let mut req = self
                 .http
                 .get(self.url("/kinds"))
+                .timeout(remaining.min(DEFAULT_REQUEST_TIMEOUT))
                 .query(&[("category", "plane")]);
             if let Some(ref c) = cursor {
                 req = req.query(&[("cursor", c.as_str())]);
             }
-            let resp = self.execute(req, false, "/kinds")?;
-            let page: KindsPage = Self::decode(resp)?;
+            let (resp, page_deadline) = self.execute(req, false, "/kinds")?;
+            let page: KindsPage = Self::decode(resp, page_deadline)?;
             for item in page.items {
                 if let Some(field) = item.grant_field {
-                    if is_plane_grant_field(&field) && !fields.contains(&field) {
-                        fields.push(field);
+                    anyhow::ensure!(
+                        is_plane_grant_field(&field),
+                        "GET /kinds returned invalid or oversized plane grant_field (must match ^allowed_[a-z][a-z0-9_]*$ and be <= {MAX_PLANE_GRANT_FIELD_BYTES} bytes)"
+                    );
+                    if !seen_fields.contains(&field) {
+                        anyhow::ensure!(
+                            seen_fields.len() < MAX_PLANE_GRANT_FIELDS,
+                            "GET /kinds returned more than {MAX_PLANE_GRANT_FIELDS} plane grant fields"
+                        );
+                        seen_fields.insert(field);
                     }
                 }
             }
             match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
+                Some(next) if !next.is_empty() => {
+                    anyhow::ensure!(
+                        next.len() <= MAX_CURSOR_BYTES,
+                        "GET /kinds pagination cursor exceeded {MAX_CURSOR_BYTES} bytes"
+                    );
+                    anyhow::ensure!(
+                        seen_cursors.insert(next.clone()),
+                        "GET /kinds pagination returned a repeated cursor"
+                    );
+                    cursor = Some(next);
+                }
                 _ => break,
             }
         }
-        Ok(fields)
+        Ok(seen_fields.into_iter().collect())
     }
 
     /// `GET /api/v1/admin/config` — the effective running config as validated raw UTF-8 JSON.
@@ -710,8 +1092,9 @@ impl Client {
     /// (including keys colliding with `serde_json`'s `arbitrary_precision` internals) and exact
     /// numeric tokens are preserved unchanged.
     pub fn config(&self) -> Result<String> {
-        let resp = self.execute(self.http.get(self.url("/config")), false, "/config")?;
-        let body = Self::read_body(resp)?;
+        let (resp, deadline) =
+            self.execute(self.http.get(self.url("/config")), false, "/config")?;
+        let body = Self::read_body(resp, deadline)?;
         let text = std::str::from_utf8(&body).map_err(|_| {
             anyhow!(
                 "decoding the gateway response: invalid UTF-8 ({} bytes)",
@@ -733,7 +1116,31 @@ impl Client {
                 body.len()
             )
         })?;
+        anyhow::ensure!(
+            text.trim_start().starts_with('{'),
+            "decoding the gateway response: expected a JSON object for GET /config ({} bytes; the body is withheld because it may carry a credential)",
+            body.len()
+        );
         Ok(text.to_owned())
+    }
+
+    /// `GET /api/v1/admin/config` — return the `ETag` response header verbatim for `--if-match`
+    /// on `config apply`.
+    pub fn config_etag(&self) -> Result<String> {
+        let (resp, _) = self.execute(self.http.get(self.url("/config")), false, "/config")?;
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .ok_or_else(|| {
+                anyhow!("gateway response for GET /config did not include an ETag header")
+            })?
+            .to_str()
+            .map_err(|_| anyhow!("gateway returned a non-ASCII ETag header"))?;
+        anyhow::ensure!(
+            is_valid_if_match(etag) && is_valid_config_etag(etag),
+            "gateway returned an invalid, wildcard, or malformed deployment ETag header"
+        );
+        Ok(etag.to_owned())
     }
 
     /// `POST /api/v1/admin/config/apply` — apply a full config carried in the body.
@@ -751,7 +1158,6 @@ pub struct ConfigApplyView {
     pub applied: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reload_to_apply: Vec<String>,
-    #[serde(default)]
     pub config_version: u64,
     #[serde(default)]
     pub note: String,
@@ -875,13 +1281,23 @@ pub struct TopologyInfo {
     pub providers: usize,
 }
 
-/// True iff `field` matches the Busbar 1.6.0 plane grant field grammar (`^allowed_[a-z][a-z0-9_]*$`).
-pub fn is_plane_grant_field(field: &str) -> bool {
+/// Maximum byte length of a plane grant field name (`allowed_<root term>`).
+const MAX_PLANE_GRANT_FIELD_BYTES: usize = 128;
+
+/// True iff `field` matches the Busbar 1.6.0 plane grant field syntax (`^allowed_[a-z][a-z0-9_]*$`),
+/// without applying the client-side length bound.
+fn matches_plane_grant_syntax(field: &str) -> bool {
     field.strip_prefix("allowed_").is_some_and(|rest| {
         let mut chars = rest.chars();
         chars.next().is_some_and(|c| c.is_ascii_lowercase())
             && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
     })
+}
+
+/// True iff `field` matches the bounded Busbar 1.6.0 plane grant field grammar
+/// (`^allowed_[a-z][a-z0-9_]*$`, at most 128 bytes).
+pub fn is_plane_grant_field(field: &str) -> bool {
+    field.len() <= MAX_PLANE_GRANT_FIELD_BYTES && matches_plane_grant_syntax(field)
 }
 
 /// Plane grant map (`allowed_<root term>` -> `Option<Vec<String>>`) captured via `#[serde(flatten)]`
@@ -945,6 +1361,10 @@ impl<'de> Deserialize<'de> for PlaneGrants {
                     if is_plane_grant_field(&key) {
                         let value = map.next_value::<Option<Vec<String>>>()?;
                         grants.insert(key, value);
+                    } else if matches_plane_grant_syntax(&key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "plane grant field exceeds {MAX_PLANE_GRANT_FIELD_BYTES} bytes (refusing to drop grant silently)"
+                        )));
                     } else {
                         let _ = map.next_value::<serde::de::IgnoredAny>()?;
                     }
@@ -977,6 +1397,17 @@ pub struct KindsPage {
     pub next_cursor: Option<String>,
 }
 
+/// `KeyView.admin` (`CreatedKeyView.admin`, `RotatedKeyView.admin`): the grant that makes a key
+/// an admin credential (scope ceiling plus authorized verbs).
+#[derive(Debug, Deserialize, Serialize)]
+pub struct KeyAdminView {
+    pub scope: String,
+    #[serde(default)]
+    pub verbs: Vec<String>,
+    #[serde(default)]
+    pub verbs_all: bool,
+}
+
 /// A virtual-key metadata row (`GET /keys` item, `GET /keys/{id}`; the `key_meta()` shape).
 /// Plane grants ride as dynamic `allowed_<root term>` fields (`["*"]` = all, `[]`/absent = none).
 #[derive(Debug, Deserialize, Serialize)]
@@ -994,6 +1425,21 @@ pub struct KeyView {
     pub enabled: bool,
     #[serde(default)]
     pub created_at: u64,
+    /// Unix seconds the key expires (`None` = never).
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    /// Optional protected-resource audience bound to every token of this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
+    /// Quoted optimistic-concurrency ETag for `keys delete --if-match` (Busbar 1.6.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    /// Admin credential grant (`{scope, verbs, verbs_all}`); `None` on data-plane keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<KeyAdminView>,
+    /// Passthrough caller-credential grants (`["*"]` = all, `[]`/absent = none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_caller_credential: Option<Vec<String>>,
     #[serde(flatten)]
     pub grants: PlaneGrants,
 }
@@ -1030,8 +1476,9 @@ pub struct CreateKeyReq<'a> {
     /// Mint-time labels echoed onto the key's metric series.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<&'a str, &'a str>,
-    /// 1.6.0 issued credential kinds to mint beside the token (e.g. `["sigv4"]`).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// 1.6.0 issued credential kinds to mint beside the token (e.g. `["sigv4"]`). Always
+    /// serialized (including `[]`) so pre-1.6.0 gateways (`deny_unknown_fields`, where omitted
+    /// `allowed_pools` meant all pools) always fail closed with HTTP 400 on `POST /keys`.
     pub issue: Vec<&'a str>,
 }
 
@@ -1067,6 +1514,9 @@ pub struct CreatedKeyView {
     /// Unix-seconds expiry of the signed token.
     #[serde(default)]
     pub expires_at: u64,
+    /// Optional protected-resource audience bound to every token of this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
     /// Whether this mint auto-provisioned its bound group leaf.
     #[serde(default)]
     pub group_provisioned: bool,
@@ -1077,6 +1527,12 @@ pub struct CreatedKeyView {
     /// 1.6.0 credentials issued beside the token when the mint named `issue`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issued: Vec<IssuedCredentialView>,
+    /// Admin credential grant (`{scope, verbs, verbs_all}`); `None` on data-plane keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<KeyAdminView>,
+    /// Passthrough caller-credential grants (`["*"]` = all, `[]`/absent = none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_caller_credential: Option<Vec<String>>,
     #[serde(flatten)]
     pub grants: PlaneGrants,
 }
@@ -1101,8 +1557,17 @@ pub struct RotatedKeyView {
     pub token: Option<Secret>,
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// Optional protected-resource audience bound to every token of this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
     #[serde(default)]
     pub secret: Option<Secret>,
+    /// Admin credential grant (`{scope, verbs, verbs_all}`); `None` on data-plane keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<KeyAdminView>,
+    /// Passthrough caller-credential grants (`["*"]` = all, `[]`/absent = none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_caller_credential: Option<Vec<String>>,
     #[serde(flatten)]
     pub grants: PlaneGrants,
 }
@@ -1271,10 +1736,11 @@ pub struct InspectView {
     /// The kind-derived restart-scoping default; `null` when there is no resolvable manifest/kind.
     #[serde(default)]
     pub restart_required_default: Option<bool>,
-    /// The plugin's settings JSON Schema verbatim, or `null` (no schema, or one that failed to
-    /// parse — see `schema_error`).
+    /// The plugin's settings JSON Schema verbatim (raw JSON token stream so opaque property names
+    /// and exact numbers above `u64::MAX` are preserved unchanged), or `null` (no schema, or one
+    /// that failed to parse — see `schema_error`).
     #[serde(default)]
-    pub schema: Option<serde_json::Value>,
+    pub schema: Option<Box<serde_json::value::RawValue>>,
     /// Set only when the manifest's `settings_schema` was present but failed to parse.
     #[serde(default)]
     pub schema_error: Option<String>,
@@ -1333,6 +1799,18 @@ pub struct HookView {
     /// The `groups:` caller scope as configured; empty means every caller.
     #[serde(default)]
     pub groups: Vec<String>,
+    /// Effective attach points (`target`, optional plane `instance`, zero-based `position`).
+    #[serde(default)]
+    pub attachments: Vec<HookAttachmentView>,
+}
+
+/// One place a hook is attached (`contract::HookAttachment`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HookAttachmentView {
+    pub target: String,
+    #[serde(default)]
+    pub instance: Option<String>,
+    pub position: u32,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

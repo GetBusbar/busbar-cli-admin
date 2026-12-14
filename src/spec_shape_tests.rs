@@ -1,9 +1,9 @@
 // These lock wire SEMANTICS that a field-name comparison cannot express. `spec_contract_tests`
-// above proves the field NAMES match the spec; these prove the meanings do — that a null
-// `allowed_pools` is all-pools rather than none, that the once-shown credential is the signed
-// `token` and not the 1.4.x `secret`, that an all-defaults `CreateKeyReq` serializes to exactly
-// `{name}` against a server that rejects unknown fields. A rebase reintroducing a 1.4.x field,
-// or flipping `allowed_pools` back to a non-Option Vec, compiles clean and ships without these.
+// above proves the field NAMES match the spec; these prove the meanings do — that in Busbar 1.6.0
+// dynamic `allowed_*` plane grants preserve explicit empty `[]` vs absent/null (both granting
+// nothing), that the once-shown credential is the signed `token` and not the 1.4.x `secret`, and
+// that an all-defaults `CreateKeyReq` serializes to exactly `{name}` against a server that rejects
+// unknown fields. A rebase reintroducing a 1.4.x field compiles clean and ships without these.
 use super::*;
 
 #[test]
@@ -63,12 +63,16 @@ fn create_key_req_omits_none_fields_and_never_sends_legacy_budget() {
     };
     let v: serde_json::Value = serde_json::to_value(&req).unwrap();
     let obj = v.as_object().unwrap();
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort();
     assert_eq!(
-        obj.keys().collect::<Vec<_>>(),
-        vec!["name"],
-        "an all-defaults CreateKeyReq must serialize to exactly {{name}} — any extra key is \
+        keys,
+        vec!["issue", "name"],
+        "an all-defaults CreateKeyReq must serialize to exactly {{name, issue: []}} — `issue` \
+         guarantees pre-1.6.0 gateways fail closed via deny_unknown_fields, and any other key is \
          either a leaked None or a reintroduced legacy field the server will 400 on"
     );
+    assert_eq!(obj["issue"], serde_json::json!([]));
     for banned in [
         "budget",
         "budget_period",
@@ -146,6 +150,27 @@ fn inspect_view_tolerates_null_kind_and_absent_version() {
     assert_eq!(
         v.schema_error.as_deref(),
         Some("settings_schema is not valid JSON")
+    );
+}
+
+#[test]
+fn inspect_view_preserves_schema_marker_keys_and_exact_large_numbers() {
+    let raw = r#"{"name":"p","trust":{"signature_present":true,"key_fingerprint":"SHA256:x","verdict":"trusted","keys_doc_version":1},"source":"manifest","schema":{"type":"object","properties":{"$serde_json::private::Number":{"type":"integer","maximum":18446744073709551617}}},"schema_error":null}"#;
+    let v: InspectView = serde_json::from_str(raw)
+        .expect("valid JSON Schema with marker property and >u64::MAX bound must decode");
+    let schema = v.schema.as_deref().expect("schema present").get();
+    assert!(
+        schema.contains(r#""$serde_json::private::Number""#),
+        "marker key lost: {schema}"
+    );
+    assert!(
+        schema.contains("18446744073709551617"),
+        "exact integer > u64::MAX lost on decode: {schema}"
+    );
+    let reencoded = serde_json::to_string(&v).expect("InspectView must serialize");
+    assert!(
+        reencoded.contains("18446744073709551617"),
+        "exact integer > u64::MAX lost on re-serialization: {reencoded}"
     );
 }
 

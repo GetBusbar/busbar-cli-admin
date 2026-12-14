@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! busbar-admin — a human-facing CLI for the busbar gateway's admin API (`/api/v1/admin`).
 //!
@@ -10,8 +10,38 @@ macro_rules! human_println {
     ($($arg:tt)*) => { write_terminal_line(&mut std::io::stdout().lock(), format_args!($($arg)*))? };
 }
 
-/// Write `args` and a newline to `out`, escaping control characters as each formatter fragment
-/// arrives. This avoids copying a complete line and lets stdout flush at the trailing newline.
+/// Unicode bidi override/isolate and invisible zero-width/tag format characters that can spoof
+/// rendered names or IDs on a terminal.
+fn is_unsafe_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+/// Control and invisible/bidi format characters escaped in human terminal output and error messages.
+fn is_unsafe_terminal_char(c: char) -> bool {
+    c.is_control() || is_unsafe_format_char(c)
+}
+
+/// Characters escaped as `\uXXXX` inside JSON output (`--json` and `config show`): DEL, C1
+/// controls (`U+0080..=U+009F`), and invisible/bidi format controls. C0 controls are already
+/// JSON-escaped by RFC 8259 / `serde_json`.
+fn is_unsafe_json_terminal_char(c: char) -> bool {
+    matches!(c, '\u{007f}'..='\u{009f}') || is_unsafe_format_char(c)
+}
+
+/// Write `args` and a newline to `out`, escaping control and bidi characters as each formatter
+/// fragment arrives. This avoids copying a complete line and lets stdout flush at the trailing newline.
 fn write_terminal_line(out: &mut dyn Write, args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
     struct Escaper<'a> {
         out: &'a mut dyn Write,
@@ -27,10 +57,10 @@ fn write_terminal_line(out: &mut dyn Write, args: std::fmt::Arguments<'_>) -> st
     }
     impl std::fmt::Write for Escaper<'_> {
         fn write_str(&mut self, mut s: &str) -> std::fmt::Result {
-            while let Some((i, c)) = s.char_indices().find(|(_, c)| c.is_control()) {
+            while let Some((i, c)) = s.char_indices().find(|(_, c)| is_unsafe_terminal_char(*c)) {
                 self.put(&s.as_bytes()[..i])?;
                 for e in c.escape_default() {
-                    // `escape_default` of a control character yields ASCII only.
+                    // `escape_default` of a control or bidi character yields ASCII only.
                     self.put(&[e as u8])?;
                 }
                 s = &s[i + c.len_utf8()..];
@@ -60,7 +90,7 @@ use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use client::{
-    Client, CreateKeyReq, CreatedKeyView, InfoView, KeyView, PlaneGrants, PluginView,
+    Client, CreateKeyReq, CreatedKeyView, InfoView, KeyAdminView, KeyView, PlaneGrants, PluginView,
     RotatedKeyView, Secret, Tls,
 };
 
@@ -72,6 +102,7 @@ const MAX_PLUGIN_TARBALL_BYTES: u64 = 128 * 1024 * 1024;
 ///
 /// In Busbar 1.6.0, `["*"]` grants every item of a plane, while `[]` or absent grants none.
 /// Omitting all grant flags produces an empty map (least privilege, no plane access).
+#[cfg(test)]
 fn resolve_plane_grants(
     allow_all: bool,
     no_pools: bool,
@@ -79,42 +110,55 @@ fn resolve_plane_grants(
     raw_grants: &[String],
     declared_fields: &[String],
 ) -> Result<BTreeMap<String, Vec<String>>> {
+    resolve_plane_grants_opt(
+        allow_all,
+        no_pools,
+        allowed_pools,
+        raw_grants,
+        Some(declared_fields),
+    )
+}
+
+fn resolve_plane_grants_opt(
+    allow_all: bool,
+    no_pools: bool,
+    allowed_pools: &[String],
+    raw_grants: &[String],
+    declared_fields: Option<&[String]>,
+) -> Result<BTreeMap<String, Vec<String>>> {
     let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let declared = declared_fields.unwrap_or(&[]);
     let format_declared = || {
-        if declared_fields.is_empty() {
+        if declared.is_empty() {
             "(none)".to_string()
         } else {
-            declared_fields.join(", ")
+            declared.join(", ")
         }
     };
 
     if allow_all {
         anyhow::ensure!(
-            !declared_fields.is_empty(),
+            !declared.is_empty(),
             "--allow-all requested, but the gateway declared no plane grant fields on GET /kinds?category=plane"
         );
-        for field in declared_fields {
+        for field in declared {
             grants.insert(field.clone(), vec!["*".to_string()]);
         }
         return Ok(grants);
     }
 
     if no_pools {
-        if declared_fields.iter().any(|f| f == "allowed_pools") {
-            grants.insert("allowed_pools".to_string(), Vec::new());
-        } else {
-            for field in declared_fields {
-                grants.insert(field.clone(), Vec::new());
-            }
+        for field in declared {
+            grants.insert(field.clone(), Vec::new());
         }
         return Ok(grants);
     }
 
     if !allowed_pools.is_empty() {
-        let target = if declared_fields.iter().any(|f| f == "allowed_pools") {
+        let target = if declared.iter().any(|f| f == "allowed_pools") {
             "allowed_pools"
-        } else if declared_fields.len() == 1 {
-            declared_fields[0].as_str()
+        } else if declared.len() == 1 {
+            declared[0].as_str()
         } else {
             anyhow::bail!(
                 "--allowed-pool cannot be mapped unambiguously (gateway declared grant fields: {}); use --grant <FIELD>=<ITEM>",
@@ -136,11 +180,13 @@ fn resolve_plane_grants(
             !item.is_empty(),
             "--grant {field}= requires a non-empty item or '*' (use --no-pools for an empty allow-list)"
         );
-        anyhow::ensure!(
-            declared_fields.iter().any(|f| f == field),
-            "gateway does not declare plane grant field {field:?} (declared: {})",
-            format_declared()
-        );
+        if let Some(fields) = declared_fields {
+            anyhow::ensure!(
+                fields.iter().any(|f| f == field),
+                "gateway does not declare plane grant field {field:?} (declared: {})",
+                format_declared()
+            );
+        }
         grants
             .entry(field.to_string())
             .or_default()
@@ -188,6 +234,17 @@ struct GlobalOpts {
     #[arg(long, global = true, value_name = "PATH")]
     output_secret_to: Option<std::path::PathBuf>,
 
+    /// Caller-supplied `Idempotency-Key` header for mutating operations (1..=128 of [A-Za-z0-9._:-]).
+    /// Retrying an uncertain mutation (such as `keys create` or `keys rotate`) with the same key
+    /// and identical request bytes replays the original response within the gateway's replay window.
+    #[arg(long, global = true, value_name = "KEY")]
+    idempotency_key: Option<String>,
+
+    /// Caller-supplied `If-Match` ETag header for optimistic concurrency on `config apply` and
+    /// `keys delete`. Fails with 409 `version_conflict` if the target changed since that ETag.
+    #[arg(long, global = true, value_name = "ETAG")]
+    if_match: Option<String>,
+
     /// Skip TLS certificate verification (DEV ONLY).
     #[arg(long, global = true)]
     insecure: bool,
@@ -217,7 +274,7 @@ impl Drop for GlobalOpts {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Gateway version, uptime, topology, and build modules (GET /info).
+    /// Gateway version, readiness, config generation, node identity, and build modules (GET /info).
     Info,
 
     /// Manage governance virtual keys.
@@ -298,7 +355,7 @@ struct KeyCreateArgs {
     /// Mint a key with explicit empty allow-lists (`[]`) on declared plane grant fields (NO access).
     #[arg(long, conflicts_with_all = ["allowed_pools", "allow_all", "grants"])]
     no_pools: bool,
-    /// Also issue a plugin-declared credential kind beside the token (repeatable; e.g. `sigv4`).
+    /// Also issue one plugin-declared credential kind beside the token (e.g. `sigv4`; at most one per mint).
     #[arg(long = "issue", value_name = "KIND")]
     issue: Vec<String>,
     /// Also issue an AWS SigV4 credential (AccessKeyId + secret, shown once).
@@ -345,8 +402,10 @@ enum HooksCmd {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// Show the current config version (and persistence flag).
+    /// Show the durable config generation and digest (or legacy config_version + persistence on 1.5.x).
     Version,
+    /// Print the current config ETag (from GET /config) verbatim for `config apply --if-match`.
+    Etag,
     /// Show the effective running config (GET /config).
     Show,
     /// Apply a full config from a JSON file (POST /config/apply).
@@ -356,9 +415,14 @@ enum ConfigCmd {
     },
 }
 
+static SECRET_WRITTEN_TO_STDERR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn main() {
     if let Err(e) = run() {
-        let _ = write_terminal_line(&mut std::io::stderr().lock(), format_args!("error: {e:#}"));
+        if !SECRET_WRITTEN_TO_STDERR.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = write_stderr_line_bounded(format_args!("error: {e:#}"));
+        }
         std::process::exit(1);
     }
 }
@@ -431,17 +495,48 @@ fn run() -> Result<()> {
     )?;
     let (token, from_argv) = resolve_token(g.token.take(), token_source, g.token_file.as_deref())?;
     if from_argv && !suppress_token_warning {
-        writeln!(&mut std::io::stderr().lock(), "{ARGV_TOKEN_WARNING}")?;
+        // Advisory only: an unwritable or stalled stderr must not block the authenticated command.
+        let _ = write_stderr_line_bounded(format_args!("{ARGV_TOKEN_WARNING}"));
     }
     let secret_to = g.output_secret_to.as_deref();
+    if secret_to.is_some()
+        && !matches!(
+            cli.command,
+            Command::Keys(KeysCmd::Create(_) | KeysCmd::Rotate { .. })
+        )
+    {
+        anyhow::bail!("--output-secret-to is only valid with `keys create` and `keys rotate`");
+    }
+    let idempotency_key = g.idempotency_key.as_deref();
+    if idempotency_key.is_some() && !command_supports_idempotency_key(&cli.command) {
+        anyhow::bail!(
+            "--idempotency-key is only valid with mutating commands and `plugins inspect` (keys create/rotate/revoke/delete, config apply, plugins install/inspect/reload)"
+        );
+    }
+    let if_match = g.if_match.as_deref();
+    if if_match.is_some() && !command_supports_if_match(&cli.command) {
+        anyhow::bail!("--if-match is only valid with `config apply` and `keys delete`");
+    }
 
+    if g.insecure && !suppress_token_warning {
+        // Advisory only: an unwritable or stalled stderr must not block the authenticated command.
+        let _ = write_stderr_line_bounded(format_args!(
+            "warning: --insecure disables TLS certificate and hostname verification (dev only)"
+        ));
+    }
     let tls = Tls {
         insecure: g.insecure,
         ca_cert: g.ca_cert.as_deref(),
         client_cert: g.client_cert.as_deref(),
         client_key: g.client_key.as_deref(),
     };
-    let c = Client::new(endpoint, &token, tls)?;
+    let mut c = Client::new(endpoint, &token, tls)?;
+    if let Some(key) = idempotency_key {
+        c = c.with_idempotency_key(key)?;
+    }
+    if let Some(etag) = if_match {
+        c = c.with_if_match(etag)?;
+    }
     drop(token);
     let json = g.json;
 
@@ -460,6 +555,7 @@ fn run() -> Result<()> {
         },
         Command::Config(cfg) => match cfg {
             ConfigCmd::Version => cmd_config_version(&c, json),
+            ConfigCmd::Etag => cmd_config_etag(&c, json),
             ConfigCmd::Show => cmd_config_show(&c),
             ConfigCmd::Apply { file } => cmd_config_apply(&c, file, json),
         },
@@ -476,19 +572,124 @@ fn run() -> Result<()> {
     }
 }
 
+fn command_supports_idempotency_key(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Keys(
+            KeysCmd::Create(_)
+                | KeysCmd::Rotate { .. }
+                | KeysCmd::Revoke { .. }
+                | KeysCmd::Delete { .. }
+        ) | Command::Config(ConfigCmd::Apply { .. })
+            | Command::Plugins(
+                PluginsCmd::Install { .. } | PluginsCmd::Inspect { .. } | PluginsCmd::Reload
+            )
+    )
+}
+
+fn command_supports_if_match(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Config(ConfigCmd::Apply { .. }) | Command::Keys(KeysCmd::Delete { .. })
+    )
+}
+
 fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
     write_json(v, &mut std::io::stdout().lock())
 }
 
 /// Pretty JSON plus a newline, streamed through a fixed zeroizing buffer rather than rendered to
-/// one whole `String` first: a large view (`config show`) no longer holds a full second copy of
-/// itself, and the buffer is wiped on drop as the old `Zeroizing<String>` was. Same bytes.
+/// one whole `String` first: a large view no longer holds a full second copy of itself, the buffer
+/// is wiped on drop, and DEL/C1/bidi controls are JSON-escaped as `\uXXXX` consistently with
+/// `config show` while preserving identical JSON semantics.
 fn write_json<T: serde::Serialize>(v: &T, out: &mut dyn Write) -> Result<()> {
-    let mut buffered = ZeroizingBufWriter::new(out);
-    serde_json::to_writer_pretty(&mut buffered, v).map_err(std::io::Error::from)?;
-    buffered.write_all(b"\n")?;
-    buffered.flush()?;
+    let mut sanitized = JsonSanitizingWriter::new(ZeroizingBufWriter::new(out));
+    serde_json::to_writer_pretty(&mut sanitized, v).map_err(std::io::Error::from)?;
+    sanitized.write_all(b"\n")?;
+    sanitized.flush()?;
     Ok(())
+}
+
+/// Streaming `Write` adapter that JSON-escapes DEL, C1, and bidi controls (`\uXXXX`) across
+/// arbitrary UTF-8 chunk boundaries while keeping any partial-char scratch bytes zeroized on drop.
+struct JsonSanitizingWriter<'a> {
+    inner: ZeroizingBufWriter<'a>,
+    pending: [u8; 4],
+    pending_len: usize,
+}
+
+impl<'a> JsonSanitizingWriter<'a> {
+    fn new(inner: ZeroizingBufWriter<'a>) -> Self {
+        Self {
+            inner,
+            pending: [0; 4],
+            pending_len: 0,
+        }
+    }
+}
+
+impl Write for JsonSanitizingWriter<'_> {
+    fn write(&mut self, mut data: &[u8]) -> std::io::Result<usize> {
+        let total = data.len();
+        if self.pending_len > 0 {
+            while !data.is_empty() && self.pending_len < self.pending.len() {
+                self.pending[self.pending_len] = data[0];
+                self.pending_len += 1;
+                data = &data[1..];
+                match std::str::from_utf8(&self.pending[..self.pending_len]) {
+                    Ok(s) => {
+                        write_json_sanitized_str(s, &mut self.inner)?;
+                        self.pending.zeroize();
+                        self.pending_len = 0;
+                        break;
+                    }
+                    Err(err) if err.error_len().is_none() => {}
+                    Err(_) => {
+                        self.inner.write_all(&self.pending[..self.pending_len])?;
+                        self.pending.zeroize();
+                        self.pending_len = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        if !data.is_empty() {
+            match std::str::from_utf8(data) {
+                Ok(s) => write_json_sanitized_str(s, &mut self.inner)?,
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        let prefix = std::str::from_utf8(&data[..valid])
+                            .expect("valid_up_to guarantees valid UTF-8");
+                        write_json_sanitized_str(prefix, &mut self.inner)?;
+                    }
+                    let rest = &data[valid..];
+                    if err.error_len().is_none() && rest.len() <= self.pending.len() {
+                        self.pending[..rest.len()].copy_from_slice(rest);
+                        self.pending_len = rest.len();
+                    } else {
+                        self.inner.write_all(rest)?;
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.pending_len > 0 {
+            self.inner.write_all(&self.pending[..self.pending_len])?;
+            self.pending.zeroize();
+            self.pending_len = 0;
+        }
+        self.inner.flush()
+    }
+}
+
+impl Drop for JsonSanitizingWriter<'_> {
+    fn drop(&mut self) {
+        self.pending.zeroize();
+    }
 }
 
 /// A `BufWriter` whose buffer is zeroized on drop (rendered views can carry a credential).
@@ -632,26 +833,30 @@ fn cmd_keys_list(c: &Client, json: bool) -> Result<()> {
         return print_json(&page);
     }
     if page.items.is_empty() {
-        human_println!("no virtual keys");
+        if page.next_cursor.is_some() {
+            human_println!("(no virtual keys on the first page; more keys available)");
+        } else {
+            human_println!("no virtual keys");
+        }
         return Ok(());
     }
     human_println!(
-        "{:<22} {:<20} {:<16} {:<10} {:<12} ENABLED",
+        "{:<22} {:<20} {:<16} {:<10} {:<8} GRANTS",
         "ID",
         "NAME",
         "GROUP",
         "STATE",
-        "GRANTS"
+        "ENABLED"
     );
     for k in &page.items {
         human_println!(
-            "{:<22} {:<20} {:<16} {:<10} {:<12} {}",
+            "{:<22} {:<20} {:<16} {:<10} {:<8} {}",
             k.id,
             truncate(&k.name, 20),
             truncate(k.group.as_deref().unwrap_or("-"), 16),
             if k.state.is_empty() { "-" } else { &k.state },
-            grants_summary(&k.grants),
             k.enabled,
+            key_grants_summary(k),
         );
     }
     if page.next_cursor.is_some() {
@@ -682,13 +887,22 @@ fn parse_labels<'a>(
     Ok(labels)
 }
 
-/// The GRANTS cell in `keys list`: `(none)` when no plane grant grants any item (absent, `null`,
-/// or `[]` in Busbar 1.6.0), `*` for wildcard-only, or the comma-joined items cut to 12 characters.
-struct GrantsSummary<'a>(&'a PlaneGrants);
+/// The GRANTS cell in `keys list`: `(none)` when plane grants, passthrough
+/// `allow_caller_credential`, and `admin` grants are all empty/absent, `*` for wildcard-only,
+/// or the full semicolon-joined grants (never truncated so elevated admin or passthrough grants
+/// cannot be hidden behind long plane lists).
+struct GrantsSummary<'a>(
+    &'a PlaneGrants,
+    Option<&'a [String]>,
+    Option<&'a KeyAdminView>,
+);
 
 impl std::fmt::Display for GrantsSummary<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const MAX: usize = 12;
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(admin) = self.2 {
+            parts.push(format!("admin:{}", admin.scope));
+        }
         let non_empty: Vec<(&str, &[String])> = self
             .0
             .iter()
@@ -699,52 +913,81 @@ impl std::fmt::Display for GrantsSummary<'_> {
                     .map(|list| (field.as_str(), list))
             })
             .collect();
-        if non_empty.is_empty() {
+        if parts.is_empty()
+            && self.1.filter(|list| !list.is_empty()).is_none()
+            && non_empty.len() == 1
+            && non_empty[0].0 == "allowed_pools"
+        {
+            let summary = non_empty[0].1.join(",");
+            return f.pad(&summary);
+        }
+        for (field, items) in non_empty {
+            let short = field.strip_prefix("allowed_").unwrap_or(field);
+            parts.push(format!("{short}:{}", items.join(",")));
+        }
+        if let Some(passthrough) = self.1.filter(|list| !list.is_empty()) {
+            parts.push(format!("caller:{}", passthrough.join(",")));
+        }
+        if parts.is_empty() {
             return f.pad("(none)");
         }
-        let summary = if non_empty.len() == 1 {
-            non_empty[0].1.join(",")
-        } else {
-            non_empty
-                .iter()
-                .map(|(field, items)| {
-                    let short = field.strip_prefix("allowed_").unwrap_or(field);
-                    format!("{short}:{}", items.join(","))
-                })
-                .collect::<Vec<_>>()
-                .join(";")
-        };
-        if summary.chars().nth(MAX).is_none() {
-            f.pad(Cell::whole(summary.chars()).as_str())
-        } else {
-            f.pad(Cell::cut(summary.chars(), MAX).as_str())
-        }
+        let summary = parts.join(";");
+        f.pad(&summary)
     }
 }
 
+#[cfg(test)]
 fn grants_summary(grants: &PlaneGrants) -> GrantsSummary<'_> {
-    GrantsSummary(grants)
+    GrantsSummary(grants, None, None)
+}
+
+fn key_grants_summary(k: &KeyView) -> GrantsSummary<'_> {
+    GrantsSummary(
+        &k.grants,
+        k.allow_caller_credential.as_deref(),
+        k.admin.as_ref(),
+    )
 }
 
 /// Map `--issue <KIND>` and the legacy `--issue-aws-credential` flag onto the 1.6.0
 /// `CreateKeyReq.issue` list (`issue_aws_credential` was removed in Busbar 1.6.0 and is
-/// rejected under `deny_unknown_fields`).
-fn resolve_issued_kinds(issue: &[String], issue_aws_credential: bool) -> Vec<&str> {
-    let mut kinds: Vec<&str> = issue.iter().map(String::as_str).collect();
+/// rejected under `deny_unknown_fields`). The frozen 1.6.0 contract issues at most one kind per mint.
+fn resolve_issued_kinds(issue: &[String], issue_aws_credential: bool) -> Result<Vec<&str>> {
+    let mut kinds: Vec<&str> = Vec::new();
+    for kind in issue {
+        let s = kind.as_str();
+        if !kinds.contains(&s) {
+            kinds.push(s);
+        }
+    }
     if issue_aws_credential && !kinds.contains(&"sigv4") {
         kinds.push("sigv4");
     }
-    kinds
+    anyhow::ensure!(
+        kinds.len() <= 1,
+        "a key mint issues at most one credential kind (got: {})",
+        kinds.join(", ")
+    );
+    Ok(kinds)
 }
 
+#[cfg(test)]
 fn build_create_key_req<'a>(
     a: &'a KeyCreateArgs,
     declared_grant_fields: &[String],
     warnings: &mut dyn Write,
 ) -> Result<CreateKeyReq<'a>> {
+    build_create_key_req_opt(a, Some(declared_grant_fields), warnings)
+}
+
+fn build_create_key_req_opt<'a>(
+    a: &'a KeyCreateArgs,
+    declared_grant_fields: Option<&[String]>,
+    warnings: &mut dyn Write,
+) -> Result<CreateKeyReq<'a>> {
     Ok(CreateKeyReq {
         name: &a.name,
-        grants: resolve_plane_grants(
+        grants: resolve_plane_grants_opt(
             a.allow_all,
             a.no_pools,
             &a.allowed_pools,
@@ -756,7 +999,7 @@ fn build_create_key_req<'a>(
         expires_in: a.expires_in.as_deref(),
         expires_at: a.expires_at,
         labels: parse_labels(&a.labels, warnings)?,
-        issue: resolve_issued_kinds(&a.issue, a.issue_aws_credential),
+        issue: resolve_issued_kinds(&a.issue, a.issue_aws_credential)?,
     })
 }
 
@@ -767,22 +1010,49 @@ fn cmd_keys_create(
     secret_to: Option<&Path>,
 ) -> Result<()> {
     let mut sink = secret_to.map(SecretSink::open).transpose()?;
+    let shared_stdout = sink.as_ref().is_some_and(|s| s.shares_stdout);
+    let summary_out = if shared_stdout {
+        None
+    } else {
+        Some(BoundedStdout::prepare(sink.is_none())?)
+    };
     let mut discard = std::io::sink();
-    let mut stderr = std::io::stderr().lock();
+    let mut warning_buf = Vec::new();
     let warnings: &mut dyn Write = if sink.as_ref().is_some_and(|s| s.shares_stderr) {
         &mut discard
     } else {
-        &mut stderr
+        &mut warning_buf
     };
-    let declared_grant_fields =
-        if a.allow_all || a.no_pools || !a.allowed_pools.is_empty() || !a.grants.is_empty() {
-            c.plane_grant_fields()?
-        } else {
-            Vec::new()
-        };
-    let req = build_create_key_req(a, &declared_grant_fields, warnings)?;
+    // `CreateKeyReq` always serializes the Busbar 1.6.0 `"issue"` field (including `[]`), so any
+    // pre-1.6.0 gateway (`deny_unknown_fields`, where omitted `allowed_pools` meant all pools)
+    // rejects `POST /keys` with HTTP 400 directly — never failing open even without a `/kinds`
+    // preflight. Discovery-dependent shorthands (`--allow-all`, `--no-pools`, `--allowed-pool`)
+    // depend on live `GET /kinds?category=plane` output and therefore cannot guarantee byte-exact
+    // replay under `--idempotency-key`; refuse that combination before dispatch so every idempotent
+    // `keys create` is 100% deterministic and never blocked by `/kinds` outages or plane drift.
+    // Explicit `--grant FIELD=ITEM` flags are validated directly by `POST /keys`, so neither
+    // grantless nor explicit-`--grant` mints require the separate `get_kinds` permission.
+    let uses_discovery_shorthand = a.allow_all || a.no_pools || !a.allowed_pools.is_empty();
+    if c.has_idempotency_key() && uses_discovery_shorthand {
+        anyhow::bail!(
+            "--idempotency-key cannot be combined with discovery-dependent flags (--allow-all, --no-pools, --allowed-pool) because GET /kinds outages or catalog changes can block or alter replay; omit grant flags for no access or pass explicit --grant <FIELD>=<ITEM> flags for deterministic replay"
+        );
+    }
+    let declared_grant_fields = if uses_discovery_shorthand {
+        Some(c.plane_grant_fields()?)
+    } else {
+        None
+    };
+    let req = build_create_key_req_opt(a, declared_grant_fields.as_deref(), warnings)?;
+    if !warning_buf.is_empty() {
+        // Advisory only: an unwritable or stalled stderr must not block the mint.
+        let _ = write_stderr_bytes_bounded(Zeroizing::new(warning_buf));
+    }
     let created = c.create_key(&req)?;
-    render_created(&created, json, sink.as_mut(), &mut std::io::stdout().lock())
+    match summary_out {
+        None => render_created(&created, json, sink.as_mut(), &mut std::io::sink()),
+        Some(out) => out.with_writer(|w| render_created(&created, json, sink.as_mut(), w)),
+    }
 }
 
 /// Context for a failure to deliver a credential the gateway has already minted or rotated:
@@ -907,6 +1177,7 @@ impl SinkDirectory {
         {
             use nix::fcntl::{openat, OFlag};
             use std::os::fd::AsRawFd as _;
+            use std::os::unix::fs::PermissionsExt as _;
             // Allocate the owned destination before the raw source; no unsafe ownership conversion.
             let target = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
             let raw = RawSecretFd(openat(
@@ -924,6 +1195,9 @@ impl SinkDirectory {
                 name: Some(entry.clone()),
             };
             duplicate_onto(raw.0, &target)?;
+            // Enforce mode 0600 on the open descriptor regardless of process umask (for example
+            // umask 0777 would otherwise create an unreadable 0000 credential file).
+            target.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             Ok((target, entry))
         }
         #[cfg(not(unix))]
@@ -1000,12 +1274,52 @@ fn inherited_secret_fd(path: &Path) -> Result<Option<std::os::fd::RawFd>> {
 }
 
 #[cfg(unix)]
+fn check_writable_secret_fd(
+    file: &std::fs::File,
+    meta: &std::fs::Metadata,
+    label: &str,
+) -> Result<()> {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use std::io::IsTerminal as _;
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::FileTypeExt as _;
+    // Reject every non-TTY character device (/dev/null, /dev/zero, /dev/full, etc.) as well as
+    // block devices and directories; valid secret sinks are regular files, pipes/FIFOs, sockets,
+    // or interactive terminals.
+    let ft = meta.file_type();
+    anyhow::ensure!(
+        !((ft.is_char_device() && !file.is_terminal()) || ft.is_block_device() || ft.is_dir()),
+        "{label} points to a non-terminal device or directory (e.g. /dev/null, /dev/zero, or \
+         closed at startup); refusing to discard once-shown credential"
+    );
+    if ft.is_fifo() || ft.is_socket() {
+        let mut fds = [PollFd::new(file.as_fd(), PollFlags::POLLOUT)];
+        if let Ok(n) = poll(&mut fds, PollTimeout::ZERO) {
+            if n > 0
+                && fds[0].revents().is_some_and(|r| {
+                    r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+                })
+            {
+                anyhow::bail!(
+                    "{label} pipe or socket already has no reader; refusing to discard once-shown \
+                     credential"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn duplicate_secret_fd(path: &Path) -> Result<std::fs::File> {
     // Validate before allocating the owned target, so a closed source cannot
     // accidentally become the /dev/null handle we just allocated.
     let source = inherited_secret_fd(path)?.context("invalid inherited secret descriptor")?;
     let file = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
     duplicate_onto(source, &file)?;
+    if let Ok(meta) = file.metadata() {
+        check_writable_secret_fd(&file, &meta, "inherited secret descriptor")?;
+    }
     Ok(file)
 }
 
@@ -1221,9 +1535,22 @@ impl<'a> SecretSink<'a> {
         lock_name.push(name);
         lock_name.push(".busbar-lock");
         let lock_entry = EntryName::new(&lock_name)?;
-        let (mut lock_file, lock) = directory.create(&lock_entry).with_context(|| format!(
-            "locking --output-secret-to {} via {}; another writer or stale lock may exist (stop all writers and prevent restarts before removing a stale lock; the recorded PID is only a clue)",
-            path.display(), directory.path.join(&lock_name).display()))?;
+        let (mut lock_file, lock) = directory.create(&lock_entry).map_err(|err| {
+            let lock_path = directory.path.join(&lock_name);
+            if secret_entry_exists(&err) {
+                err.context(format!(
+                    "locking --output-secret-to {} via {}; another writer or stale lock may exist (stop all writers and prevent restarts before removing a stale lock; the recorded PID is only a clue)",
+                    path.display(),
+                    lock_path.display()
+                ))
+            } else {
+                err.context(format!(
+                    "locking --output-secret-to {} via {}",
+                    path.display(),
+                    lock_path.display()
+                ))
+            }
+        })?;
         let pid = std::process::id();
         writeln!(lock_file, "{pid}").context("recording credential writer")?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1258,31 +1585,93 @@ impl<'a> SecretSink<'a> {
     fn write<T: serde::Serialize>(&mut self, view: &T) -> Result<()> {
         let temporary = self.temporary.take();
         let staging = self.staging.take();
+        let mut published = false;
         let result = (|| -> Result<()> {
+            // Stream through the fixed-capacity zeroizing buffer (never reallocating) with
+            // consistent DEL/C1/bidi escaping, and bound non-regular inherited Unix descriptors
+            // with a synchronous deadline writer.
             {
-                // Buffered (and wiped) like stdout JSON, so the view is not one write per token.
-                let mut buffered = ZeroizingBufWriter::new(&mut self.file);
-                serde_json::to_writer_pretty(&mut buffered, view)
+                #[cfg(unix)]
+                let mut deadline_writer;
+                #[cfg(unix)]
+                let out: &mut dyn Write = if staging.is_none()
+                    && !self.file.metadata().map(|m| m.is_file()).unwrap_or(false)
+                {
+                    deadline_writer = DeadlineWriter::new(
+                        &mut self.file,
+                        std::time::Instant::now() + INHERITED_SINK_WRITE_TIMEOUT,
+                        "credential to inherited descriptor",
+                    );
+                    &mut deadline_writer
+                } else {
+                    &mut self.file
+                };
+                #[cfg(not(unix))]
+                let out: &mut dyn Write = &mut self.file;
+                let mut sanitized = JsonSanitizingWriter::new(ZeroizingBufWriter::new(out));
+                serde_json::to_writer_pretty(&mut sanitized, view)
                     .context("writing credential JSON")?;
-                buffered
+                sanitized
                     .write_all(b"\n")
                     .context("writing credential newline")?;
-                buffered.flush().context("flushing credential output")?;
+                sanitized.flush().context("flushing credential output")?;
             }
             if let Some(staging) = &staging {
                 self.file.sync_all().context("syncing credential output")?;
                 let directory = self.directory.as_ref().expect("regular sink directory");
                 #[cfg(unix)]
                 {
+                    use nix::fcntl::AtFlags;
+                    use nix::sys::stat::{fstat, fstatat, SFlag};
                     use std::os::fd::AsRawFd as _;
+                    use std::os::unix::fs::MetadataExt as _;
                     let fd = directory.file.as_raw_fd();
-                    nix::fcntl::renameat(
-                        Some(fd),
-                        staging.as_path(),
-                        Some(fd),
-                        self.target.as_ref().expect("output entry").as_path(),
-                    )
-                    .context("publishing --output-secret-to")?;
+                    let written_stat = fstat(self.file.as_raw_fd())
+                        .context("checking staged credential inode before publication")?;
+                    let written_meta = self
+                        .file
+                        .metadata()
+                        .context("reading written credential metadata")?;
+                    let written_id = (written_stat.st_dev, written_stat.st_ino);
+                    let staging_stat =
+                        fstatat(Some(fd), staging.as_path(), AtFlags::AT_SYMLINK_NOFOLLOW)
+                            .context("verifying staged credential entry before publication")?;
+                    anyhow::ensure!(
+                        (staging_stat.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFREG.bits()
+                            && (staging_stat.st_dev, staging_stat.st_ino) == written_id,
+                        "staged credential file was replaced before publication; refusing to publish"
+                    );
+                    let target_name = self.target.as_ref().expect("output entry").as_path();
+                    nix::fcntl::renameat(Some(fd), staging.as_path(), Some(fd), target_name)
+                        .context("publishing --output-secret-to")?;
+                    let published_stat =
+                        fstatat(Some(fd), target_name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                            .context("verifying published credential inode")?;
+                    anyhow::ensure!(
+                        (published_stat.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFREG.bits()
+                            && (published_stat.st_dev, published_stat.st_ino) == written_id,
+                        "published credential path no longer matches the written credential inode"
+                    );
+                    published = true;
+                    let path_matches = std::fs::symlink_metadata(self.path).ok().is_some_and(|m| {
+                        m.file_type().is_file()
+                            && m.dev() == written_meta.dev()
+                            && m.ino() == written_meta.ino()
+                    });
+                    if !path_matches {
+                        let dir_id = directory
+                            .file
+                            .metadata()
+                            .ok()
+                            .map(|m| format!("device {}, inode {}", m.dev(), m.ino()))
+                            .unwrap_or_else(|| "identity unavailable".into());
+                        anyhow::bail!(
+                            "credential was published in the directory originally opened for {} ({dir_id}), but {} now resolves elsewhere; recover the credential from the moved directory rather than reopening {}",
+                            self.path.display(),
+                            self.path.display(),
+                            self.path.display()
+                        );
+                    }
                     let sync = (|| -> Result<()> {
                         let target = std::fs::OpenOptions::new().read(true).open("/dev/null")?;
                         let raw = RawSecretFd(nix::fcntl::openat(
@@ -1299,31 +1688,84 @@ impl<'a> SecretSink<'a> {
                     })();
                     if let Err(error) = sync {
                         if !self.shares_stderr {
-                            let _ = write_terminal_line(&mut std::io::stderr().lock(), format_args!("warning: credential published at {}. Could not sync the directory entry to disk: {error}", self.path.display()));
+                            let _ = write_stderr_line_bounded(format_args!(
+                                "warning: credential published at {}. Could not sync the directory entry to disk: {error}",
+                                self.path.display()
+                            ));
                         }
                     }
                 }
                 #[cfg(not(unix))]
-                std::fs::rename(
-                    directory.path.join(staging.as_path()),
-                    directory
-                        .path
-                        .join(self.target.as_ref().expect("output entry").as_path()),
-                )
-                .context("publishing --output-secret-to")?;
+                {
+                    std::fs::rename(
+                        directory.path.join(staging.as_path()),
+                        directory
+                            .path
+                            .join(self.target.as_ref().expect("output entry").as_path()),
+                    )
+                    .context("publishing --output-secret-to")?;
+                    published = true;
+                }
             }
             Ok(())
         })();
+        if result.is_ok() && self.shares_stderr {
+            SECRET_WRITTEN_TO_STDERR.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         match temporary {
+            Some(_) if published => result,
             Some(path) => result.with_context(|| {
                 #[cfg(unix)]
                 {
+                    use nix::fcntl::AtFlags;
+                    use nix::sys::stat::{fstat, fstatat, SFlag};
+                    use std::os::fd::AsRawFd as _;
                     use std::os::unix::fs::MetadataExt as _;
-                    let identity = self.directory.as_ref().and_then(|d| d.file.metadata().ok()).map(|m| format!("device {}, inode {}", m.dev(), m.ino())).unwrap_or_else(|| "identity unavailable".into());
-                    format!("credential output failed; private recovery file retained as {:?} in the directory opened for {} ({identity}; its current pathname may differ if moved; it may be incomplete)", path.file_name().unwrap_or_default(), self.path.display())
+                    let staging_verified = self
+                        .directory
+                        .as_ref()
+                        .zip(staging.as_ref())
+                        .and_then(|(dir, name)| {
+                            let written = fstat(self.file.as_raw_fd()).ok()?;
+                            let entry = fstatat(
+                                Some(dir.file.as_raw_fd()),
+                                name.as_path(),
+                                AtFlags::AT_SYMLINK_NOFOLLOW,
+                            )
+                            .ok()?;
+                            Some(
+                                (entry.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFREG.bits()
+                                    && (entry.st_dev, entry.st_ino)
+                                        == (written.st_dev, written.st_ino),
+                            )
+                        })
+                        .unwrap_or(false);
+                    if staging_verified {
+                        let identity = self
+                            .directory
+                            .as_ref()
+                            .and_then(|d| d.file.metadata().ok())
+                            .map(|m| format!("device {}, inode {}", m.dev(), m.ino()))
+                            .unwrap_or_else(|| "identity unavailable".into());
+                        format!(
+                            "credential output failed; private recovery file retained as {:?} in the directory opened for {} ({identity}; its current pathname may differ if moved; it may be incomplete)",
+                            path.file_name().unwrap_or_default(),
+                            self.path.display()
+                        )
+                    } else {
+                        format!(
+                            "credential output failed; no verified recovery file remains at the staging name for {} (inspect gateway state or replay with the same --idempotency-key if supplied)",
+                            self.path.display()
+                        )
+                    }
                 }
                 #[cfg(not(unix))]
-                { format!("credential output failed; private recovery file retained at {} (it may be incomplete)", path.display()) }
+                {
+                    format!(
+                        "credential output failed; private recovery file retained at {} (it may be incomplete)",
+                        path.display()
+                    )
+                }
             }),
             None => result,
         }
@@ -1336,6 +1778,571 @@ impl Drop for SecretSink<'_> {
             directory.remove(staging);
         }
     }
+}
+
+const INHERITED_SINK_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+const STDERR_DIAGNOSTIC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Attempt to open an independent `O_NONBLOCK` open file description for a pipe or FIFO `file` via
+/// `/proc/self/fd/<fd>` on Linux.
+///
+/// Only pipes and FIFOs (`is_fifo()`) are reopened: reopening character devices such as a `/dev/ptmx`
+/// PTY master allocates a fresh PTY on the same inode instead of targeting the caller's sink.
+/// Unlike `fcntl(F_SETFL, O_NONBLOCK)` on a duplicated descriptor, reopening a pipe/FIFO via
+/// `/proc/self/fd/<fd>` allocates a fresh kernel open file description whose `O_NONBLOCK` flag is
+/// private to this handle and never leaks `EAGAIN` or flag-restoration races to sibling processes
+/// sharing the inherited descriptor. Returns `None` on non-Linux Unix, non-FIFO descriptors, or
+/// when `/proc` cannot be reopened independently.
+#[cfg(unix)]
+fn open_private_nonblocking_handle(file: &std::fs::File) -> Option<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+
+        let raw_fd = file.as_raw_fd();
+        let orig_meta = file.metadata().ok()?;
+        if !orig_meta.file_type().is_fifo() {
+            return None;
+        }
+        let orig_flags = OFlag::from_bits_retain(fcntl(raw_fd, FcntlArg::F_GETFL).ok()?);
+        let flags = (orig_flags & OFlag::O_APPEND) | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let reopened = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(flags.bits())
+            .open(format!("/proc/self/fd/{raw_fd}"))
+            .ok()?;
+        let new_meta = reopened.metadata().ok()?;
+        if !new_meta.file_type().is_fifo()
+            || new_meta.dev() != orig_meta.dev()
+            || new_meta.ino() != orig_meta.ino()
+        {
+            return None;
+        }
+        Some(reopened)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn noop_sigusr2_handler(_: std::ffi::c_int) {}
+
+#[cfg(unix)]
+fn install_sigusr2_interrupt_handler() -> std::io::Result<()> {
+    use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+    use std::sync::OnceLock;
+    static INSTALLED: OnceLock<std::result::Result<(), i32>> = OnceLock::new();
+    let res = *INSTALLED.get_or_init(|| {
+        let action = SigAction::new(
+            SigHandler::Handler(noop_sigusr2_handler),
+            SaFlags::empty(),
+            SigSet::empty(),
+        );
+        // SAFETY: `noop_sigusr2_handler` is an empty async-signal-safe `extern "C"` handler
+        // installed without `SA_RESTART` solely so `pthread_kill(worker_tid, SIGUSR2)` can
+        // interrupt a blocking `write(2)` on our scoped worker thread with `EINTR` at deadline.
+        #[allow(unsafe_code)]
+        let r = unsafe { sigaction(Signal::SIGUSR2, &action) };
+        r.map(|_| ()).map_err(|e| e as i32)
+    });
+    res.map_err(std::io::Error::from_raw_os_error)
+}
+
+/// Issue a single bounded `write(2)` against `file` without mutating shared `O_NONBLOCK` flags.
+///
+/// Runs `write(2)` on a scoped worker thread and, if `deadline` expires while `write(2)` is
+/// blocked (for example when a concurrent writer filled a shared pipe between `poll(POLLOUT)` and
+/// `write(2)` on macOS), sends `pthread_kill(..., SIGUSR2)` (installed without `SA_RESTART`) until
+/// the worker exits and joins before returning `TimedOut`. If `write(2)` completed only after the
+/// deadline had already expired, `TimedOut` is still returned so the caller never treats a late
+/// completion as clean. The shared open file description's flags are never touched.
+#[cfg(unix)]
+fn write_once_interruptible(
+    file: &std::fs::File,
+    data: &[u8],
+    deadline: std::time::Instant,
+    label: &'static str,
+) -> std::io::Result<usize> {
+    use nix::sys::pthread::{pthread_kill, pthread_self, Pthread};
+    use nix::sys::signal::{pthread_sigmask, SigSet, SigmaskHow, Signal};
+    use std::os::fd::AsFd as _;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Condvar, Mutex,
+    };
+
+    install_sigusr2_interrupt_handler()?;
+    let timeout_err = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out writing {label}"),
+        )
+    };
+    if std::time::Instant::now() >= deadline {
+        return Err(timeout_err());
+    }
+
+    struct WorkerState {
+        tid: Option<Pthread>,
+        done: bool,
+    }
+
+    let state = Mutex::new(WorkerState {
+        tid: None,
+        done: false,
+    });
+    let cvar = Condvar::new();
+    let cancelled = AtomicBool::new(false);
+    let fd = file.as_fd();
+
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("busbar-admin-write".into())
+            .spawn_scoped(scope, || -> std::io::Result<usize> {
+                let mut usr2 = SigSet::empty();
+                usr2.add(Signal::SIGUSR2);
+                let _ = pthread_sigmask(SigmaskHow::SIG_UNBLOCK, Some(&usr2), None);
+                {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if cancelled.load(Ordering::SeqCst) {
+                        st.done = true;
+                        cvar.notify_all();
+                        return Err(timeout_err());
+                    }
+                    st.tid = Some(pthread_self());
+                    cvar.notify_all();
+                }
+                let result = loop {
+                    if cancelled.load(Ordering::SeqCst) {
+                        break Err(timeout_err());
+                    }
+                    match nix::unistd::write(fd, data) {
+                        Ok(n) => {
+                            if cancelled.load(Ordering::SeqCst)
+                                || std::time::Instant::now() >= deadline
+                            {
+                                break Err(timeout_err());
+                            }
+                            break Ok(n);
+                        }
+                        Err(nix::errno::Errno::EINTR) => {
+                            if cancelled.load(Ordering::SeqCst)
+                                || std::time::Instant::now() >= deadline
+                            {
+                                break Err(timeout_err());
+                            }
+                        }
+                        Err(e) => break Err(std::io::Error::from(e)),
+                    }
+                };
+                {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.tid = None;
+                    st.done = true;
+                    cvar.notify_all();
+                }
+                result
+            })?;
+
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.done {
+            let Some(remaining) = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                cancelled.store(true, Ordering::SeqCst);
+                if let Some(tid) = st.tid {
+                    let _ = pthread_kill(tid, Signal::SIGUSR2);
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(st, std::time::Duration::from_millis(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                continue;
+            };
+            let (guard, _) = cvar
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        drop(st);
+
+        match handle.join() {
+            Ok(res) => res,
+            Err(_) => Err(std::io::Error::other(format!(
+                "{label} writer worker panicked"
+            ))),
+        }
+    })
+}
+
+/// Synchronous `Write` wrapper for non-regular Unix descriptors (pipes, FIFOs, sockets, terminals)
+/// bounded by one cumulative wall-clock deadline.
+///
+/// Never mutates `O_NONBLOCK` via `F_SETFL` on the caller's or inherited open file description, so
+/// parallel processes sharing `stderr` or an inherited pipe never observe unexpected `EAGAIN` or
+/// flag-restoration races. On Linux, reopens an independent private `O_NONBLOCK` handle via
+/// `/proc/self/fd/<fd>` when supported; on macOS (or descriptors that cannot be reopened
+/// independently), issues each write through [`write_once_interruptible`] so a concurrent writer
+/// filling the pipe between `poll(POLLOUT)` and `write(2)` still aborts at the deadline with
+/// `TimedOut` and zero bytes emitted after timeout.
+#[cfg(unix)]
+struct DeadlineWriter<'a> {
+    file: &'a mut std::fs::File,
+    private_nonblock: Option<std::fs::File>,
+    deadline: std::time::Instant,
+    label: &'static str,
+}
+
+#[cfg(unix)]
+impl<'a> DeadlineWriter<'a> {
+    fn new(file: &'a mut std::fs::File, deadline: std::time::Instant, label: &'static str) -> Self {
+        let private_nonblock = open_private_nonblocking_handle(file);
+        Self {
+            file,
+            private_nonblock,
+            deadline,
+            label,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Write for DeadlineWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+        use std::os::fd::AsFd as _;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        const PIPE_CHUNK: usize = 512;
+        loop {
+            let remaining = self
+                .deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out writing {}", self.label),
+                    )
+                })?;
+            let ms = u16::try_from(remaining.as_millis().max(1)).unwrap_or(u16::MAX);
+            let poll_fd = self
+                .private_nonblock
+                .as_ref()
+                .map_or_else(|| self.file.as_fd(), |nb| nb.as_fd());
+            let mut fds = [PollFd::new(poll_fd, PollFlags::POLLOUT)];
+            match poll(&mut fds, PollTimeout::from(ms)) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out writing {}", self.label),
+                    ));
+                }
+                Ok(_) => {}
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(e) => return Err(std::io::Error::from(e)),
+            }
+            let revents = fds[0].revents().unwrap_or(PollFlags::empty());
+            let darwin_char_dev_nval = {
+                use std::os::unix::fs::FileTypeExt as _;
+                revents == PollFlags::POLLNVAL
+                    && self
+                        .file
+                        .metadata()
+                        .ok()
+                        .is_some_and(|m| m.file_type().is_char_device())
+            };
+            if !darwin_char_dev_nval
+                && revents.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+                && !revents.contains(PollFlags::POLLOUT)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    format!(
+                        "{} descriptor became unwritable (broken pipe or error)",
+                        self.label
+                    ),
+                ));
+            }
+            let chunk = buf.len().min(PIPE_CHUNK);
+            let write_result = match self.private_nonblock.as_mut() {
+                Some(nb) => nb.write(&buf[..chunk]),
+                None => {
+                    write_once_interruptible(self.file, &buf[..chunk], self.deadline, self.label)
+                }
+            };
+            match write_result {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        format!("{} descriptor accepted zero bytes", self.label),
+                    ));
+                }
+                Ok(n) => return Ok(n),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::Interrupted
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Pre-opened `stdout` handle that bounds non-regular Unix descriptors (pipes, FIFOs, sockets,
+/// terminals) with [`DeadlineWriter`] so a stalled reader never hangs credential delivery after a
+/// committed `keys create` or `keys rotate`.
+///
+/// Preparing the handle before calling the gateway avoids any post-commit descriptor-duplication
+/// failure (such as `EMFILE`) after a mutation has already been committed.
+struct BoundedStdout {
+    #[cfg(unix)]
+    non_regular: Option<std::fs::File>,
+    #[cfg(windows)]
+    non_disk: bool,
+}
+
+#[cfg(windows)]
+fn windows_stdout_file_type(handle: *mut std::ffi::c_void) -> (u32, bool) {
+    const FILE_TYPE_CHAR: u32 = 0x0002;
+    #[allow(unsafe_code)]
+    extern "system" {
+        fn GetFileType(h_file: *mut std::ffi::c_void) -> u32;
+        fn GetConsoleMode(h_console_handle: *mut std::ffi::c_void, lp_mode: *mut u32) -> i32;
+    }
+    #[allow(unsafe_code)]
+    let ftype = unsafe { GetFileType(handle) };
+    let is_console = if ftype == FILE_TYPE_CHAR {
+        let mut mode: u32 = 0;
+        #[allow(unsafe_code)]
+        unsafe {
+            GetConsoleMode(handle, &mut mode) != 0
+        }
+    } else {
+        false
+    };
+    (ftype, is_console)
+}
+
+impl BoundedStdout {
+    fn prepare(stdout_holds_secret: bool) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let stdout = std::io::stdout();
+            Self::prepare_fd(stdout.as_fd(), stdout_holds_secret)
+        }
+        #[cfg(windows)]
+        {
+            const FILE_TYPE_UNKNOWN: u32 = 0x0000;
+            const FILE_TYPE_DISK: u32 = 0x0001;
+            const FILE_TYPE_CHAR: u32 = 0x0002;
+            use std::os::windows::io::AsRawHandle as _;
+            let handle = std::io::stdout().as_raw_handle();
+            let attached = !handle.is_null() && handle != (-1isize as *mut std::ffi::c_void);
+            if stdout_holds_secret {
+                anyhow::ensure!(
+                    attached,
+                    "stdout has no attached handle: refusing to discard once-shown credential (pass --output-secret-to <PATH>)"
+                );
+                let (ftype, is_console) = windows_stdout_file_type(handle);
+                anyhow::ensure!(
+                    ftype != FILE_TYPE_UNKNOWN && (ftype != FILE_TYPE_CHAR || is_console),
+                    "stdout is a non-console character device (e.g. NUL): refusing to discard once-shown credential (pass --output-secret-to <PATH>)"
+                );
+            }
+            let non_disk = attached && windows_stdout_file_type(handle).0 != FILE_TYPE_DISK;
+            Ok(Self { non_disk })
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            let _ = stdout_holds_secret;
+            Ok(Self {})
+        }
+    }
+
+    #[cfg(unix)]
+    fn prepare_fd(fd: std::os::fd::BorrowedFd<'_>, stdout_holds_secret: bool) -> Result<Self> {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        use std::os::fd::AsRawFd as _;
+        let owned = fd
+            .try_clone_to_owned()
+            .context("duplicating stdout descriptor")?;
+        let flags = OFlag::from_bits_retain(
+            fcntl(owned.as_raw_fd(), FcntlArg::F_GETFL)
+                .context("checking stdout descriptor flags")?,
+        );
+        anyhow::ensure!(
+            (flags & OFlag::O_ACCMODE) == OFlag::O_WRONLY
+                || (flags & OFlag::O_ACCMODE) == OFlag::O_RDWR,
+            "stdout descriptor is not writable"
+        );
+        let file = std::fs::File::from(owned);
+        let meta = file.metadata().ok();
+        if stdout_holds_secret {
+            if let Some(m) = meta.as_ref() {
+                check_writable_secret_fd(&file, m, "stdout")?;
+            }
+        }
+        let non_regular = if meta.is_some_and(|m| m.is_file()) {
+            None
+        } else {
+            Some(file)
+        };
+        Ok(Self { non_regular })
+    }
+
+    fn with_writer<R>(mut self, f: impl FnOnce(&mut dyn Write) -> Result<R>) -> Result<R> {
+        #[cfg(unix)]
+        if let Some(file) = self.non_regular.as_mut() {
+            let mut bounded = DeadlineWriter::new(
+                file,
+                std::time::Instant::now() + INHERITED_SINK_WRITE_TIMEOUT,
+                "stdout",
+            );
+            return f(&mut bounded);
+        }
+        #[cfg(windows)]
+        if self.non_disk {
+            struct WindowsBoundedStdout {
+                deadline: std::time::Instant,
+            }
+            impl Write for WindowsBoundedStdout {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    if buf.is_empty() {
+                        return Ok(0);
+                    }
+                    let Some(rem) = self
+                        .deadline
+                        .checked_duration_since(std::time::Instant::now())
+                    else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out writing stdout",
+                        ));
+                    };
+                    let owned = Zeroizing::new(buf.to_vec());
+                    let len = owned.len();
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+                    std::thread::spawn(move || {
+                        let mut lock = std::io::stdout().lock();
+                        let res = lock.write_all(&owned);
+                        let _ = tx.send(res);
+                    });
+                    match rx.recv_timeout(rem) {
+                        Ok(Ok(())) => Ok(len),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out writing stdout",
+                        )),
+                    }
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    let Some(rem) = self
+                        .deadline
+                        .checked_duration_since(std::time::Instant::now())
+                    else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out flushing stdout",
+                        ));
+                    };
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+                    std::thread::spawn(move || {
+                        let mut lock = std::io::stdout().lock();
+                        let _ = tx.send(lock.flush());
+                    });
+                    match rx.recv_timeout(rem) {
+                        Ok(res) => res,
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out flushing stdout",
+                        )),
+                    }
+                }
+            }
+            let mut bounded = WindowsBoundedStdout {
+                deadline: std::time::Instant::now() + INHERITED_SINK_WRITE_TIMEOUT,
+            };
+            return f(&mut bounded);
+        }
+        let mut lock = std::io::stdout().lock();
+        f(&mut lock)
+    }
+}
+
+/// Write pre-formatted diagnostic bytes to `stderr`, bounding non-regular Unix descriptors (such as
+/// a stalled `/dev/fd/2` pipe shared with `--output-secret-to`) so diagnostics never hang `exit(1)`.
+fn write_stderr_bytes_bounded(data: Zeroizing<Vec<u8>>) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        let stderr = std::io::stderr();
+        let owned = stderr
+            .as_fd()
+            .try_clone_to_owned()
+            .context("duplicating stderr descriptor")?;
+        let file = std::fs::File::from(owned);
+        write_bytes_to_fd_bounded(&file, &data, STDERR_DIAGNOSTIC_TIMEOUT, "stderr")
+    }
+    #[cfg(not(unix))]
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+        std::thread::spawn(move || {
+            let mut lock = std::io::stderr().lock();
+            let res = lock.write_all(&data).and_then(|()| lock.flush());
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(STDERR_DIAGNOSTIC_TIMEOUT) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e).context("writing stderr diagnostic"),
+            Err(_) => anyhow::bail!("timed out writing stderr diagnostic"),
+        }
+    }
+}
+
+/// Write a sanitized terminal line to `stderr` with a bounded deadline on non-regular Unix fds.
+fn write_stderr_line_bounded(args: std::fmt::Arguments<'_>) -> Result<()> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(256));
+    write_terminal_line(&mut *buf, args).context("formatting stderr diagnostic")?;
+    write_stderr_bytes_bounded(buf)
+}
+
+#[cfg(unix)]
+fn write_bytes_to_fd_bounded(
+    file: &std::fs::File,
+    data: &[u8],
+    timeout: std::time::Duration,
+    label: &'static str,
+) -> Result<()> {
+    let mut handle = file
+        .try_clone()
+        .with_context(|| format!("duplicating {label} descriptor"))?;
+    if handle.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        handle
+            .write_all(data)
+            .with_context(|| format!("writing {label}"))?;
+        return Ok(());
+    }
+    let mut bounded = DeadlineWriter::new(&mut handle, std::time::Instant::now() + timeout, label);
+    bounded
+        .write_all(data)
+        .with_context(|| format!("writing {label}"))
 }
 
 fn wipe_json(value: &mut serde_json::Value) {
@@ -1495,13 +2502,46 @@ fn write_key_view(k: &KeyView, json: bool, out: &mut dyn Write) -> Result<()> {
         ),
     )?;
     write_terminal_line(out, format_args!("  enabled:    {}", k.enabled))?;
+    if let Some(exp) = k.expires_at {
+        write_terminal_line(out, format_args!("  expires_at: {exp} (unix seconds)"))?;
+    }
+    if let Some(aud) = k.aud.as_deref().filter(|s| !s.is_empty()) {
+        write_terminal_line(out, format_args!("  aud:        {aud}"))?;
+    }
     write_terminal_line(
         out,
         format_args!("  group:      {}", k.group.as_deref().unwrap_or("(none)")),
     )?;
-    if k.grants.is_empty() {
+    let has_passthrough = k
+        .allow_caller_credential
+        .as_deref()
+        .is_some_and(|list| !list.is_empty());
+    let has_admin = k.admin.is_some();
+    if k.grants.is_empty() && !has_passthrough && !has_admin {
         write_terminal_line(out, format_args!("  grants:     (none)"))?;
     } else {
+        if let Some(admin) = &k.admin {
+            if admin.verbs_all {
+                write_terminal_line(
+                    out,
+                    format_args!("  admin:      {} (all verbs)", admin.scope),
+                )?;
+            } else if admin.verbs.is_empty() {
+                write_terminal_line(
+                    out,
+                    format_args!("  admin:      {} (no verbs)", admin.scope),
+                )?;
+            } else {
+                write_terminal_line(
+                    out,
+                    format_args!(
+                        "  admin:      {} ({})",
+                        admin.scope,
+                        CommaList(&admin.verbs)
+                    ),
+                )?;
+            }
+        }
         for (field, items) in k.grants.iter() {
             match items.as_deref() {
                 None | Some([]) => {
@@ -1515,8 +2555,27 @@ fn write_key_view(k: &KeyView, json: bool, out: &mut dyn Write) -> Result<()> {
                 }
             }
         }
+        if let Some(list) = k.allow_caller_credential.as_deref() {
+            match list {
+                [] => {
+                    write_terminal_line(out, format_args!("  allow_caller_credential: (none)"))?;
+                }
+                [single] if single == "*" => {
+                    write_terminal_line(out, format_args!("  allow_caller_credential: * (all)"))?;
+                }
+                items => {
+                    write_terminal_line(
+                        out,
+                        format_args!("  allow_caller_credential: {}", CommaList(items)),
+                    )?;
+                }
+            }
+        }
     }
     write_terminal_line(out, format_args!("  created_at: {}", k.created_at))?;
+    if let Some(etag) = &k.etag {
+        write_terminal_line(out, format_args!("  etag:       {etag}"))?;
+    }
     if !k.labels.is_empty() {
         write_terminal_line(out, format_args!("  labels:     {}", KeyLabels(&k.labels)))?;
     }
@@ -1530,8 +2589,17 @@ fn cmd_keys_get(c: &Client, id: &str, json: bool) -> Result<()> {
 
 fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -> Result<()> {
     let mut sink = secret_to.map(SecretSink::open).transpose()?;
+    let shared_stdout = sink.as_ref().is_some_and(|s| s.shares_stdout);
+    let summary_out = if shared_stdout {
+        None
+    } else {
+        Some(BoundedStdout::prepare(sink.is_none())?)
+    };
     let rotated = c.rotate_key(id)?;
-    render_rotated(&rotated, json, sink.as_mut(), &mut std::io::stdout().lock())
+    match summary_out {
+        None => render_rotated(&rotated, json, sink.as_mut(), &mut std::io::sink()),
+        Some(out) => out.with_writer(|w| render_rotated(&rotated, json, sink.as_mut(), w)),
+    }
 }
 
 /// Deliver a rotated key's view; a delivery failure says the rotation is already committed.
@@ -1565,6 +2633,23 @@ fn write_rotated(
         out,
         format_args!("rotated key {} ({})", rotated.id, rotated.name),
     )?;
+    if rotated.state == "revoked" {
+        write_terminal_line(
+            out,
+            format_args!(
+                "warning: key is permanently revoked (enabled: {}) — the new credential cannot be used",
+                rotated.enabled
+            ),
+        )?;
+    } else if !rotated.state.is_empty() && (rotated.state != "active" || !rotated.enabled) {
+        write_terminal_line(
+            out,
+            format_args!(
+                "warning: key remains {} (enabled: {}) — the new credential cannot be used until the key is active and enabled",
+                rotated.state, rotated.enabled
+            ),
+        )?;
+    }
     writeln!(out)?;
     writeln!(
         out,
@@ -1591,34 +2676,44 @@ fn write_rotated(
 }
 
 fn cmd_keys_revoke(c: &Client, id: &str, json: bool) -> Result<()> {
+    let summary_out = BoundedStdout::prepare(false)?;
     let v = c.revoke_key(id)?;
-    let output = (|| -> Result<()> {
-        if json {
-            return print_json(&v);
-        }
-        human_println!(
-            "revoked key {} (denylisted; the record remains for audit)",
-            v.revoked
-        );
-        Ok(())
-    })();
-    output.context(
-        "the gateway acknowledged key revocation, but summary output failed; inspect gateway state before retrying",
-    )
+    summary_out
+        .with_writer(|out| {
+            if json {
+                return write_json(&v, out);
+            }
+            write_terminal_line(
+                out,
+                format_args!(
+                    "revoked key {} (denylisted; the record remains for audit)",
+                    v.revoked
+                ),
+            )?;
+            Ok(())
+        })
+        .context(
+            "the gateway acknowledged key revocation, but summary output failed; inspect gateway state before retrying",
+        )
 }
 
 fn cmd_keys_delete(c: &Client, id: &str, json: bool) -> Result<()> {
+    let summary_out = BoundedStdout::prepare(false)?;
     c.delete_key(id)?;
-    let output = (|| -> Result<()> {
-        if json {
-            return print_json(&serde_json::json!({"deleted": id}));
-        }
-        human_println!("deleted key {id} (revoked and tombstoned)");
-        Ok(())
-    })();
-    output.context(
-        "the gateway acknowledged key deletion, but summary output failed; inspect gateway state before retrying",
-    )
+    summary_out
+        .with_writer(|out| {
+            if json {
+                return write_json(&serde_json::json!({"deleted": id}), out);
+            }
+            write_terminal_line(
+                out,
+                format_args!("deleted key {id} (revoked and tombstoned)"),
+            )?;
+            Ok(())
+        })
+        .context(
+            "the gateway acknowledged key deletion, but summary output failed; inspect gateway state before retrying",
+        )
 }
 
 fn cmd_plugins_list(c: &Client, plugin_type: &str, json: bool) -> Result<()> {
@@ -1627,40 +2722,59 @@ fn cmd_plugins_list(c: &Client, plugin_type: &str, json: bool) -> Result<()> {
         return print_json(&page);
     }
     if page.items.is_empty() {
-        human_println!("no {plugin_type} plugins");
+        if page.next_cursor.is_some() {
+            human_println!("(no {plugin_type} plugins on the first page; more {plugin_type} plugins available)");
+        } else {
+            human_println!("no {plugin_type} plugins");
+        }
         return Ok(());
     }
-    print_plugin_rows(&page.items)?;
+    let mut out = std::io::stdout().lock();
+    write_plugin_rows(&page.items, &mut out)?;
     if page.next_cursor.is_some() {
-        human_println!("(more {plugin_type} plugins available — showing the first page)");
+        write_terminal_line(
+            &mut out,
+            format_args!("(more {plugin_type} plugins available — showing the first page)"),
+        )?;
     }
     Ok(())
 }
 
-fn print_plugin_rows(items: &[PluginView]) -> Result<()> {
-    human_println!(
-        "{:<20} {:<7} {:<12} {:<8} {:<10} {:<10} FILE",
-        "NAME",
-        "TYPE",
-        "LOADER",
-        "ACTIVE",
-        "VERSION",
-        "TRUST"
-    );
+fn write_plugin_rows(items: &[PluginView], out: &mut dyn Write) -> Result<()> {
+    write_terminal_line(
+        out,
+        format_args!(
+            "{:<20} {:<7} {:<12} {:<8} {:<7} {:<10} {:<10} FILE",
+            "NAME", "TYPE", "LOADER", "ACTIVE", "VALID", "VERSION", "TRUST"
+        ),
+    )?;
     for p in items {
-        human_println!(
-            "{:<20} {:<7} {:<12} {:<8} {:<10} {:<10} {}",
-            truncate(&p.name, 20),
-            p.plugin_type,
-            p.loader,
-            opt(p.active),
-            p.version.as_deref().unwrap_or("-"),
-            p.trust
-                .as_ref()
-                .map(client::PluginTrust::verdict)
-                .unwrap_or("-"),
-            p.file.as_deref().unwrap_or("-"),
-        );
+        let valid_cell = match p.valid {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "-",
+        };
+        let file_cell = match p.error.as_deref().filter(|e| !e.is_empty()) {
+            Some(err) => format!("{} (error: {err})", p.file.as_deref().unwrap_or("-")),
+            None => p.file.as_deref().unwrap_or("-").to_string(),
+        };
+        write_terminal_line(
+            out,
+            format_args!(
+                "{:<20} {:<7} {:<12} {:<8} {:<7} {:<10} {:<10} {}",
+                truncate(&p.name, 20),
+                p.plugin_type,
+                p.loader,
+                opt(p.active),
+                valid_cell,
+                p.version.as_deref().unwrap_or("-"),
+                p.trust
+                    .as_ref()
+                    .map(client::PluginTrust::verdict)
+                    .unwrap_or("-"),
+                file_cell,
+            ),
+        )?;
     }
     Ok(())
 }
@@ -1677,26 +2791,32 @@ fn cmd_plugins_install(
     file: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let installed = c.install_plugin(plugin_body(tarball, file)?)?;
-    let output = (|| -> Result<()> {
-        if json {
-            return print_json(&installed);
-        }
-        human_println!(
-            "installed {} (plugin {} v{}, trust: {})",
-            installed.file,
-            installed.name,
-            installed.version.as_deref().unwrap_or("?"),
-            installed.trust,
-        );
-        if !installed.note.is_empty() {
-            human_println!("note: {}", installed.note);
-        }
-        Ok(())
-    })();
-    output.context(
-        "the gateway acknowledged plugin installation, but summary output failed; inspect gateway state before retrying",
-    )
+    let body = plugin_body(tarball, file)?;
+    let summary_out = BoundedStdout::prepare(false)?;
+    let installed = c.install_plugin(body)?;
+    summary_out
+        .with_writer(|out| {
+            if json {
+                return write_json(&installed, out);
+            }
+            write_terminal_line(
+                out,
+                format_args!(
+                    "installed {} (plugin {} v{}, trust: {})",
+                    installed.file,
+                    installed.name,
+                    installed.version.as_deref().unwrap_or("?"),
+                    installed.trust,
+                ),
+            )?;
+            if !installed.note.is_empty() {
+                write_terminal_line(out, format_args!("note: {}", installed.note))?;
+            }
+            Ok(())
+        })
+        .context(
+            "the gateway acknowledged plugin installation, but summary output failed; inspect gateway state before retrying",
+        )
 }
 
 fn cmd_plugins_inspect(
@@ -1723,7 +2843,7 @@ fn cmd_plugins_inspect(
     human_println!(
         "  settings schema: {}",
         if preview.schema.is_some() {
-            "present"
+            "present (pass --json to print the full schema)"
         } else {
             "(none)"
         }
@@ -1736,24 +2856,29 @@ fn cmd_plugins_inspect(
 }
 
 fn cmd_plugins_reload(c: &Client, json: bool) -> Result<()> {
+    let summary_out = BoundedStdout::prepare(false)?;
     let v = c.reload_plugins()?;
-    let output = (|| -> Result<()> {
-        if json {
-            return print_json(&v);
-        }
-        if v.plugins.is_empty() {
-            human_println!("no dynamic-library plugins in the plugins directory");
-        } else {
-            print_plugin_rows(&v.plugins)?;
-        }
-        if !v.note.is_empty() {
-            human_println!("note: {}", v.note);
-        }
-        Ok(())
-    })();
-    output.context(
-        "the gateway acknowledged plugin reload, but summary output failed; inspect gateway state before retrying",
-    )
+    summary_out
+        .with_writer(|out| {
+            if json {
+                return write_json(&v, out);
+            }
+            if v.plugins.is_empty() {
+                write_terminal_line(
+                    out,
+                    format_args!("no dynamic-library plugins in the plugins directory"),
+                )?;
+            } else {
+                write_plugin_rows(&v.plugins, out)?;
+            }
+            if !v.note.is_empty() {
+                write_terminal_line(out, format_args!("note: {}", v.note))?;
+            }
+            Ok(())
+        })
+        .context(
+            "the gateway acknowledged plugin reload, but summary output failed; inspect gateway state before retrying",
+        )
 }
 
 fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {
@@ -1762,7 +2887,11 @@ fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {
         return print_json(&page);
     }
     if page.items.is_empty() {
-        human_println!("no hooks registered");
+        if page.next_cursor.is_some() {
+            human_println!("(no hooks on the first page; more hooks available)");
+        } else {
+            human_println!("no hooks registered");
+        }
         return Ok(());
     }
     human_println!(
@@ -1837,13 +2966,139 @@ fn cmd_config_version(c: &Client, json: bool) -> Result<()> {
     write_config_version(&info, json, &mut std::io::stdout().lock())
 }
 
+/// Single-pass O(n) check ensuring pretty-printing stays within linear output bounds (max nesting
+/// depth 64 and at most 2x+4096 extra whitespace bytes). Deeply nested inputs fall back to
+/// verbatim validated JSON so a 32 MiB response can never expand quadratically.
+fn should_pretty_print_raw_json(input: &str) -> bool {
+    const MAX_PRETTY_DEPTH: usize = 64;
+    let bytes = input.as_bytes();
+    let max_extra = bytes.len().saturating_mul(2).saturating_add(4096);
+    let mut extra = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                let open = bytes[i];
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                let closing = if open == b'{' { b'}' } else { b']' };
+                if j < bytes.len() && bytes[j] == closing {
+                    i = j + 1;
+                } else {
+                    depth += 1;
+                    if depth > MAX_PRETTY_DEPTH {
+                        return false;
+                    }
+                    extra = extra.saturating_add(1 + depth * 2);
+                    if extra > max_extra {
+                        return false;
+                    }
+                    i += 1;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                extra = extra.saturating_add(1 + depth * 2);
+                if extra > max_extra {
+                    return false;
+                }
+                i += 1;
+            }
+            b',' => {
+                extra = extra.saturating_add(1 + depth * 2);
+                if extra > max_extra {
+                    return false;
+                }
+                i += 1;
+            }
+            b':' => {
+                extra = extra.saturating_add(1);
+                if extra > max_extra {
+                    return false;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    true
+}
+
+/// Write a UTF-8 JSON slice while JSON-escaping DEL (`U+007F`), C1 controls (`U+0080..=U+009F`),
+/// and Unicode invisible/bidi format controls as `\uXXXX`, and normalizing raw `\r` whitespace to
+/// a space so a terminal carriage return can never overwrite prior output. Valid RFC 8259 JSON
+/// never contains those controls unescaped inside string literals (`\r` is only valid as whitespace
+/// between tokens), so this preserves exact JSON semantics.
+fn write_json_sanitized_str(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
+    let mut last = 0;
+    for (idx, ch) in s.char_indices() {
+        if ch == '\r' {
+            if idx > last {
+                out.write_all(&s.as_bytes()[last..idx])?;
+            }
+            out.write_all(b" ")?;
+            last = idx + 1;
+        } else if is_unsafe_json_terminal_char(ch) {
+            if idx > last {
+                out.write_all(&s.as_bytes()[last..idx])?;
+            }
+            let code = ch as u32;
+            if code <= 0xffff {
+                write!(out, "\\u{code:04x}")?;
+            } else {
+                // RFC 8259 encodes supplementary plane characters (> U+FFFF) as a UTF-16 surrogate pair.
+                let mut units = [0u16; 2];
+                for u in ch.encode_utf16(&mut units) {
+                    write!(out, "\\u{u:04x}")?;
+                }
+            }
+            last = idx + ch.len_utf8();
+        }
+    }
+    if last < s.len() {
+        out.write_all(&s.as_bytes()[last..])?;
+    }
+    Ok(())
+}
+
 /// Pretty-print an already-validated UTF-8 RFC 8259 JSON document without deserializing through
 /// `serde_json::Value`, preserving opaque object keys (including `$serde_json::private::Number`)
-/// and exact numeric tokens verbatim.
+/// and exact numeric tokens verbatim while writing contiguous slices. Falls back to compact
+/// output if pretty-printing would exceed linear depth/size bounds.
 fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
+    if !should_pretty_print_raw_json(input) {
+        write_json_sanitized_str(input, out)?;
+        if !input.ends_with('\n') {
+            out.write_all(b"\n")?;
+        }
+        return Ok(());
+    }
     fn write_indent(out: &mut dyn Write, depth: usize) -> std::io::Result<()> {
-        for _ in 0..depth {
-            out.write_all(b"  ")?;
+        const SPACES: &[u8] = b"                                ";
+        let mut remaining = depth * 2;
+        while remaining > 0 {
+            let chunk = remaining.min(SPACES.len());
+            out.write_all(&SPACES[..chunk])?;
+            remaining -= chunk;
         }
         Ok(())
     }
@@ -1851,39 +3106,35 @@ fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
 
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            out.write_all(&[b])?;
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
+        match bytes[i] {
             b' ' | b'\t' | b'\r' | b'\n' => {
                 i += 1;
             }
             b'"' => {
-                in_string = true;
-                out.write_all(b"\"")?;
+                let start = i;
                 i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                write_json_sanitized_str(&input[start..i], out)?;
             }
             b'{' | b'[' => {
-                out.write_all(&[b])?;
+                let open = bytes[i];
+                out.write_all(&[open])?;
                 let mut j = i + 1;
                 while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
                     j += 1;
                 }
-                let closing = if b == b'{' { b'}' } else { b']' };
+                let closing = if open == b'{' { b'}' } else { b']' };
                 if j < bytes.len() && bytes[j] == closing {
                     out.write_all(&[closing])?;
                     i = j + 1;
@@ -1898,7 +3149,7 @@ fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
                 depth = depth.saturating_sub(1);
                 out.write_all(b"\n")?;
                 write_indent(out, depth)?;
-                out.write_all(&[b])?;
+                out.write_all(&[bytes[i]])?;
                 i += 1;
             }
             b',' => {
@@ -1911,8 +3162,25 @@ fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
                 i += 1;
             }
             _ => {
-                out.write_all(&[b])?;
-                i += 1;
+                let start = i;
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t'
+                            | b'\r'
+                            | b'\n'
+                            | b'"'
+                            | b'{'
+                            | b'}'
+                            | b'['
+                            | b']'
+                            | b','
+                            | b':'
+                    )
+                {
+                    i += 1;
+                }
+                write_json_sanitized_str(&input[start..i], out)?;
             }
         }
     }
@@ -1920,10 +3188,22 @@ fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+fn cmd_config_etag(c: &Client, json: bool) -> Result<()> {
+    let etag = c.config_etag()?;
+    if json {
+        return print_json(&serde_json::json!({ "etag": etag }));
+    }
+    human_println!("{etag}");
+    Ok(())
+}
+
 fn cmd_config_show(c: &Client) -> Result<()> {
     let cfg = c.config()?;
-    // The effective config is a rich nested doc; pretty-print verbatim (it carries no secrets).
-    write_pretty_raw_json(&cfg, &mut std::io::stdout().lock())
+    // The effective config is a rich nested doc; pretty-print verbatim through a 64 KiB buffer.
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+    write_pretty_raw_json(&cfg, &mut out)?;
+    out.flush()?;
+    Ok(())
 }
 
 fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()> {
@@ -1935,48 +3215,67 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
         .with_context(|| format!("parsing {} as UTF-8 JSON", file.display()))?;
     serde_json::from_str::<serde::de::IgnoredAny>(text)
         .with_context(|| format!("parsing {} as JSON", file.display()))?;
+    let summary_out = BoundedStdout::prepare(false)?;
     let resp = c.config_apply(std::mem::take(&mut *encoded))?;
     if json {
-        print_json(&resp).with_context(|| {
-            if resp.applied {
+        summary_out
+            .with_writer(|out| write_json(&resp, out))
+            .with_context(|| {
+                if resp.applied {
+                    "the gateway applied the config, but its response could not be written; \
+                     inspect gateway state before re-applying"
+                } else {
+                    "writing the config apply response"
+                }
+            })?;
+        if !resp.applied {
+            anyhow::bail!(
+                "gateway did NOT apply the config (applied=false){}",
+                if resp.note.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", resp.note)
+                }
+            );
+        }
+    } else {
+        // The server signals ACCEPTED-BUT-NOT-APPLIED in-band via `applied: false` on a 200 — a soft
+        // failure the HTTP status alone doesn't convey. A scriptable caller (`... && echo ok`) must
+        // see a nonzero exit here, not a "config applied" success line.
+        if !resp.applied {
+            anyhow::bail!(
+                "gateway did NOT apply the config (applied=false){}",
+                if resp.note.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", resp.note)
+                }
+            );
+        }
+        summary_out
+            .with_writer(|out| {
+                write_terminal_line(
+                    out,
+                    format_args!("config applied — now at version {}", resp.config_version),
+                )?;
+                if !resp.reload_to_apply.is_empty() {
+                    write_terminal_line(
+                        out,
+                        format_args!(
+                            "restart required to apply: {}",
+                            CommaList(&resp.reload_to_apply)
+                        ),
+                    )?;
+                }
+                if !resp.note.is_empty() {
+                    write_terminal_line(out, format_args!("note: {}", resp.note))?;
+                }
+                Ok(())
+            })
+            .context(
                 "the gateway applied the config, but its response could not be written; \
-                 inspect gateway state before re-applying"
-            } else {
-                "writing the config apply response"
-            }
-        })?;
-    }
-    // The server signals ACCEPTED-BUT-NOT-APPLIED in-band via `applied: false` on a 200 — a soft
-    // failure the HTTP status alone doesn't convey. A scriptable caller (`... && echo ok`) must
-    // see a nonzero exit here, not a "config applied" success line.
-    if !resp.applied {
-        anyhow::bail!(
-            "gateway did NOT apply the config (applied=false){}",
-            if resp.note.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", resp.note)
-            }
-        );
-    }
-    if !json {
-        let output = (|| -> Result<()> {
-            human_println!("config applied — now at version {}", resp.config_version);
-            if !resp.reload_to_apply.is_empty() {
-                human_println!(
-                    "restart required to apply: {}",
-                    CommaList(&resp.reload_to_apply)
-                );
-            }
-            if !resp.note.is_empty() {
-                human_println!("note: {}", resp.note);
-            }
-            Ok(())
-        })();
-        output.context(
-            "the gateway applied the config, but its response could not be written; \
-             inspect gateway state before re-applying",
-        )?;
+                 inspect gateway state before re-applying",
+            )?;
     }
     Ok(())
 }

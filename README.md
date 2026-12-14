@@ -14,15 +14,26 @@ version number.
 From source (published later on crates.io / as a GitHub release + Homebrew tap):
 
 ```sh
-cargo install --path .
+cargo install --locked --path .
+# FIPS mode (AWS-LC FIPS cryptographic module; mutually exclusive with default non-fips):
+# cargo install --locked --path . --no-default-features --features fips
 # or, once published:
-# cargo install busbar-admin
+# cargo install --locked busbar-admin
 ```
+
+The default build uses software AWS-LC (`non-fips`) with hybrid post-quantum TLS key exchange
+(`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` preferred in that order before
+classical groups). Building with `--no-default-features --features fips` switches rustls and
+`aws-lc-rs` to FIPS-approved suites and groups only (`SecP256r1MLKEM768`, `SecP384r1MLKEM1024`,
+`X25519MLKEM768`, then P-384 and P-256; requires a C/CMake/Go toolchain for `aws-lc-fips-sys`).
 
 Prebuilt binaries and Homebrew updates are published through the internal release pipeline.
 GitHub is a public source mirror; it runs no release workflow.
 
-Run `scripts/release-upstream.sh` from a dedicated, clean, exclusively owned `main` release
+Run `bash scripts/release-upstream.sh [--new-release] <core-tag> <paired-core-checkout>` (requiring
+`gh`, `jq`, `ssh-keygen`, `curl`, a Git SSH signing key authorized by `release/allowed_signers`,
+and a Rust + C/CMake/Go toolchain for FIPS qualification; CI policy scripts also use `ruby`) from a
+dedicated, clean, exclusively owned `main` release
 checkout. Both the index and working tree — including `openapi.json` and `.busbar-core` — must be
 completely clean and unstaged at invocation; untracked files must be absent outside the root
 `target/` build-output directory, which remains ignored. Throughout the run, keep its
@@ -43,6 +54,8 @@ over the corresponding environment variable.
 | `--token`       | `BUSBAR_ADMIN_TOKEN`  | Admin token (sent as `x-admin-token` and `Authorization: Bearer`) |
 | `--token-file` | —                     | Read the admin token from a file (keeps it out of `ps` and shell history; `--token` on argv prints a warning) |
 | `--output-secret-to` | —               | `keys create` / `keys rotate`: write the minted credential (full JSON view, mode 0600 on Unix) to this file or `/dev/fd/N` instead of stdout |
+| `--idempotency-key` | —                | Mutating commands: send `Idempotency-Key` (`1..=128` of `[A-Za-z0-9._:-]`) so an uncertain mutation can be safely replayed with identical request bytes |
+| `--if-match`    | —                     | `config apply` / `keys delete`: send `If-Match` ETag for optimistic concurrency (fails with `409 version_conflict` on stale ETag) |
 | `--insecure`    | —                     | Skip TLS certificate verification (**dev only**)               |
 | `--ca-cert`     | —                     | Trust a private admin CA (PEM file)                            |
 | `--client-cert` | —                     | Client certificate (PEM) for mTLS (with `--client-key`)        |
@@ -67,11 +80,14 @@ busbar-admin info
 
 ```
 busbar 1.6.0
-  uptime:           1m 12s
-  config version:   0
-  config persist:   off (mutations locked)
-  topology:         0 pools, 1 models, 1 providers
-  auth modules:     tokens
+  api revision:     1
+  started_at_ms:    1735689600000
+  config gen:       1
+  config digest:    0123456789abcdef...
+  node id:          node_1
+  deployment id:    dep_1
+  readiness:        ready
+  auth modules:     admin-tokens, keys
   hook plugins:     (none)
   weighted floor:   true
 ```
@@ -83,7 +99,7 @@ busbar-admin keys list
 busbar-admin keys create my-service \
   --group team-a --expires-in 30d \
   --label team=platform \
-  --grant allowed_models=* --issue-aws-credential
+  --grant 'allowed_models=*' --issue-aws-credential
 busbar-admin keys get vk_0123456789abcdef       # metadata + state (never the secret)
 busbar-admin keys rotate vk_0123456789abcdef    # fresh credential in place, shown once
 busbar-admin keys revoke vk_0123456789abcdef    # denylist; the record stays for audit
@@ -93,12 +109,17 @@ busbar-admin keys delete vk_0123456789abcdef    # revoke AND forget (tombstone)
 As of busbar 1.5.0, keys are **pure auth**: a minted key is a busbar-signed expiring
 token, and budgets/rate limits flow through the bound `--group` (a `groups:` bucket)
 rather than per-key `--budget-cents`/`--rpm`/`--tpm` flags. `keys create` prints the
-signed token (and any issued credential such as AWS SigV4) **once** — it is never
-retrievable again. Store it immediately.
+signed token (and any issued credential such as AWS SigV4) **once** — store it immediately
+(it can only be replayed within the gateway's process-local replay window if `--idempotency-key`
+was supplied and re-sent with identical request bytes).
 
 In busbar 1.6.0, plane access is least-privilege by default: omitting grant flags grants **no**
-plane items (absent or `[]` = none). Pass `--grant FIELD=ITEM` (repeatable, e.g.
-`--grant allowed_models=gpt-4` or `--grant allowed_models=*`) for specific plane grants declared by
+plane items (absent or `[]` = none). Every `keys create` request always serializes the 1.6.0
+`"issue"` field (including `"issue": []`), so pre-1.6.0 gateways (`deny_unknown_fields`, where
+omitted `allowed_pools` meant all pools) fail closed with HTTP 400 directly and can never
+silently grant all pools — even for `post_keys`-only credentials or `--idempotency-key` replays.
+Pass `--grant FIELD=ITEM` (repeatable, e.g. `--grant allowed_models=gpt-4` or
+`--grant allowed_models=*`) for specific plane grants declared by
 `GET /api/v1/admin/kinds?category=plane`, `--allow-all` to grant `["*"]` on every declared plane
 grant field, or `--no-pools` to send explicit empty allow-lists (`[]`). `--allowed-pool <ITEM>`
 maps onto `allowed_pools` when declared or onto the sole declared plane grant field.
@@ -118,7 +139,7 @@ busbar-admin hooks list
 ```sh
 busbar-admin plugins list --type store    # auth | hooks | secret | store | export | plane | transport (default: store)
 busbar-admin plugins install ./my-store-plugin.tar.gz
-busbar-admin plugins inspect ./my-store-plugin.tar.gz   # preview WITHOUT installing
+busbar-admin plugins inspect ./my-store-plugin.tar.gz   # preview WITHOUT installing (add --json for full settings schema)
 busbar-admin plugins reload               # re-scan the plugins directory
 ```
 
@@ -127,26 +148,51 @@ signature against its running trust posture (the client is never trusted).
 
 `plugins inspect` (added in busbar 1.5.2) is a **stateless** preview: the gateway verifies
 the tarball's signature and parses its manifest **without installing anything**, reporting
-the plugin's name/version/kind, trust verdict, restart-scoping default, and its settings
-schema. An untrusted or rejected candidate is reported (never refused), so you can vet an
-artifact before committing to `plugins install`.
+the plugin's name/version/kind, trust verdict, restart-scoping default, and whether a
+settings schema is present (pass `--json` to emit the full settings schema verbatim). An
+untrusted or rejected candidate is reported (never refused), so you can vet an artifact
+before committing to `plugins install`.
 
 ### `config` — running config
 
 ```sh
-busbar-admin config version          # current config_version + persistence flag
+busbar-admin config version          # durable config_generation + config_digest (1.6.0; legacy config_version + persistence on 1.5.x)
+busbar-admin config etag             # current config ETag verbatim (for `config apply --if-match`)
 busbar-admin config show             # the effective running config (redacted, no secrets)
 busbar-admin config apply cfg.json   # POST /api/v1/admin/config/apply
 ```
 
-The apply file is JSON of the shape `{"config": {...}, "providers": {...}}` (the
-`config.yaml` / `providers.yaml` shapes). An applied config is **live but not written to
-disk** — the next reload/restart returns to disk truth.
+The apply file is JSON of the shape `{"config": {...}}` with an optional `"providers": {...}`
+member (the `config.yaml` / `providers.yaml` shapes). An applied config is **live but not written
+to disk** — the next reload/restart returns to disk truth. Pass `--if-match <ETAG>` on `config apply`
+(using `busbar-admin config etag`) or `keys delete` (using the `etag` shown by `busbar-admin keys get`)
+to guard against concurrent updates (`409 version_conflict`, with nothing changed, if the target
+moved). If the gateway returns HTTP 200 with `"applied": false`, `config apply --json` prints
+the JSON response view and then exits with status `1`, while human mode exits with status `1` and
+writes a diagnostic (including any server note) to stderr.
+
+### Safe mutation replay (`--idempotency-key`)
+
+For any mutating command or `plugins inspect` (`keys create`, `keys rotate`, `keys revoke`,
+`keys delete`, `config apply`, `plugins install`, `plugins inspect`, `plugins reload`), pass
+`--idempotency-key <KEY>` (`1..=128` characters from `[A-Za-z0-9._:-]`). If a transport
+interruption, truncated body, or `5xx` leaves a mutation's outcome uncertain — especially
+`keys create` or `keys rotate`, whose credentials are only shown once — re-running with the same
+`--idempotency-key` and **identical request bytes** replays the original settled response while
+it remains in the gateway's replay window (~10 minutes; secret replay is process-local). Keep the
+input file unchanged across `config apply` retries. With `--idempotency-key`, `keys create`
+requires deterministic grant flags — either no grant flags (zero plane access) or explicit
+`--grant FIELD=ITEM` flags — and refuses discovery-dependent shorthands (`--allow-all`,
+`--no-pools`, `--allowed-pool`) before dispatch so replay recovery never depends on live
+`GET /kinds` availability or plane-catalog stability.
 
 ### JSON output
 
-Add `--json` to any command to get its modeled JSON view for scripting. Unknown additive
-response fields are ignored by typed commands; `config show` preserves the gateway's JSON view:
+Add `--json` to any command (other than `config show`, which always emits JSON) to get its
+modeled JSON view for scripting. List commands (`keys list`, `hooks list`, `plugins list`)
+surface the first page (default 200 items) and report when `next_cursor` indicates additional
+pages. Unknown additive response fields are ignored by typed commands; `config show` preserves
+the gateway's JSON view:
 
 ```sh
 busbar-admin --json info | jq .version
@@ -190,9 +236,13 @@ and report its location, or its original directory identity if that directory mo
 writes can leave it incomplete, so verify it before using the credential.
 
 Responses and config inputs are limited to 32 MiB, plugin tarballs to 128 MiB,
-PEM inputs to 1 MiB each, and token files to 64 KiB. Endpoints must be HTTP(S)
-without userinfo, query strings or fragments. Tokens cannot contain control characters.
-Human output escapes terminal controls; JSON preserves values through JSON escaping.
+PEM inputs to 1 MiB each, and token files to 64 KiB. Standard requests use a 30 s
+connect/request timeout; large JSON uploads (`plugins install`, `plugins inspect`,
+and `config apply`) allow up to 600 s for transfer. Endpoints must be HTTPS — or cleartext
+HTTP on loopback addresses only (`localhost`, `127.0.0.0/8`, `::1`) — without userinfo, query
+strings or fragments. Tokens cannot contain control characters.
+Human output escapes terminal and bidi controls; JSON output (`--json` and `config show`)
+preserves values while escaping C0, DEL, C1, and bidi controls via `\uXXXX`.
 Application-owned credential and private-key buffers are wiped when released; HTTP
 and TLS library internals manage their own copies.
 

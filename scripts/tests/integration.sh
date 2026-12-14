@@ -310,3 +310,42 @@ for scenario in discover-success discover-missing-p2 discover-curl-error discove
   fi
 done
 [ -z "$(ls -A "$TMPDIR")" ] || { echo 'discovery failure leaked temporary credentials' >&2; exit 1; }
+
+# Pre-1.6.0 gateways lack GET /kinds?category=plane and cannot complete keys create; integration.sh
+# must reject them immediately before launching a gateway.
+cat > "$WORK/legacy-busbar" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+  --version) echo 'busbar 1.5.5' ;;
+  --generate-signing-key) echo 'fixture-signing-key' ;;
+  *) echo 'unexpected invocation of legacy busbar' >&2; exit 99 ;;
+esac
+SH
+chmod +x "$WORK/legacy-busbar"
+if bash "$ROOT/scripts/integration.sh" "$WORK/legacy-busbar" "$WORK/admin" >"$WORK/legacy.log" 2>&1; then
+  echo 'legacy 1.5.5 busbar unexpectedly passed' >&2; exit 1
+fi
+grep -q 'requires busbar >= 1.6.0' "$WORK/legacy.log" || { cat "$WORK/legacy.log"; exit 1; }
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'legacy failure leaked temporary credentials' >&2; exit 1; }
+
+# A readiness probe that stalls inside `info --json` must be terminated at the readiness deadline
+# rather than holding integration.sh past the stated timeout.
+cat > "$WORK/stalled-admin" <<'SH'
+#!/usr/bin/env bash
+exec sleep 30
+SH
+chmod +x "$WORK/stalled-admin"
+export CALLER_CASE=stalled-ready CALLER_STATE="$WORK/stalled-ready.applied"
+start_ts=$(date +%s)
+if BUSBAR_ITEST_READY_TIMEOUT=2 bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/stalled-admin" >"$WORK/stalled-ready.log" 2>&1; then
+  echo 'stalled readiness probe unexpectedly passed' >&2; exit 1
+fi
+elapsed=$(( $(date +%s) - start_ts ))
+[ "$elapsed" -le 6 ] || { echo "stalled readiness probe overran 2s deadline (${elapsed}s)" >&2; cat "$WORK/stalled-ready.log"; exit 1; }
+grep -q 'exceeded the 2s readiness deadline' "$WORK/stalled-ready.log" || { cat "$WORK/stalled-ready.log"; exit 1; }
+if [ -f "$CALLER_STATE.pid" ]; then
+  pid=$(cat "$CALLER_STATE.pid")
+  if kill -0 "$pid" 2>/dev/null; then echo "stalled readiness leaked gateway: $pid" >&2; exit 1; fi
+  rm "$CALLER_STATE.pid"
+fi
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'stalled readiness leaked temporary credentials' >&2; exit 1; }

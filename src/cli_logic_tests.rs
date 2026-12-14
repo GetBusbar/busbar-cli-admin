@@ -1750,11 +1750,11 @@ fn inherited_non_regular_sink_times_out_when_pipe_buffer_is_full() {
     let block = [b'a'; 4096];
     while filler.write(&block).is_ok_and(|n| n > 0) {}
     while filler.write(b"b").is_ok_and(|n| n > 0) {}
-    let mut blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
     let start = std::time::Instant::now();
     let err = write_inherited_with_deadline(
-        &mut blocking_writer,
-        b"{\"token\":\"canary\"}\n",
+        &blocking_writer,
+        Zeroizing::new(b"{\"token\":\"canary\"}\n".to_vec()),
         std::time::Duration::from_millis(80),
     )
     .expect_err("full pipe with stalled reader must time out instead of blocking forever");
@@ -1765,5 +1765,80 @@ fn inherited_non_regular_sink_times_out_when_pipe_buffer_is_full() {
     assert!(
         start.elapsed() < std::time::Duration::from_secs(2),
         "timeout must return promptly"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bounded_writer_enforces_deadline_even_when_kernel_write_blocks() {
+    use nix::fcntl::OFlag;
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let fifo = tmp("raced-write.fifo");
+    nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let mut filler = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OFlag::O_NONBLOCK.bits())
+        .open(&fifo)
+        .unwrap();
+    let block = [b'a'; 4096];
+    while filler.write(&block).is_ok_and(|n| n > 0) {}
+    while filler.write(b"b").is_ok_and(|n| n > 0) {}
+    let mut blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_millis(80);
+    // Enter a blocking kernel write(2) directly on the full pipe to model a concurrent writer
+    // consuming pipe capacity between poll(POLLOUT) and write(2).
+    let err = run_with_deadline(deadline, "credential to inherited descriptor", move || {
+        blocking_writer.write_all(b"x")?;
+        Ok(())
+    })
+    .expect_err("blocking write(2) must still respect the hard wall-clock deadline");
+    assert!(
+        err.to_string().contains("timed out writing credential"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "hard deadline must return promptly"
+    );
+    // Drain the FIFO so the helper thread unblocks and exits before the test returns.
+    let mut sink = [0u8; 4096];
+    while filler.read(&mut sink).is_ok_and(|n| n > 0) {}
+}
+
+#[cfg(unix)]
+#[test]
+fn stderr_diagnostic_write_times_out_on_stalled_pipe() {
+    use nix::fcntl::OFlag;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let fifo = tmp("stalled-stderr.fifo");
+    nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let mut filler = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OFlag::O_NONBLOCK.bits())
+        .open(&fifo)
+        .unwrap();
+    let block = [b'a'; 4096];
+    while filler.write(&block).is_ok_and(|n| n > 0) {}
+    while filler.write(b"b").is_ok_and(|n| n > 0) {}
+    let stalled_stderr = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let start = std::time::Instant::now();
+    let err = write_bytes_to_fd_bounded(
+        &stalled_stderr,
+        Zeroizing::new(b"error: credential sink timed out\n".to_vec()),
+        std::time::Duration::from_millis(80),
+        "stderr",
+    )
+    .expect_err("diagnostic write to a stalled /dev/fd/2 pipe must time out");
+    assert!(
+        err.to_string().contains("timed out writing stderr"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "stderr timeout must return promptly"
     );
 }

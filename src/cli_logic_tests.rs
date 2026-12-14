@@ -1304,6 +1304,22 @@ fn write_json_and_terminal_line_escape_c1_del_and_bidi_controls() {
     let human_str = String::from_utf8(human_out).unwrap();
     assert!(!human_str.contains('\u{202e}'));
     assert!(human_str.contains("\\u{202e}"), "{human_str}");
+
+    // SecretSink JSON output must apply the same DEL/C1/bidi escaping as --json stdout.
+    let sink_path = tmp("sink-sanitized.json");
+    let _ = std::fs::remove_file(&sink_path);
+    let mut sink = SecretSink::open(&sink_path).unwrap();
+    sink.write(&payload).unwrap();
+    let sink_str = std::fs::read_to_string(&sink_path).unwrap();
+    assert!(!sink_str.contains('\u{007f}'));
+    assert!(!sink_str.contains('\u{009d}'));
+    assert!(!sink_str.contains('\u{202e}'));
+    assert!(sink_str.contains("\\u202e"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&sink_str).unwrap(),
+        payload
+    );
+    let _ = std::fs::remove_file(&sink_path);
 }
 
 #[test]

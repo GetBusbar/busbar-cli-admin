@@ -861,10 +861,25 @@ impl<'a> TomlParser<'a> {
         }
     }
 
+    fn parse_dotted_key(&mut self) -> Result<Vec<String>, String> {
+        let mut parts = vec![self.parse_key()?];
+        loop {
+            self.skip_inline_ws();
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                parts.push(self.parse_key()?);
+            } else {
+                break;
+            }
+        }
+        Ok(parts)
+    }
+
     fn parse_document(&mut self) -> Result<std::collections::BTreeMap<String, TomlTable>, String> {
         let mut sections: std::collections::BTreeMap<String, TomlTable> =
             std::collections::BTreeMap::new();
         let mut current = String::new();
+        let mut aot_seq = 0usize;
         loop {
             self.skip_ws_and_comments();
             let Some(b) = self.peek() else {
@@ -872,10 +887,20 @@ impl<'a> TomlParser<'a> {
             };
             if b == b'[' {
                 self.pos += 1;
-                self.skip_inline_ws();
-                current = self.parse_key()?;
+                let is_aot = self.peek() == Some(b'[');
+                if is_aot {
+                    self.pos += 1;
+                }
+                let parts = self.parse_dotted_key()?;
                 self.skip_inline_ws();
                 self.expect(b']')?;
+                if is_aot {
+                    self.expect(b']')?;
+                    aot_seq += 1;
+                    current = format!("__aot_{aot_seq}_{}", parts.join("."));
+                } else {
+                    current = parts.join(".");
+                }
                 sections.entry(current.clone()).or_default();
                 self.skip_inline_ws();
                 if matches!(self.peek(), Some(b'#')) {
@@ -887,7 +912,8 @@ impl<'a> TomlParser<'a> {
                     ));
                 }
             } else {
-                let key = self.parse_key()?;
+                let parts = self.parse_dotted_key()?;
+                let key = parts.join(".");
                 self.skip_inline_ws();
                 self.expect(b'=')?;
                 let val = self.parse_value()?;
@@ -1088,58 +1114,41 @@ fn check_source_allowed(source: Option<&str>, policy: &DenyPolicy) -> bool {
     false
 }
 
-fn manifest_has_wildcard_dependency(raw: &str) -> bool {
-    let is_wildcard_val = |v: &str| {
-        let t = v.trim();
-        t == "\"*\"" || t == "'*'"
-    };
-    let mut in_dep_section = false;
-    let mut in_dotted_dep = false;
-    for raw_line in raw.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+fn manifest_has_wildcard_dependency(raw: &str) -> Result<bool, String> {
+    let sections = TomlParser::new(raw).parse_document()?;
+    let is_star = |v: &TomlVal| matches!(v, TomlVal::Str(s) if s.trim() == "*");
+    for (sec, table) in &sections {
+        let is_dotted_dep = sec.contains("dependencies.")
+            || sec.contains("dev-dependencies.")
+            || sec.contains("build-dependencies.");
+        let is_dep_section = is_dotted_dep
+            || sec == "dependencies"
+            || sec == "dev-dependencies"
+            || sec == "build-dependencies"
+            || sec.ends_with(".dependencies")
+            || sec.ends_with(".dev-dependencies")
+            || sec.ends_with(".build-dependencies");
+        if !is_dep_section {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let sec = line[1..line.len() - 1].trim();
-            in_dotted_dep = sec.contains("dependencies.")
-                || sec.contains("dev-dependencies.")
-                || sec.contains("build-dependencies.");
-            in_dep_section = in_dotted_dep
-                || sec == "dependencies"
-                || sec == "dev-dependencies"
-                || sec == "build-dependencies"
-                || sec.ends_with(".dependencies")
-                || sec.ends_with(".dev-dependencies")
-                || sec.ends_with(".build-dependencies");
-            continue;
-        }
-        if !in_dep_section {
-            continue;
-        }
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        let key = lhs.trim();
-        let val = rhs.trim();
-        if in_dotted_dep {
-            if key == "version" && is_wildcard_val(val) {
-                return true;
+        if is_dotted_dep {
+            if table.get("version").is_some_and(is_star) {
+                return Ok(true);
             }
-        } else if is_wildcard_val(val) {
-            return true;
-        } else if val.starts_with('{') && val.ends_with('}') {
-            let inner = &val[1..val.len() - 1];
-            for item in inner.split(',') {
-                if let Some((ik, iv)) = item.split_once('=') {
-                    if ik.trim() == "version" && is_wildcard_val(iv) {
-                        return true;
-                    }
+            continue;
+        }
+        for (key, val) in table {
+            if is_star(val) && (!key.contains('.') || key.ends_with(".version")) {
+                return Ok(true);
+            }
+            if let TomlVal::Table(inner) = val {
+                if inner.get("version").is_some_and(is_star) {
+                    return Ok(true);
                 }
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Enforces every section of `deny.toml` (`[licenses]`, `[bans]`, `[sources]`) directly during
@@ -1161,11 +1170,11 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
     assert!(policy.allowed_git.is_empty());
 
     // [bans].wildcards = "deny": refuse wildcard version requirements in Cargo.toml regardless of
-    // TOML whitespace around `=`.
+    // TOML whitespace, quoting, or table style.
     let cargo_toml =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
     assert!(
-        !manifest_has_wildcard_dependency(&cargo_toml),
+        !manifest_has_wildcard_dependency(&cargo_toml).expect("parse Cargo.toml"),
         "Cargo.toml contains a wildcard dependency version"
     );
 
@@ -1469,19 +1478,61 @@ allow-git=[]
     assert!(!version_matches_prefix("0.220.0", "0.22"));
     assert!(version_matches_prefix("2.0.119", "2"));
 
-    // Wildcard detection handles arbitrary TOML whitespace and table forms.
-    assert!(manifest_has_wildcard_dependency(
-        "[dependencies]\nfoo=\"*\"\n"
-    ));
+    // Wildcard detection parses full TOML: arbitrary whitespace, quoted keys, dotted keys, and
+    // target-scoped dependency tables are all handled without missing a wildcard.
+    assert!(manifest_has_wildcard_dependency("[dependencies]\nfoo=\"*\"\n").unwrap());
     assert!(manifest_has_wildcard_dependency(
         "[dev-dependencies]\nfoo={version=\"*\",features=[\"a\"]}\n"
-    ));
+    )
+    .unwrap());
+    assert!(
+        manifest_has_wildcard_dependency("[dependencies]\nfoo = { \"version\" = \"*\" }\n")
+            .unwrap()
+    );
     assert!(manifest_has_wildcard_dependency(
-        "[dependencies.foo]\nversion='*'\n"
-    ));
+        "[target.'cfg(unix)'.dependencies]\nbar = { 'version' = '*' }\n"
+    )
+    .unwrap());
+    assert!(manifest_has_wildcard_dependency("[dependencies]\nfoo.version = \"*\"\n").unwrap());
+    assert!(manifest_has_wildcard_dependency("[dependencies.foo]\n\"version\"='*'\n").unwrap());
     assert!(!manifest_has_wildcard_dependency(
         "[dependencies]\nfoo = \"1\"\nbar = { version = \"2.0\" }\n"
-    ));
+    )
+    .unwrap());
+}
+
+#[test]
+fn plane_grant_fields_rejects_oversized_cursor() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0; 4096];
+        let _ = stream.read(&mut buf);
+        let huge_cursor = "c".repeat(4097);
+        let body = format!(
+            r#"{{"items":[{{"kind":"llm","category":"plane","grant_field":"allowed_models"}}],"next_cursor":"{huge_cursor}"}}"#
+        );
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let err = client
+        .plane_grant_fields()
+        .expect_err("oversized pagination cursor must be rejected");
+    assert!(
+        err.to_string().contains("4096 bytes"),
+        "unexpected error: {err}"
+    );
+    worker.join().unwrap();
 }
 
 #[test]

@@ -1380,14 +1380,16 @@ impl<'a> SecretSink<'a> {
         let staging = self.staging.take();
         let result = (|| -> Result<()> {
             {
-                // Buffered (and wiped) like stdout JSON, so the view is not one write per token.
-                let mut buffered = ZeroizingBufWriter::new(&mut self.file);
-                serde_json::to_writer_pretty(&mut buffered, view)
+                // Buffered (and wiped) like stdout JSON, with consistent DEL/C1/bidi escaping
+                // even when writing directly to an inherited terminal descriptor (/dev/fd/1).
+                let mut sanitized =
+                    JsonSanitizingWriter::new(ZeroizingBufWriter::new(&mut self.file));
+                serde_json::to_writer_pretty(&mut sanitized, view)
                     .context("writing credential JSON")?;
-                buffered
+                sanitized
                     .write_all(b"\n")
                     .context("writing credential newline")?;
-                buffered.flush().context("flushing credential output")?;
+                sanitized.flush().context("flushing credential output")?;
             }
             if let Some(staging) = &staging {
                 self.file.sync_all().context("syncing credential output")?;

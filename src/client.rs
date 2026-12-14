@@ -845,8 +845,8 @@ impl Client {
 
     fn key_path(id: &str, suffix: &str) -> Result<String> {
         anyhow::ensure!(
-            !id.is_empty() && !matches!(id, "." | ".."),
-            "key id must be a nonempty identifier, not a dot path segment"
+            !id.is_empty() && !matches!(id, "." | "..") && !id.chars().any(char::is_control),
+            "key id must be a nonempty identifier without control characters or dot path segments"
         );
         let mut url = reqwest::Url::parse("http://localhost/keys/")?;
         url.path_segments_mut()

@@ -1625,3 +1625,49 @@ fn secret_sink_refuses_publish_if_staging_entry_was_replaced() {
         "decoy file must never be published to the destination path"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn secret_sink_reports_error_when_parent_directory_moved_before_publish() {
+    let base = tmp("moved-parent-base");
+    let orig_dir = base.join("orig");
+    let moved_dir = base.join("moved");
+    std::fs::create_dir_all(&orig_dir).unwrap();
+    let orig_path = orig_dir.join("cred.json");
+    let mut sink = SecretSink::open(&orig_path).unwrap();
+    // Move the parent directory during the gateway call; publication still lands in moved_dir,
+    // so write() must fail rather than falsely reporting success at orig_path.
+    std::fs::rename(&orig_dir, &moved_dir).unwrap();
+    let err = sink
+        .write(&created())
+        .expect_err("moving parent directory must fail instead of reporting stale orig_path");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("now resolves elsewhere"),
+        "unexpected error: {rendered}"
+    );
+    assert!(
+        moved_dir.join("cred.json").exists(),
+        "credential must still have been published safely in the original directory handle"
+    );
+}
+
+#[test]
+fn raw_json_fallback_normalizes_carriage_return_whitespace() {
+    // Deeply nested JSON (> 64 levels) triggers the fallback path; raw CR whitespace must never
+    // reach the terminal.
+    let mut deep = String::new();
+    for _ in 0..70 {
+        deep.push_str("{\r\"a\":");
+    }
+    deep.push('1');
+    for _ in 0..70 {
+        deep.push('}');
+    }
+    let mut out = Vec::new();
+    write_pretty_raw_json(&deep, &mut out).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(!rendered.contains('\r'), "raw CR leaked: {rendered:?}");
+    let decoded: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    assert!(decoded.is_object());
+}

@@ -139,3 +139,14 @@ grep -qx pushed "$WORK/calls"
 git -C "$WORK/client" show HEAD:Cargo.toml | grep -x 'version = "0.2.4"' >/dev/null
 git -C "$WORK/client" -c gpg.program=false -c gpg.x509.program=false -c "gpg.ssh.allowedSignersFile=$WORK/client/release/allowed_signers" \
   verify-tag refs/tags/v0.2.4 >/dev/null 2>&1
+
+# 6. Retrying --new-release on an already-committed release HEAD (e.g. after a failed push)
+# republishes v0.2.4 and never skips ahead to v0.2.5.
+: > "$WORK/calls"
+(cd "$WORK/client" && bash scripts/release-upstream.sh --new-release v1.6.0 "$WORK/core")
+grep -qx qualified "$WORK/calls"
+grep -qx pushed "$WORK/calls"
+git -C "$WORK/client" show HEAD:Cargo.toml | grep -x 'version = "0.2.4"' >/dev/null
+if git -C "$WORK/client" rev-parse -q --verify refs/tags/v0.2.5 >/dev/null; then
+  echo 'retrying --new-release skipped ahead to v0.2.5 instead of republishing v0.2.4' >&2; exit 1
+fi

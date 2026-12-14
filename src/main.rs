@@ -47,7 +47,7 @@ fn write_terminal_line(out: &mut dyn Write, args: std::fmt::Arguments<'_>) -> st
     }
     impl std::fmt::Write for Escaper<'_> {
         fn write_str(&mut self, mut s: &str) -> std::fmt::Result {
-            while let Some((i, c)) = s.char_indices().find(|(_, c)| is_unsafe_terminal_char(c)) {
+            while let Some((i, c)) = s.char_indices().find(|(_, c)| is_unsafe_terminal_char(*c)) {
                 self.put(&s.as_bytes()[..i])?;
                 for e in c.escape_default() {
                     // `escape_default` of a control or bidi character yields ASCII only.

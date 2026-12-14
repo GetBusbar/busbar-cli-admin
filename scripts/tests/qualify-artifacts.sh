@@ -10,6 +10,9 @@ trap 'rm -rf "$WORK"' EXIT
 export ARTIFACT_WORK="$WORK"
 mkdir -p "$WORK/bin" "$WORK/client/scripts" "$WORK/client/release" "$WORK/core/crates/busbar-core-admin/src/v1/json"
 cp "$ROOT/scripts/qualify-release.sh" "$WORK/client/scripts/"
+cp "$ROOT/rust-toolchain.toml" "$WORK/client/rust-toolchain.toml"
+export EXPECTED_TOOLCHAIN
+EXPECTED_TOOLCHAIN=$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"[^"]+"/ { print $2; exit }' "$ROOT/rust-toolchain.toml")
 printf '1.6.0\n' > "$WORK/client/.busbar-core"
 printf '{"info":{"version":"1.6.0"}}\n' > "$WORK/client/openapi.json"
 cp "$WORK/client/openapi.json" "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json"
@@ -34,7 +37,7 @@ set -euo pipefail
 printf '%s: %s\n' "$PWD" "$*" >> "$ARTIFACT_WORK/calls"
 # Inherited compiler/toolchain overrides must be stripped and CARGO_TARGET_DIR isolated outside checkouts.
 [ -z "${RUSTC:-}" ] || { echo "inherited RUSTC leaked into cargo: $RUSTC" >&2; exit 9; }
-[ -z "${RUSTUP_TOOLCHAIN:-}" ] || { echo "inherited RUSTUP_TOOLCHAIN leaked into cargo" >&2; exit 9; }
+[ "${RUSTUP_TOOLCHAIN:-}" = "$EXPECTED_TOOLCHAIN" ] || { echo "RUSTUP_TOOLCHAIN mismatch: got '${RUSTUP_TOOLCHAIN:-}', want '$EXPECTED_TOOLCHAIN'" >&2; exit 9; }
 [ -n "${CARGO_TARGET_DIR:-}" ] || { echo "missing isolated CARGO_TARGET_DIR" >&2; exit 9; }
 [ -n "${CARGO_HOME:-}" ] && [ ! -e "$CARGO_HOME/registry/cache" ] && [ ! -e "$CARGO_HOME/git/db" ] \
   || { echo "CARGO_HOME reused unverified host cache: $CARGO_HOME" >&2; exit 9; }

@@ -102,6 +102,7 @@ const MAX_PLUGIN_TARBALL_BYTES: u64 = 128 * 1024 * 1024;
 ///
 /// In Busbar 1.6.0, `["*"]` grants every item of a plane, while `[]` or absent grants none.
 /// Omitting all grant flags produces an empty map (least privilege, no plane access).
+#[cfg(test)]
 fn resolve_plane_grants(
     allow_all: bool,
     no_pools: bool,
@@ -930,6 +931,7 @@ impl std::fmt::Display for GrantsSummary<'_> {
     }
 }
 
+#[cfg(test)]
 fn grants_summary(grants: &PlaneGrants) -> GrantsSummary<'_> {
     GrantsSummary(grants, None)
 }
@@ -960,6 +962,7 @@ fn resolve_issued_kinds(issue: &[String], issue_aws_credential: bool) -> Result<
     Ok(kinds)
 }
 
+#[cfg(test)]
 fn build_create_key_req<'a>(
     a: &'a KeyCreateArgs,
     declared_grant_fields: &[String],

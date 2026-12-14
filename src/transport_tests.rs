@@ -2018,6 +2018,8 @@ fn config_etag_rejects_wildcard_and_429_surfaces_retry_after() {
     let worker = std::thread::spawn(move || {
         let responses = [
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"bogus\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
             "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         ];
         for reply in responses {
@@ -2041,6 +2043,16 @@ fn config_etag_rejects_wildcard_and_429_surfaces_retry_after() {
         .config_etag()
         .expect_err("wildcard ETag `*` must be refused");
     assert!(err.to_string().contains("wildcard"), "{err}");
+
+    let err = client
+        .config_etag()
+        .expect_err("non-deployment quoted ETag must be refused");
+    assert!(err.to_string().contains("malformed"), "{err}");
+
+    let err = client
+        .config()
+        .expect_err("non-object JSON array for GET /config must be refused");
+    assert!(err.to_string().contains("JSON object"), "{err}");
 
     let err = client.info().expect_err("429 must fail");
     assert!(err.to_string().contains("wait 12s"), "{err}");

@@ -255,8 +255,43 @@ fn schema_accepts(
         None => true,
         Some("null") => value.is_null(),
         Some("boolean") => value.is_boolean(),
-        Some("string") => value.is_string(),
-        Some("integer") => value.is_i64() || value.is_u64(),
+        Some("string") => value.as_str().is_some_and(|s| {
+            let char_len = s.chars().count() as u64;
+            let min_ok = schema
+                .get("minLength")
+                .and_then(Value::as_u64)
+                .is_none_or(|min| char_len >= min);
+            let max_ok = schema
+                .get("maxLength")
+                .and_then(Value::as_u64)
+                .is_none_or(|max| char_len <= max);
+            min_ok && max_ok
+        }),
+        Some("integer") => {
+            if let Some(v) = value.as_i64() {
+                let min_ok = schema
+                    .get("minimum")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|min| v >= min);
+                let max_ok = schema
+                    .get("maximum")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|max| v <= max);
+                min_ok && max_ok
+            } else if let Some(v) = value.as_u64() {
+                let min_ok = schema
+                    .get("minimum")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|min| v >= min);
+                let max_ok = schema
+                    .get("maximum")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|max| v <= max);
+                min_ok && max_ok
+            } else {
+                false
+            }
+        }
         Some("number") => value.is_number(),
         Some("array") => value.as_array().is_some_and(|values| {
             values.iter().all(|v| {

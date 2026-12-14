@@ -2009,3 +2009,41 @@ fn read_bounded_enforces_end_to_end_deadline_across_slow_chunks() {
         .expect_err("slow chunked body exceeding end-to-end deadline must time out");
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
 }
+
+#[test]
+fn config_etag_rejects_wildcard_and_429_surfaces_retry_after() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let responses = [
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ];
+        for reply in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0; 4096];
+            let _ = stream.read(&mut buf);
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    let client = Client::new(
+        &format!("http://localhost:{}", address.port()),
+        "token",
+        Tls::default(),
+    )
+    .unwrap();
+    let err = client
+        .config_etag()
+        .expect_err("wildcard ETag `*` must be refused");
+    assert!(err.to_string().contains("wildcard"), "{err}");
+
+    let err = client.info().expect_err("429 must fail");
+    assert!(err.to_string().contains("wait 12s"), "{err}");
+
+    worker.join().unwrap();
+}

@@ -976,7 +976,7 @@ fn cmd_keys_create(
         let _ = write_stderr_bytes_bounded(Zeroizing::new(warning_buf));
     }
     let created = c.create_key(&req)?;
-    render_created(&created, json, sink.as_mut(), &mut std::io::stdout().lock())
+    with_bounded_stdout(|out| render_created(&created, json, sink.as_mut(), out))
 }
 
 /// Context for a failure to deliver a credential the gateway has already minted or rotated:
@@ -1979,6 +1979,37 @@ impl Write for DeadlineWriter<'_> {
     }
 }
 
+/// Run `f` against `stdout`, bounding non-regular Unix descriptors (pipes, FIFOs, sockets,
+/// terminals) with [`DeadlineWriter`] so a stalled reader never hangs credential delivery after a
+/// committed `keys create` or `keys rotate`.
+fn with_bounded_stdout<R>(f: impl FnOnce(&mut dyn Write) -> Result<R>) -> Result<R> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        let stdout = std::io::stdout();
+        let owned = stdout
+            .as_fd()
+            .try_clone_to_owned()
+            .context("duplicating stdout descriptor")?;
+        let mut file = std::fs::File::from(owned);
+        if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            let mut lock = stdout.lock();
+            return f(&mut lock);
+        }
+        let mut bounded = DeadlineWriter::new(
+            &mut file,
+            std::time::Instant::now() + INHERITED_SINK_WRITE_TIMEOUT,
+            "stdout",
+        );
+        f(&mut bounded)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut lock = std::io::stdout().lock();
+        f(&mut lock)
+    }
+}
+
 /// Write pre-formatted diagnostic bytes to `stderr`, bounding non-regular Unix descriptors (such as
 /// a stalled `/dev/fd/2` pipe shared with `--output-secret-to`) so diagnostics never hang `exit(1)`.
 fn write_stderr_bytes_bounded(data: Zeroizing<Vec<u8>>) -> Result<()> {
@@ -2227,7 +2258,7 @@ fn cmd_keys_get(c: &Client, id: &str, json: bool) -> Result<()> {
 fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -> Result<()> {
     let mut sink = secret_to.map(SecretSink::open).transpose()?;
     let rotated = c.rotate_key(id)?;
-    render_rotated(&rotated, json, sink.as_mut(), &mut std::io::stdout().lock())
+    with_bounded_stdout(|out| render_rotated(&rotated, json, sink.as_mut(), out))
 }
 
 /// Deliver a rotated key's view; a delivery failure says the rotation is already committed.

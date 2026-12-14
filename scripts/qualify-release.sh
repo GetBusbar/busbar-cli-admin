@@ -138,15 +138,20 @@ for tree in "$ROOT" "$CORE"; do
     anc=$parent
   done
 done
-for v in $(env | awk -F= '/^CARGO_(PATHS|PATCH_|SOURCE_|REGISTRIES_)/ {print $1}'); do
-  unset "$v"
+for v in $(env | awk -F= '/^(CARGO_|RUSTC_|RUSTFLAGS)/ {print $1}'); do
+  [ "$v" = CARGO_HOME ] || unset "$v"
 done
 orig_cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 isolated_cargo_home=$(mktemp -d)
 trap 'rm -rf "$isolated_cargo_home"' EXIT
-for sub in registry git bin; do
-  [ -e "$orig_cargo_home/$sub" ] && ln -s "$orig_cargo_home/$sub" "$isolated_cargo_home/$sub"
+# Share only the read-only index/cache archives and git object db, never mutable unpacked
+# `registry/src` or `git/checkouts` trees, so Cargo always unpacks checksum-verified sources.
+mkdir -p "$isolated_cargo_home/registry" "$isolated_cargo_home/git"
+for sub in index cache; do
+  [ -d "$orig_cargo_home/registry/$sub" ] && ln -s "$orig_cargo_home/registry/$sub" "$isolated_cargo_home/registry/$sub"
 done
+[ -d "$orig_cargo_home/git/db" ] && ln -s "$orig_cargo_home/git/db" "$isolated_cargo_home/git/db"
+[ -e "$orig_cargo_home/bin" ] && ln -s "$orig_cargo_home/bin" "$isolated_cargo_home/bin"
 export CARGO_HOME="$isolated_cargo_home"
 
 # These tests read the refreshed JSON; compiling the hand-written client does not.

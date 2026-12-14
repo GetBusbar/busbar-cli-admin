@@ -17,8 +17,9 @@ printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k1.pub")" > "$WORK/c
 
 cat > "$WORK/client/scripts/qualify-release.sh" <<'SH'
 #!/usr/bin/env bash
-grep -qx 'version = "0.2.4"' Cargo.toml || {
-  echo "qualify-release.sh ran before Cargo.toml was bumped to 0.2.4" >&2
+expected_ver=${STAGED_EXPECT_VER:-0.2.4}
+grep -qx "version = \"$expected_ver\"" Cargo.toml || {
+  echo "qualify-release.sh ran before Cargo.toml was bumped to $expected_ver" >&2
   exit 19
 }
 printf 'qualified\n' >> "$STAGED_WORK/calls"
@@ -58,6 +59,12 @@ while [ "$i" -lt "${#args[@]}" ]; do
   esac
 done
 if [ "$sub" = push ]; then printf 'pushed\n' >> "$STAGED_WORK/calls"; exit 0; fi
+if [ "$sub" = ls-remote ]; then
+  if [ -n "${STAGED_REMOTE_TAG_OID:-}" ]; then
+    printf '%s\trefs/tags/%s\n' "$STAGED_REMOTE_TAG_OID" "${STAGED_REMOTE_TAG_NAME:-v0.2.4}"
+  fi
+  exit 0
+fi
 exec "$REAL_GIT" "${args[@]}"
 SH
 chmod +x "$WORK/bin/"*
@@ -97,11 +104,21 @@ grep -q 'untracked inputs outside /target/' "$WORK/untracked.log"
 [ ! -e "$WORK/calls" ]
 rm -f "$WORK/client/unrelated"
 
-# 3. Pre-commit failure (during cargo build after Cargo.toml/openapi.json/.busbar-core changed)
-# rolls back all mutated files so the checkout stays clean and immediately retryable (M3).
+# 3. Pre-commit failure (during cargo lockfile sync AND during qualification after Cargo.toml/
+# openapi.json/.busbar-core changed) rolls back all mutated files cleanly and stays retryable.
 if (cd "$WORK/client" && STAGED_FAIL_CARGO=1 bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/rollback.log" 2>&1; then
   echo 'release succeeded despite cargo failure' >&2; exit 1
 fi
+git -C "$WORK/client" diff --quiet
+git -C "$WORK/client" diff --cached --quiet
+[ "$(cat "$WORK/client/.busbar-core")" = 1.5.0 ]
+grep -qx 'version = "0.2.3"' "$WORK/client/Cargo.toml"
+
+: > "$WORK/calls"
+if (cd "$WORK/client" && STAGED_FAIL_QUALIFY=1 bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/rollback-qualify.log" 2>&1; then
+  echo 'release succeeded despite qualification failure' >&2; exit 1
+fi
+grep -qx qualified "$WORK/calls"
 git -C "$WORK/client" diff --quiet
 git -C "$WORK/client" diff --cached --quiet
 [ "$(cat "$WORK/client/.busbar-core")" = 1.5.0 ]
@@ -140,13 +157,24 @@ git -C "$WORK/client" show HEAD:Cargo.toml | grep -x 'version = "0.2.4"' >/dev/n
 git -C "$WORK/client" -c gpg.program=false -c gpg.x509.program=false -c "gpg.ssh.allowedSignersFile=$WORK/client/release/allowed_signers" \
   verify-tag refs/tags/v0.2.4 >/dev/null 2>&1
 
-# 6. Retrying --new-release on an already-committed release HEAD (e.g. after a failed push)
-# republishes v0.2.4 and never skips ahead to v0.2.5.
+# 6a. Retrying --new-release on an already-committed release HEAD whose tag is NOT yet on origin
+# (e.g. after a failed push) republishes v0.2.4 and never skips ahead to v0.2.5.
 : > "$WORK/calls"
-(cd "$WORK/client" && bash scripts/release-upstream.sh --new-release v1.6.0 "$WORK/core")
+(cd "$WORK/client" && STAGED_REMOTE_TAG_OID="" bash scripts/release-upstream.sh --new-release v1.6.0 "$WORK/core")
 grep -qx qualified "$WORK/calls"
 grep -qx pushed "$WORK/calls"
 git -C "$WORK/client" show HEAD:Cargo.toml | grep -x 'version = "0.2.4"' >/dev/null
 if git -C "$WORK/client" rev-parse -q --verify refs/tags/v0.2.5 >/dev/null; then
   echo 'retrying --new-release skipped ahead to v0.2.5 instead of republishing v0.2.4' >&2; exit 1
 fi
+
+# 6b. Running --new-release on a release HEAD whose verified tag IS already published on origin
+# cuts the next patch release (v0.2.5) instead of silently exiting without cutting a release.
+v024_obj=$(git -C "$WORK/client" rev-parse refs/tags/v0.2.4)
+: > "$WORK/calls"
+(cd "$WORK/client" && STAGED_EXPECT_VER=0.2.5 STAGED_REMOTE_TAG_OID="$v024_obj" bash scripts/release-upstream.sh --new-release v1.6.0 "$WORK/core")
+grep -qx qualified "$WORK/calls"
+grep -qx pushed "$WORK/calls"
+git -C "$WORK/client" show HEAD:Cargo.toml | grep -x 'version = "0.2.5"' >/dev/null
+git -C "$WORK/client" -c gpg.program=false -c gpg.x509.program=false -c "gpg.ssh.allowedSignersFile=$WORK/client/release/allowed_signers" \
+  verify-tag refs/tags/v0.2.5 >/dev/null 2>&1

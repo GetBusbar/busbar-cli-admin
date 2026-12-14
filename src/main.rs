@@ -1459,6 +1459,7 @@ impl<'a> SecretSink<'a> {
     fn write<T: serde::Serialize>(&mut self, view: &T) -> Result<()> {
         let temporary = self.temporary.take();
         let staging = self.staging.take();
+        let mut published = false;
         let result = (|| -> Result<()> {
             {
                 // Buffered (and wiped) like stdout JSON, with consistent DEL/C1/bidi escaping
@@ -1508,6 +1509,7 @@ impl<'a> SecretSink<'a> {
                             && (published_stat.st_dev, published_stat.st_ino) == written_id,
                         "published credential path no longer matches the written credential inode"
                     );
+                    published = true;
                     let path_matches = std::fs::symlink_metadata(self.path).ok().is_some_and(|m| {
                         m.file_type().is_file()
                             && m.dev() == written_meta.dev()
@@ -1548,17 +1550,21 @@ impl<'a> SecretSink<'a> {
                     }
                 }
                 #[cfg(not(unix))]
-                std::fs::rename(
-                    directory.path.join(staging.as_path()),
-                    directory
-                        .path
-                        .join(self.target.as_ref().expect("output entry").as_path()),
-                )
-                .context("publishing --output-secret-to")?;
+                {
+                    std::fs::rename(
+                        directory.path.join(staging.as_path()),
+                        directory
+                            .path
+                            .join(self.target.as_ref().expect("output entry").as_path()),
+                    )
+                    .context("publishing --output-secret-to")?;
+                    published = true;
+                }
             }
             Ok(())
         })();
         match temporary {
+            Some(_) if published => result,
             Some(path) => result.with_context(|| {
                 #[cfg(unix)]
                 {

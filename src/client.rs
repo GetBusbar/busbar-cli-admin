@@ -408,8 +408,21 @@ impl Client {
 
         if parsed.scheme() == "http" {
             // Cleartext http:// is permitted only for loopback endpoints; disable inherited proxy
-            // settings so admin credentials can never be forwarded off-host over cleartext HTTP.
+            // settings and pin `localhost` directly to loopback addresses (127.0.0.1 / ::1) so a
+            // poisoned hosts file or DNS resolver can never route cleartext credentials off-host.
             builder = builder.no_proxy();
+            if let Some(host) = parsed.host_str() {
+                if host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+                    let port = parsed.port_or_known_default().unwrap_or(80);
+                    builder = builder.resolve_to_addrs(
+                        host,
+                        &[
+                            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+                            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+                        ],
+                    );
+                }
+            }
         }
         if skip_built_in_roots(parsed.scheme()) {
             builder = builder.tls_built_in_root_certs(false);
@@ -554,17 +567,17 @@ impl Client {
         if status.is_success() {
             return Ok(resp);
         }
+        let retry_after_secs: Option<u64> = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&secs| (1..=3600).contains(&secs));
         let committed_conflict_op =
             (method == Method::POST && rel.ends_with("/rotate")) || method == Method::DELETE;
         if status == StatusCode::CONFLICT
             && (committed_conflict_op || self.idempotency_key.is_some() || self.if_match.is_some())
         {
-            let retry_after_secs: Option<u64> = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .filter(|&secs| (1..=3600).contains(&secs));
             if let Some(body) = Self::read_small_conflict_body(resp, deadline) {
                 if self.if_match.is_some() {
                     if let Some(message) = Self::stale_if_match_conflict(&body) {
@@ -595,6 +608,14 @@ impl Client {
             StatusCode::PRECONDITION_REQUIRED => format!(
                 "gateway requires an --if-match ETag for this operation ({status})"
             ),
+            StatusCode::TOO_MANY_REQUESTS => match retry_after_secs {
+                Some(secs) => format!(
+                    "gateway rate limited this request ({status}); wait {secs}s before retrying"
+                ),
+                None => format!(
+                    "gateway rate limited this request ({status}); wait briefly before retrying"
+                ),
+            },
             _ => format!("gateway returned {status}; response body withheld because it may contain credentials"),
         };
         Err(anyhow!(msg))
@@ -1039,8 +1060,11 @@ impl Client {
             .to_str()
             .map_err(|_| anyhow!("gateway returned a non-ASCII ETag header"))?;
         anyhow::ensure!(
-            is_valid_if_match(etag),
-            "gateway returned an invalid or oversized ETag header"
+            is_valid_if_match(etag)
+                && etag.len() >= 2
+                && etag.starts_with('"')
+                && etag.ends_with('"'),
+            "gateway returned an invalid, wildcard, or unquoted ETag header"
         );
         Ok(etag.to_owned())
     }

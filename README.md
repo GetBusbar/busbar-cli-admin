@@ -31,8 +31,9 @@ Prebuilt binaries and Homebrew updates are published through the internal releas
 GitHub is a public source mirror; it runs no release workflow.
 
 Run `bash scripts/release-upstream.sh [--new-release] <core-tag> <paired-core-checkout>` (requiring
-`gh`, `jq`, `ssh-keygen`, `curl`, and a Rust + C/CMake/Go toolchain for FIPS qualification; CI
-policy scripts also use `ruby`) from a dedicated, clean, exclusively owned `main` release
+`gh`, `jq`, `ssh-keygen`, `curl`, a Git SSH signing key authorized by `release/allowed_signers`,
+and a Rust + C/CMake/Go toolchain for FIPS qualification; CI policy scripts also use `ruby`) from a
+dedicated, clean, exclusively owned `main` release
 checkout. Both the index and working tree — including `openapi.json` and `.busbar-core` — must be
 completely clean and unstaged at invocation; untracked files must be absent outside the root
 `target/` build-output directory, which remains ignored. Throughout the run, keep its

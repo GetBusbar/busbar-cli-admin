@@ -190,7 +190,10 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
       && git -C "$ROOT" rev-parse -q --verify "refs/tags/$current" >/dev/null 2>&1 \
       && verify_release_tag "$current" "$candidate_commit" >/dev/null 2>&1; then
       local_tag_obj=$(git -C "$ROOT" rev-parse "refs/tags/$current")
-      remote_tag_line=$(git -C "$ROOT" ls-remote --tags origin "refs/tags/$current" 2>/dev/null || true)
+      if ! remote_tag_line=$(git -C "$ROOT" ls-remote --tags origin "refs/tags/$current"); then
+        echo "failed to verify whether release tag $current is published on origin" >&2
+        exit 1
+      fi
       remote_tag_obj=$(printf '%s\n' "$remote_tag_line" | awk -v ref="refs/tags/$current" '$2 == ref { print $1; exit }')
       if [ -n "$remote_tag_obj" ] && [ "$remote_tag_obj" = "$local_tag_obj" ]; then
         already_published=1

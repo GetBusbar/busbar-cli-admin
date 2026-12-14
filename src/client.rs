@@ -456,9 +456,10 @@ impl Client {
         })
     }
 
-    /// Attach a caller-supplied `Idempotency-Key` header to mutating requests so uncertain
-    /// mutations (including `keys create` and `keys rotate`) can be safely replayed with identical
-    /// request bytes to recover the original response within the gateway's replay window.
+    /// Attach a caller-supplied `Idempotency-Key` header to mutating requests (and `plugins
+    /// inspect`) so uncertain mutations (including `keys create` and `keys rotate`) can be safely
+    /// replayed with identical request bytes to recover the original response within the gateway's
+    /// replay window.
     pub fn with_idempotency_key(mut self, key: &str) -> Result<Self> {
         anyhow::ensure!(
             is_valid_idempotency_key(key),
@@ -468,6 +469,11 @@ impl Client {
             .context("--idempotency-key contains characters invalid for an HTTP header")?;
         self.idempotency_key = Some(value);
         Ok(self)
+    }
+
+    /// Whether the caller configured an `Idempotency-Key` header for replayable requests.
+    pub fn has_idempotency_key(&self) -> bool {
+        self.idempotency_key.is_some()
     }
 
     /// Attach a caller-supplied `If-Match` ETag header to mutating requests that support
@@ -605,14 +611,15 @@ impl Client {
             .filter(|&secs| (1..=3600).contains(&secs));
         let committed_conflict_op =
             (method == Method::POST && rel.ends_with("/rotate")) || method == Method::DELETE;
-        if status == StatusCode::CONFLICT
-            && (committed_conflict_op || self.idempotency_key.is_some() || self.if_match.is_some())
-        {
+        if status == StatusCode::CONFLICT {
             if let Some(body) = Self::read_small_conflict_body(resp, deadline) {
                 if self.if_match.is_some() {
                     if let Some(message) = Self::stale_if_match_conflict(&body) {
                         return Err(anyhow!(message));
                     }
+                }
+                if let Some(message) = Self::action_in_flight_conflict(&body) {
+                    return Err(anyhow!(message));
                 }
                 if committed_conflict_op {
                     if let Some(message) = Self::committed_mutation(&body, method, rel) {
@@ -735,6 +742,30 @@ impl Client {
         }
     }
 
+    /// Classify Busbar 1.6.0's non-retryable concurrent action conflict (`error.reason =
+    /// "action_in_flight"` / `retryable: false`) without echoing server-supplied text so recovery
+    /// automation never retries a conflict the gateway marked non-retryable.
+    fn action_in_flight_conflict(body: &[u8]) -> Option<&'static str> {
+        #[derive(Deserialize)]
+        struct ErrorBody {
+            code: Secret,
+            #[serde(default)]
+            reason: Option<Secret>,
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            error: ErrorBody,
+        }
+        let value: Envelope = serde_json::from_slice(body).ok()?;
+        let code = value.error.code.expose();
+        let reason = value.error.reason.as_ref().map(Secret::expose);
+        if reason == Some("action_in_flight") || code == "action_in_flight" {
+            Some("another action on this resource is already in flight (409 Conflict, not retryable); inspect current gateway state before issuing a new request")
+        } else {
+            None
+        }
+    }
+
     /// Classify fixed Busbar 1.6.0 `Idempotency-Key` 409 conflict codes from a bounded zeroized
     /// error body without ever echoing server-supplied text.
     fn idempotency_conflict(body: &[u8], retry_after_secs: Option<u64>) -> Option<String> {
@@ -751,7 +782,7 @@ impl Client {
         let value: Envelope = serde_json::from_slice(body).ok()?;
         let code = value.error.code.expose();
         let reason = value.error.reason.as_ref().map(Secret::expose);
-        if reason == Some("idempotency_in_flight") || code == "action_in_flight" {
+        if reason == Some("idempotency_in_flight") {
             let wait = match retry_after_secs {
                 Some(secs) => format!("wait {secs}s"),
                 None => "wait briefly".to_string(),
@@ -963,9 +994,20 @@ impl Client {
     /// `POST /api/v1/admin/plugins/inspect` — STATELESS preview of a candidate plugin tarball
     /// (bytes ride as base64). The engine verifies the signature and parses the manifest WITHOUT
     /// installing anything, returning the manifest's settings schema plus name/version/kind/trust.
-    /// An untrusted/rejected candidate is reported (via `trust`), never refused.
+    /// An untrusted/rejected candidate is reported (via `trust`), never refused. Supports optional
+    /// `Idempotency-Key` per OpenAPI without classifying transport failures as uncertain mutations.
     pub fn inspect_plugin(&self, body: Vec<u8>) -> Result<InspectView> {
-        self.send_json_body(Method::POST, "/plugins/inspect", body, false)
+        let mut req = self
+            .http
+            .request(Method::POST, self.url("/plugins/inspect"))
+            .timeout(LARGE_UPLOAD_TIMEOUT)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(body);
+        if let Some(key) = &self.idempotency_key {
+            req = req.header(IDEMPOTENCY_KEY, key.clone());
+        }
+        let (resp, deadline) = self.execute(req, false, "/plugins/inspect")?;
+        Self::decode(resp, deadline)
     }
 
     /// `POST /api/v1/admin/plugins/reload` — re-scan the plugins directory and return the
@@ -982,18 +1024,6 @@ impl Client {
     /// `GET /api/v1/admin/kinds?category=plane` — discover every declared plane's `grant_field`
     /// (`allowed_<root term>`), paginating across all pages.
     pub fn plane_grant_fields(&self) -> Result<Vec<String>> {
-        Ok(self.plane_grant_fields_inner(false)?.unwrap_or_default())
-    }
-
-    /// Like [`Self::plane_grant_fields`], but returns `Ok(None)` if the first page returns HTTP
-    /// 403 Forbidden (proving the 1.6.0 `/kinds` route exists while permitting `post_keys`-only
-    /// admin credentials to mint when no explicit plane-grant flags are given). HTTP 404 on
-    /// pre-1.6.0 gateways still fails closed.
-    pub fn plane_grant_fields_if_allowed(&self) -> Result<Option<Vec<String>>> {
-        self.plane_grant_fields_inner(true)
-    }
-
-    fn plane_grant_fields_inner(&self, allow_forbidden: bool) -> Result<Option<Vec<String>>> {
         const MAX_PLANE_GRANT_FIELDS: usize = 4096;
         const MAX_CURSOR_BYTES: usize = 4096;
         let deadline = std::time::Instant::now() + MAX_GRANT_DISCOVERY_BUDGET;
@@ -1021,11 +1051,7 @@ impl Client {
             if let Some(ref c) = cursor {
                 req = req.query(&[("cursor", c.as_str())]);
             }
-            let (resp, method, page_deadline) = self.execute_raw(req, false)?;
-            if allow_forbidden && pages == 1 && resp.status() == StatusCode::FORBIDDEN {
-                return Ok(None);
-            }
-            let resp = self.check_status(resp, &method, "/kinds", page_deadline)?;
+            let (resp, page_deadline) = self.execute(req, false, "/kinds")?;
             let page: KindsPage = Self::decode(resp, page_deadline)?;
             for item in page.items {
                 if let Some(field) = item.grant_field {
@@ -1057,7 +1083,7 @@ impl Client {
                 _ => break,
             }
         }
-        Ok(Some(seen_fields.into_iter().collect()))
+        Ok(seen_fields.into_iter().collect())
     }
 
     /// `GET /api/v1/admin/config` — the effective running config as validated raw UTF-8 JSON.
@@ -1430,8 +1456,9 @@ pub struct CreateKeyReq<'a> {
     /// Mint-time labels echoed onto the key's metric series.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<&'a str, &'a str>,
-    /// 1.6.0 issued credential kinds to mint beside the token (e.g. `["sigv4"]`).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// 1.6.0 issued credential kinds to mint beside the token (e.g. `["sigv4"]`). Always
+    /// serialized (including `[]`) so pre-1.6.0 gateways (`deny_unknown_fields`, where omitted
+    /// `allowed_pools` meant all pools) always fail closed with HTTP 400 on `POST /keys`.
     pub issue: Vec<&'a str>,
 }
 

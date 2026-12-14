@@ -114,10 +114,11 @@ signed token (and any issued credential such as AWS SigV4) **once** — store it
 was supplied and re-sent with identical request bytes).
 
 In busbar 1.6.0, plane access is least-privilege by default: omitting grant flags grants **no**
-plane items (absent or `[]` = none). Every `keys create` command (even with no grant flags)
-first queries `GET /api/v1/admin/kinds?category=plane` and fails closed against pre-1.6.0
-gateways that lack `/kinds`, so omitting grant flags can never silently grant all pools. Pass
-`--grant FIELD=ITEM` (repeatable, e.g. `--grant allowed_models=gpt-4` or
+plane items (absent or `[]` = none). Every `keys create` request always serializes the 1.6.0
+`"issue"` field (including `"issue": []`), so pre-1.6.0 gateways (`deny_unknown_fields`, where
+omitted `allowed_pools` meant all pools) fail closed with HTTP 400 directly and can never
+silently grant all pools — even for `post_keys`-only credentials or `--idempotency-key` replays.
+Pass `--grant FIELD=ITEM` (repeatable, e.g. `--grant allowed_models=gpt-4` or
 `--grant allowed_models=*`) for specific plane grants declared by
 `GET /api/v1/admin/kinds?category=plane`, `--allow-all` to grant `["*"]` on every declared plane
 grant field, or `--no-pools` to send explicit empty allow-lists (`[]`). `--allowed-pool <ITEM>`
@@ -172,17 +173,18 @@ writes a diagnostic (including any server note) to stderr.
 
 ### Safe mutation replay (`--idempotency-key`)
 
-For any mutating command (`keys create`, `keys rotate`, `keys revoke`, `keys delete`,
-`config apply`, `plugins install`, `plugins reload`), pass `--idempotency-key <KEY>`
-(`1..=128` characters from `[A-Za-z0-9._:-]`). If a transport interruption, truncated body, or
-`5xx` leaves a mutation's outcome uncertain — especially `keys create` or `keys rotate`, whose
-credentials are only shown once — re-running with the same `--idempotency-key` and **identical
-request bytes** replays the original settled response while it remains in the gateway's replay
-window (~10 minutes; secret replay is process-local). Keep the input file unchanged across
-`config apply` retries, and note that every `keys create` command queries
-`GET /kinds?category=plane` before minting (failing closed against pre-1.6.0 gateways without
-`/kinds`), so a concurrent plane-catalog change can alter the generated body and produce
-`409 idempotency_mismatch`.
+For any mutating command or `plugins inspect` (`keys create`, `keys rotate`, `keys revoke`,
+`keys delete`, `config apply`, `plugins install`, `plugins inspect`, `plugins reload`), pass
+`--idempotency-key <KEY>` (`1..=128` characters from `[A-Za-z0-9._:-]`). If a transport
+interruption, truncated body, or `5xx` leaves a mutation's outcome uncertain — especially
+`keys create` or `keys rotate`, whose credentials are only shown once — re-running with the same
+`--idempotency-key` and **identical request bytes** replays the original settled response while
+it remains in the gateway's replay window (~10 minutes; secret replay is process-local). Keep the
+input file unchanged across `config apply` retries; grantless `keys create` and explicit
+`--grant FIELD=ITEM` replays with `--idempotency-key` skip `GET /kinds` preflight so replay
+recovery is never blocked by transient discovery errors, while `--allow-all`, `--no-pools`, and
+`--allowed-pool` query `GET /kinds?category=plane` (a concurrent plane-catalog change can alter
+the generated body and produce `409 idempotency_mismatch`).
 
 ### JSON output
 

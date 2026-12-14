@@ -109,38 +109,55 @@ fn resolve_plane_grants(
     raw_grants: &[String],
     declared_fields: &[String],
 ) -> Result<BTreeMap<String, Vec<String>>> {
+    resolve_plane_grants_opt(
+        allow_all,
+        no_pools,
+        allowed_pools,
+        raw_grants,
+        Some(declared_fields),
+    )
+}
+
+fn resolve_plane_grants_opt(
+    allow_all: bool,
+    no_pools: bool,
+    allowed_pools: &[String],
+    raw_grants: &[String],
+    declared_fields: Option<&[String]>,
+) -> Result<BTreeMap<String, Vec<String>>> {
     let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let declared = declared_fields.unwrap_or(&[]);
     let format_declared = || {
-        if declared_fields.is_empty() {
+        if declared.is_empty() {
             "(none)".to_string()
         } else {
-            declared_fields.join(", ")
+            declared.join(", ")
         }
     };
 
     if allow_all {
         anyhow::ensure!(
-            !declared_fields.is_empty(),
+            !declared.is_empty(),
             "--allow-all requested, but the gateway declared no plane grant fields on GET /kinds?category=plane"
         );
-        for field in declared_fields {
+        for field in declared {
             grants.insert(field.clone(), vec!["*".to_string()]);
         }
         return Ok(grants);
     }
 
     if no_pools {
-        for field in declared_fields {
+        for field in declared {
             grants.insert(field.clone(), Vec::new());
         }
         return Ok(grants);
     }
 
     if !allowed_pools.is_empty() {
-        let target = if declared_fields.iter().any(|f| f == "allowed_pools") {
+        let target = if declared.iter().any(|f| f == "allowed_pools") {
             "allowed_pools"
-        } else if declared_fields.len() == 1 {
-            declared_fields[0].as_str()
+        } else if declared.len() == 1 {
+            declared[0].as_str()
         } else {
             anyhow::bail!(
                 "--allowed-pool cannot be mapped unambiguously (gateway declared grant fields: {}); use --grant <FIELD>=<ITEM>",
@@ -162,11 +179,13 @@ fn resolve_plane_grants(
             !item.is_empty(),
             "--grant {field}= requires a non-empty item or '*' (use --no-pools for an empty allow-list)"
         );
-        anyhow::ensure!(
-            declared_fields.iter().any(|f| f == field),
-            "gateway does not declare plane grant field {field:?} (declared: {})",
-            format_declared()
-        );
+        if let Some(fields) = declared_fields {
+            anyhow::ensure!(
+                fields.iter().any(|f| f == field),
+                "gateway does not declare plane grant field {field:?} (declared: {})",
+                format_declared()
+            );
+        }
         grants
             .entry(field.to_string())
             .or_default()
@@ -475,7 +494,8 @@ fn run() -> Result<()> {
     )?;
     let (token, from_argv) = resolve_token(g.token.take(), token_source, g.token_file.as_deref())?;
     if from_argv && !suppress_token_warning {
-        write_stderr_line_bounded(format_args!("{ARGV_TOKEN_WARNING}"))?;
+        // Advisory only: an unwritable or stalled stderr must not block the authenticated command.
+        let _ = write_stderr_line_bounded(format_args!("{ARGV_TOKEN_WARNING}"));
     }
     let secret_to = g.output_secret_to.as_deref();
     if secret_to.is_some()
@@ -489,7 +509,7 @@ fn run() -> Result<()> {
     let idempotency_key = g.idempotency_key.as_deref();
     if idempotency_key.is_some() && !command_supports_idempotency_key(&cli.command) {
         anyhow::bail!(
-            "--idempotency-key is only valid with mutating commands (keys create/rotate/revoke/delete, config apply, plugins install/reload)"
+            "--idempotency-key is only valid with mutating commands and `plugins inspect` (keys create/rotate/revoke/delete, config apply, plugins install/inspect/reload)"
         );
     }
     let if_match = g.if_match.as_deref();
@@ -498,9 +518,10 @@ fn run() -> Result<()> {
     }
 
     if g.insecure && !suppress_token_warning {
-        write_stderr_line_bounded(format_args!(
+        // Advisory only: an unwritable or stalled stderr must not block the authenticated command.
+        let _ = write_stderr_line_bounded(format_args!(
             "warning: --insecure disables TLS certificate and hostname verification (dev only)"
-        ))?;
+        ));
     }
     let tls = Tls {
         insecure: g.insecure,
@@ -559,7 +580,9 @@ fn command_supports_idempotency_key(cmd: &Command) -> bool {
                 | KeysCmd::Revoke { .. }
                 | KeysCmd::Delete { .. }
         ) | Command::Config(ConfigCmd::Apply { .. })
-            | Command::Plugins(PluginsCmd::Install { .. } | PluginsCmd::Reload)
+            | Command::Plugins(
+                PluginsCmd::Install { .. } | PluginsCmd::Inspect { .. } | PluginsCmd::Reload
+            )
     )
 }
 
@@ -831,7 +854,7 @@ fn cmd_keys_list(c: &Client, json: bool) -> Result<()> {
             truncate(&k.name, 20),
             truncate(k.group.as_deref().unwrap_or("-"), 16),
             if k.state.is_empty() { "-" } else { &k.state },
-            grants_summary(&k.grants),
+            key_grants_summary(k),
             k.enabled,
         );
     }
@@ -863,14 +886,15 @@ fn parse_labels<'a>(
     Ok(labels)
 }
 
-/// The GRANTS cell in `keys list`: `(none)` when no plane grant grants any item (absent, `null`,
-/// or `[]` in Busbar 1.6.0), `*` for wildcard-only, or the comma-joined items cut to 12 characters.
-struct GrantsSummary<'a>(&'a PlaneGrants);
+/// The GRANTS cell in `keys list`: `(none)` when neither plane grants nor passthrough
+/// `allow_caller_credential` grants any item (absent, `null`, or `[]` in Busbar 1.6.0), `*` for
+/// wildcard-only, or the comma-joined items cut to 12 characters.
+struct GrantsSummary<'a>(&'a PlaneGrants, Option<&'a [String]>);
 
 impl std::fmt::Display for GrantsSummary<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const MAX: usize = 12;
-        let non_empty: Vec<(&str, &[String])> = self
+        let mut non_empty: Vec<(&str, &[String])> = self
             .0
             .iter()
             .filter_map(|(field, items)| {
@@ -880,6 +904,9 @@ impl std::fmt::Display for GrantsSummary<'_> {
                     .map(|list| (field.as_str(), list))
             })
             .collect();
+        if let Some(passthrough) = self.1.filter(|list| !list.is_empty()) {
+            non_empty.push(("caller", passthrough));
+        }
         if non_empty.is_empty() {
             return f.pad("(none)");
         }
@@ -904,7 +931,11 @@ impl std::fmt::Display for GrantsSummary<'_> {
 }
 
 fn grants_summary(grants: &PlaneGrants) -> GrantsSummary<'_> {
-    GrantsSummary(grants)
+    GrantsSummary(grants, None)
+}
+
+fn key_grants_summary(k: &KeyView) -> GrantsSummary<'_> {
+    GrantsSummary(&k.grants, k.allow_caller_credential.as_deref())
 }
 
 /// Map `--issue <KIND>` and the legacy `--issue-aws-credential` flag onto the 1.6.0
@@ -934,9 +965,17 @@ fn build_create_key_req<'a>(
     declared_grant_fields: &[String],
     warnings: &mut dyn Write,
 ) -> Result<CreateKeyReq<'a>> {
+    build_create_key_req_opt(a, Some(declared_grant_fields), warnings)
+}
+
+fn build_create_key_req_opt<'a>(
+    a: &'a KeyCreateArgs,
+    declared_grant_fields: Option<&[String]>,
+    warnings: &mut dyn Write,
+) -> Result<CreateKeyReq<'a>> {
     Ok(CreateKeyReq {
         name: &a.name,
-        grants: resolve_plane_grants(
+        grants: resolve_plane_grants_opt(
             a.allow_all,
             a.no_pools,
             &a.allowed_pools,
@@ -972,17 +1011,25 @@ fn cmd_keys_create(
     } else {
         &mut warning_buf
     };
-    // Verify Busbar 1.6.0 plane-grant discovery via `GET /kinds?category=plane` before minting.
-    // On pre-1.6.0 gateways (where `/kinds` is absent -> 404), omitting `allowed_pools` meant all
-    // pools rather than no access; failing closed on 404 prevents an unintended all-pools grant.
-    // When no `--no-pools` or `--grant` flags require the full plane list, a 403 Forbidden proves
-    // the 1.6.0 `/kinds` route exists while allowing `post_keys`-only admin credentials to mint.
-    let declared_grant_fields = if a.no_pools || !a.grants.is_empty() {
-        c.plane_grant_fields()?
+    // `CreateKeyReq` always serializes the Busbar 1.6.0 `"issue"` field (including `[]`), so any
+    // pre-1.6.0 gateway (`deny_unknown_fields`, where omitted `allowed_pools` meant all pools)
+    // rejects `POST /keys` with HTTP 400 directly — never failing open even without a `/kinds`
+    // preflight. Query `GET /kinds?category=plane` only when plane-field expansion or pre-submit
+    // validation needs it:
+    // - `--allow-all`, `--no-pools`, `--allowed-pool` always require the gateway's declared planes;
+    // - explicit `--grant FIELD=ITEM` queries `/kinds` unless `--idempotency-key` is supplied (so
+    //   an idempotent replay is never blocked by a transient `/kinds` 5xx or timeout);
+    // - grantless mints skip `/kinds` completely (works for `post_keys`-only tokens and replays).
+    let needs_kinds = a.allow_all
+        || a.no_pools
+        || !a.allowed_pools.is_empty()
+        || (!a.grants.is_empty() && !c.has_idempotency_key());
+    let declared_grant_fields = if needs_kinds {
+        Some(c.plane_grant_fields()?)
     } else {
-        c.plane_grant_fields_if_allowed()?.unwrap_or_default()
+        None
     };
-    let req = build_create_key_req(a, &declared_grant_fields, warnings)?;
+    let req = build_create_key_req_opt(a, declared_grant_fields.as_deref(), warnings)?;
     if !warning_buf.is_empty() {
         // Advisory only: an unwritable or stalled stderr must not block the mint.
         let _ = write_stderr_bytes_bounded(Zeroizing::new(warning_buf));

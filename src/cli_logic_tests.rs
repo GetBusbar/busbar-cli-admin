@@ -1443,16 +1443,24 @@ fn idempotency_key_cli_flag_allowed_only_on_mutating_commands() {
         &[
             "busbar-admin",
             "plugins",
-            "reload",
+            "inspect",
+            "p.tar.gz",
             "--idempotency-key",
             "op-7",
         ][..],
+        &[
+            "busbar-admin",
+            "plugins",
+            "reload",
+            "--idempotency-key",
+            "op-8",
+        ][..],
     ] {
-        let cli = Cli::try_parse_from(argv).expect("mutating command should parse");
+        let cli = Cli::try_parse_from(argv).expect("idempotent command should parse");
         assert!(cli.global.idempotency_key.is_some());
         assert!(
             command_supports_idempotency_key(&cli.command),
-            "expected mutating command to support --idempotency-key: {argv:?}"
+            "expected command to support --idempotency-key: {argv:?}"
         );
     }
 
@@ -1486,14 +1494,6 @@ fn idempotency_key_cli_flag_allowed_only_on_mutating_commands() {
             "busbar-admin",
             "plugins",
             "list",
-            "--idempotency-key",
-            "op-1",
-        ][..],
-        &[
-            "busbar-admin",
-            "plugins",
-            "inspect",
-            "p.tar.gz",
             "--idempotency-key",
             "op-1",
         ][..],
@@ -1677,7 +1677,7 @@ fn raw_json_fallback_normalizes_carriage_return_whitespace() {
 }
 
 #[test]
-fn grantless_keys_create_fails_closed_on_pre_1_6_gateway_without_kinds() {
+fn grantless_keys_create_sends_1_6_issue_field_without_kinds_preflight() {
     use std::io::{Read as _, Write as _};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -1700,9 +1700,13 @@ fn grantless_keys_create_fails_closed_on_pre_1_6_gateway_without_kinds() {
                     let mut buf = [0; 4096];
                     let n = stream.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let reply = if req.starts_with("GET /api/v1/admin/kinds") {
-                        // Pre-1.6.0 gateway does not implement GET /kinds -> returns 404.
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    let reply = if req.starts_with("POST /api/v1/admin/keys") {
+                        // Simulate a pre-1.6.0 gateway rejecting unknown field `issue` with 400.
+                        if req.contains("\"issue\":[]") {
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else {
+                            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
                     } else {
                         "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     };
@@ -1718,7 +1722,10 @@ fn grantless_keys_create_fails_closed_on_pre_1_6_gateway_without_kinds() {
         seen
     });
 
-    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key("replay-grantless-1")
+        .unwrap();
     let args = KeyCreateArgs {
         name: "svc".into(),
         group: None,
@@ -1734,100 +1741,61 @@ fn grantless_keys_create_fails_closed_on_pre_1_6_gateway_without_kinds() {
         issue_aws_credential: false,
     };
     let err = cmd_keys_create(&client, &args, true, None)
-        .expect_err("grantless keys create must fail closed when GET /kinds returns 404");
-    assert!(err.to_string().contains("404"), "{err:#}");
+        .expect_err("pre-1.6.0 gateway rejecting 1.6.0 `issue` field must fail closed");
+    assert!(err.to_string().contains("400"), "{err:#}");
     stop.store(true, Ordering::SeqCst);
     let seen = worker.join().unwrap();
     assert_eq!(
         seen.len(),
         1,
-        "must not dispatch POST /keys after GET /kinds fails; observed requests: {seen:?}"
+        "grantless keys create must go directly to POST /keys without GET /kinds: {seen:?}"
     );
+    assert!(seen[0].starts_with("POST /api/v1/admin/keys"));
     assert!(
-        seen[0].starts_with("GET /api/v1/admin/kinds?category=plane"),
-        "expected GET /kinds preflight before POST /keys, got: {}",
+        seen[0].contains("\"issue\":[]"),
+        "POST /keys body must always include 1.6.0 `issue` field: {}",
         seen[0]
     );
 }
 
 #[test]
-fn grantless_keys_create_allows_403_on_kinds_for_post_keys_only_credentials() {
+fn action_in_flight_409_is_reported_non_retryable_even_on_rotate() {
     use std::io::{Read as _, Write as _};
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop);
     let worker = std::thread::spawn(move || {
-        let mut seen = Vec::new();
-        while !stop_bg.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    stream
-                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                        .unwrap();
-                    let mut buf = [0; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let reply = if req.starts_with("GET /api/v1/admin/kinds") {
-                        // 1.6.0 gateway exists, but credential only holds post_keys scope.
-                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    } else if req.starts_with("POST /api/v1/admin/keys") {
-                        let body = r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_test","expires_at":0}"#;
-                        let resp = format!(
-                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                        seen.push(req);
-                        continue;
-                    } else {
-                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    };
-                    let _ = stream.write_all(reply.as_bytes());
-                    seen.push(req);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(e) => panic!("mock listener accept failed: {e}"),
-            }
-        }
-        seen
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0; 4096];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"error":{"code":"conflict","reason":"action_in_flight","retryable":false,"message":"secret-should-not-echo"}}"#;
+        let resp = format!(
+            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
     });
 
-    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
-    let args = KeyCreateArgs {
-        name: "svc".into(),
-        group: None,
-        parent: None,
-        expires_in: None,
-        expires_at: None,
-        labels: Vec::new(),
-        grants: Vec::new(),
-        allowed_pools: Vec::new(),
-        allow_all: false,
-        no_pools: false,
-        issue: Vec::new(),
-        issue_aws_credential: false,
-    };
-    let secret_path = tmp("post-keys-only-secret.txt");
-    cmd_keys_create(&client, &args, true, Some(&secret_path))
-        .expect("grantless keys create should succeed when GET /kinds returns 403 Forbidden");
-    stop.store(true, Ordering::SeqCst);
-    let seen = worker.join().unwrap();
-    assert_eq!(
-        seen.len(),
-        2,
-        "expected GET /kinds then POST /keys: {seen:?}"
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key("rot-1")
+        .unwrap();
+    let err = client
+        .rotate_key("vk_1")
+        .expect_err("409 action_in_flight must return an error");
+    worker.join().unwrap();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("not retryable"),
+        "expected non-retryable action_in_flight error, got: {msg}"
     );
-    assert!(seen[0].starts_with("GET /api/v1/admin/kinds?category=plane"));
-    assert!(seen[1].starts_with("POST /api/v1/admin/keys"));
+    assert!(
+        !msg.contains("secret-should-not-echo"),
+        "error body must never be echoed: {msg}"
+    );
+    assert!(
+        !msg.contains("retry with the same --idempotency-key"),
+        "action_in_flight must never suggest idempotency retry: {msg}"
+    );
 }
 
 #[test]
@@ -1842,6 +1810,18 @@ fn key_view_preserves_and_renders_allow_caller_credential_without_plane_grants()
     assert_eq!(
         reencoded["allow_caller_credential"],
         serde_json::json!(["openai"])
+    );
+    assert_ne!(
+        key_grants_summary(&view).to_string(),
+        "(none)",
+        "keys list GRANTS column must surface passthrough allow_caller_credential"
+    );
+    assert!(
+        key_grants_summary(&view)
+            .to_string()
+            .starts_with("caller:open"),
+        "expected caller:open... in GRANTS column, got {}",
+        key_grants_summary(&view)
     );
 
     let mut rendered = Vec::new();

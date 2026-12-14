@@ -323,6 +323,10 @@ impl Client {
             .user_agent(concat!("busbar-admin/", env!("CARGO_PKG_VERSION")));
 
         if tls.insecure {
+            anyhow::ensure!(
+                tls.ca_cert.is_none(),
+                "--insecure cannot be combined with --ca-cert"
+            );
             builder = builder.danger_accept_invalid_certs(true);
         }
         if let Some(ca) = tls.ca_cert {
@@ -735,7 +739,11 @@ impl Client {
             let page: KindsPage = Self::decode(resp)?;
             for item in page.items {
                 if let Some(field) = item.grant_field {
-                    if is_plane_grant_field(&field) && !seen_fields.contains(&field) {
+                    anyhow::ensure!(
+                        is_plane_grant_field(&field),
+                        "GET /kinds returned invalid or oversized plane grant_field (must match ^allowed_[a-z][a-z0-9_]*$ and be <= {MAX_PLANE_GRANT_FIELD_BYTES} bytes)"
+                    );
+                    if !seen_fields.contains(&field) {
                         anyhow::ensure!(
                             seen_fields.len() < MAX_PLANE_GRANT_FIELDS,
                             "GET /kinds returned more than {MAX_PLANE_GRANT_FIELDS} plane grant fields"

@@ -1573,6 +1573,99 @@ fn plane_grant_fields_rejects_oversized_cursor() {
 }
 
 #[test]
+fn plane_grant_fields_fails_closed_on_oversized_grant_field() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0; 4096];
+        let _ = stream.read(&mut buf);
+        let huge_field = format!("allowed_{}", "a".repeat(121));
+        let body = format!(
+            r#"{{"items":[{{"kind":"llm","category":"plane","grant_field":"allowed_models"}},{{"kind":"x","category":"plane","grant_field":"{huge_field}"}}],"next_cursor":null}}"#
+        );
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let err = client.plane_grant_fields().expect_err(
+        "oversized plane grant_field must fail closed rather than silently dropping a plane",
+    );
+    assert!(
+        err.to_string()
+            .contains("invalid or oversized plane grant_field"),
+        "unexpected error: {err}"
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn tls_option_validation_rejects_contradictory_and_incomplete_flags() {
+    let pem_path = std::env::temp_dir().join(format!("busbar-bad-pem-{}", std::process::id()));
+    std::fs::write(&pem_path, b"not a pem").unwrap();
+
+    // --insecure + --ca-cert must be refused instead of silently disabling CA verification.
+    let err = Client::new(
+        "https://localhost:8081",
+        "token",
+        Tls {
+            insecure: true,
+            ca_cert: Some(&pem_path),
+            client_cert: None,
+            client_key: None,
+        },
+    )
+    .err()
+    .expect("--insecure + --ca-cert must fail");
+    assert!(err.to_string().contains("--ca-cert"), "{err:#}");
+
+    // Invalid PEM in --ca-cert must fail locally.
+    let err = Client::new(
+        "https://localhost:8081",
+        "token",
+        Tls {
+            insecure: false,
+            ca_cert: Some(&pem_path),
+            client_cert: None,
+            client_key: None,
+        },
+    )
+    .err()
+    .expect("invalid --ca-cert PEM must fail");
+    assert!(err.to_string().contains("PEM"), "{err:#}");
+
+    // Half-paired mTLS flags must fail locally.
+    for (cert, key) in [
+        (Some(pem_path.as_path()), None),
+        (None, Some(pem_path.as_path())),
+    ] {
+        let err = Client::new(
+            "https://localhost:8081",
+            "token",
+            Tls {
+                insecure: false,
+                ca_cert: None,
+                client_cert: cert,
+                client_key: key,
+            },
+        )
+        .err()
+        .expect("half-paired mTLS must fail");
+        assert!(err.to_string().contains("provided together"), "{err:#}");
+    }
+
+    let _ = std::fs::remove_file(&pem_path);
+}
+
+#[test]
 fn tls_handshake_error_reports_tls_failure_not_unreachable() {
     use std::io::{Read as _, Write as _};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

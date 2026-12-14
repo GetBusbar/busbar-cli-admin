@@ -117,15 +117,17 @@ verify_release_tag() {
   ' || {
     echo "$release failed SSH tag format or header verification (unsigned, non-SSH, or replayed tag)" >&2; return 1;
   }
-  git -C "$ROOT" \
+  local verify_err
+  if ! verify_err=$(git -C "$ROOT" \
     -c gpg.program=false \
     -c gpg.openpgp.program=false \
     -c gpg.x509.program=false \
     -c "gpg.ssh.program=$SSH_KEYGEN" \
     -c "gpg.ssh.allowedSignersFile=$ALLOWED_SIGNERS" \
-    verify-tag "refs/tags/$release" >/dev/null 2>&1 || {
-    echo "$release failed signature verification against authorized signers ($ALLOWED_SIGNERS)" >&2; return 1;
-  }
+    verify-tag "refs/tags/$release" 2>&1); then
+    echo "$release failed signature verification against authorized signers ($ALLOWED_SIGNERS): $verify_err" >&2
+    return 1
+  fi
 }
 
 publish_release() {

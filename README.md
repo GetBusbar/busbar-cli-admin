@@ -68,9 +68,12 @@ busbar-admin info
 ```
 busbar 1.6.0
   api revision:     1
+  started_at_ms:    1735689600000
   config gen:       1
   config digest:    0123456789abcdef...
   readiness:        ready
+  node id:          node_1
+  deployment id:    dep_1
   auth modules:     admin-tokens, keys
   hook plugins:     (none)
   weighted floor:   true
@@ -146,8 +149,11 @@ disk** — the next reload/restart returns to disk truth.
 
 ### JSON output
 
-Add `--json` to any command to get its modeled JSON view for scripting. Unknown additive
-response fields are ignored by typed commands; `config show` preserves the gateway's JSON view:
+Add `--json` to any command (other than `config show`, which always emits JSON) to get its
+modeled JSON view for scripting. List commands (`keys list`, `hooks list`, `plugins list`)
+surface the first page (default 200 items) and report when `next_cursor` indicates additional
+pages. Unknown additive response fields are ignored by typed commands; `config show` preserves
+the gateway's JSON view:
 
 ```sh
 busbar-admin --json info | jq .version

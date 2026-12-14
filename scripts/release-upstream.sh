@@ -244,13 +244,13 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   fi
 fi
 
-latest=
-read -r latest < <(
+latest=$(
   {
     git -C "$ROOT" tag -l 'v*'
     git -C "$ROOT" ls-remote --tags --refs origin 'refs/tags/v*' | awk '{ sub(/^refs\/tags\//, "", $2); print $2 }'
-  } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -Vu | tail -n 1
-) || true
+  } | awk -F'[v.]' '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { printf "%09d.%09d.%09d %s\n", $2, $3, $4, $0 }' \
+    | LC_ALL=C sort -u | tail -n 1 | awk '{ print $2 }'
+)
 [[ "$latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || {
   echo "cannot derive a patch release from tag $latest" >&2; exit 1;
 }
@@ -259,7 +259,7 @@ if git -C "$ROOT" rev-parse -q --verify "refs/tags/$next" >/dev/null; then
   echo "derived next release tag $next already exists locally" >&2
   exit 1
 fi
-if [ -n "$(git -C "$ROOT" ls-remote --tags origin "refs/tags/$next")" ]; then
+if git -C "$ROOT" ls-remote --tags origin "refs/tags/$next" | awk -v r="refs/tags/$next" '$2 == r { found = 1 } END { exit !found }'; then
   echo "derived next release tag $next already exists on origin" >&2
   exit 1
 fi

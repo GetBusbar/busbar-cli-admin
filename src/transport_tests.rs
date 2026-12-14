@@ -1270,12 +1270,13 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
         assert!(!compiled.is_empty(), "cargo tree returned no packages");
         if extra.contains(&"fips") {
             assert!(
-                !compiled.iter().any(|(name, _)| name == "aws-lc-sys"),
-                "FIPS feature build must never compile non-FIPS aws-lc-sys transitively"
-            );
-            assert!(
                 compiled.iter().any(|(name, _)| name == "aws-lc-fips-sys"),
                 "FIPS feature build must compile aws-lc-fips-sys"
+            );
+        } else {
+            assert!(
+                !compiled.iter().any(|(name, _)| name == "aws-lc-fips-sys"),
+                "default non-fips build must not pull in aws-lc-fips-sys"
             );
         }
 

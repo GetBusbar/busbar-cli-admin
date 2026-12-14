@@ -52,7 +52,8 @@ pub(crate) fn read_local(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let file = open_regular_nonblocking(path, label)?;
     let hint = size_hint(&file, limit + 1);
-    let bytes = read_bounded(file, limit + 1, hint).with_context(|| format!("reading {label}"))?;
+    let bytes =
+        read_bounded(file, limit + 1, hint, None).with_context(|| format!("reading {label}"))?;
     anyhow::ensure!(
         bytes.len() as u64 <= limit,
         "{label} exceeds its {limit}-byte limit"
@@ -61,10 +62,12 @@ pub(crate) fn read_local(
 }
 
 /// Read at most `cap` bytes, wiping each old allocation before freeing it on growth.
+/// When `deadline` is `Some`, fails with `TimedOut` if reading runs past the end-to-end deadline.
 fn read_bounded(
     reader: impl std::io::Read,
     cap: u64,
     hint: usize,
+    deadline: Option<std::time::Instant>,
 ) -> std::io::Result<Zeroizing<Vec<u8>>> {
     let mut reader = reader.take(cap);
     let cap = usize::try_from(cap).map_err(|_| {
@@ -76,12 +79,24 @@ fn read_bounded(
     let mut bytes = Zeroizing::new(Vec::with_capacity(hint.min(cap)));
     let mut chunk = Zeroizing::new([0u8; 8192]);
     loop {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request deadline exceeded while reading response body",
+            ));
+        }
         let n = match reader.read(&mut chunk[..]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request deadline exceeded while reading response body",
+            ));
+        }
         let required = bytes.len() + n;
         if required > bytes.capacity() {
             let capacity = bytes.capacity().saturating_mul(2).min(cap).max(required);
@@ -460,8 +475,14 @@ impl Client {
         url
     }
 
-    /// Execute a prepared request, mapping transport + HTTP errors onto helpful messages.
-    fn execute(&self, mut req: RequestBuilder, mutation: bool, rel: &str) -> Result<Response> {
+    /// Execute a prepared request under a true end-to-end deadline, mapping transport + HTTP errors
+    /// onto helpful messages.
+    fn execute(
+        &self,
+        mut req: RequestBuilder,
+        mutation: bool,
+        rel: &str,
+    ) -> Result<(Response, std::time::Instant)> {
         if mutation {
             if let Some(key) = &self.idempotency_key {
                 req = req.header(IDEMPOTENCY_KEY, key.clone());
@@ -471,7 +492,11 @@ impl Client {
             }
         }
         // Building cannot dispatch a request, so it must never imply an uncertain mutation.
-        let request = req.build().map_err(|e| self.transport_error(e))?;
+        let mut request = req.build().map_err(|e| self.transport_error(e))?;
+        // Set an explicit per-request timeout on every request so reqwest applies its async
+        // total-request deadline across headers + body (not only a per-chunk blocking read timer).
+        let timeout = *request.timeout_mut().get_or_insert(DEFAULT_REQUEST_TIMEOUT);
+        let deadline = std::time::Instant::now() + timeout;
         let method = request.method().clone();
         let resp = self.http.execute(request).map_err(|e| {
             let uncertain = mutation && !e.is_connect() && !e.is_builder();
@@ -483,15 +508,18 @@ impl Client {
             }
         })?;
         let status = resp.status();
-        self.check_status(resp, &method, rel).map_err(|error| {
-            // A 5xx (often a proxy's 502/504) can follow a mutation the gateway already
-            // committed; only a 4xx is a definite refusal.
-            if mutation && status.is_server_error() {
-                error.context(self.uncertain_mutation_context())
-            } else {
-                error
-            }
-        })
+        let resp = self
+            .check_status(resp, &method, rel, deadline)
+            .map_err(|error| {
+                // A 5xx (often a proxy's 502/504) can follow a mutation the gateway already
+                // committed; only a 4xx is a definite refusal.
+                if mutation && status.is_server_error() {
+                    error.context(self.uncertain_mutation_context())
+                } else {
+                    error
+                }
+            })?;
+        Ok((resp, deadline))
     }
 
     /// Turn a reqwest transport error into an actionable message (connection refused, DNS, TLS…).
@@ -513,9 +541,15 @@ impl Client {
         anyhow::Error::new(e).context(format!("request to {endpoint} failed"))
     }
 
-    /// Report HTTP status without echoing untrusted response bodies; 401/403/409/412/428 get
+    /// Report HTTP status without echoing untrusted response bodies; 401/403/409/428 get
     /// dedicated fixed hints.
-    fn check_status(&self, resp: Response, method: &Method, rel: &str) -> Result<Response> {
+    fn check_status(
+        &self,
+        resp: Response,
+        method: &Method,
+        rel: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Response> {
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
@@ -523,9 +557,14 @@ impl Client {
         let committed_conflict_op =
             (method == Method::POST && rel.ends_with("/rotate")) || method == Method::DELETE;
         if status == StatusCode::CONFLICT
-            && (committed_conflict_op || self.idempotency_key.is_some())
+            && (committed_conflict_op || self.idempotency_key.is_some() || self.if_match.is_some())
         {
-            if let Some(body) = Self::read_small_conflict_body(resp) {
+            if let Some(body) = Self::read_small_conflict_body(resp, deadline) {
+                if self.if_match.is_some() {
+                    if let Some(message) = Self::stale_if_match_conflict(&body) {
+                        return Err(anyhow!(message));
+                    }
+                }
                 if committed_conflict_op {
                     if let Some(message) = Self::committed_mutation(&body, method, rel) {
                         return Err(anyhow!(message));
@@ -547,9 +586,6 @@ impl Client {
         let msg = match status {
             StatusCode::UNAUTHORIZED => format!("admin token rejected ({status})"),
             StatusCode::FORBIDDEN => format!("admin token lacks the required scope ({status})"),
-            StatusCode::PRECONDITION_FAILED => format!(
-                "precondition failed ({status}): target changed since the ETag supplied via --if-match"
-            ),
             StatusCode::PRECONDITION_REQUIRED => format!(
                 "gateway requires an --if-match ETag for this operation ({status})"
             ),
@@ -559,17 +595,42 @@ impl Client {
     }
 
     /// Read a small bounded 409 error body into zeroized memory for fixed-code classification.
-    fn read_small_conflict_body(resp: Response) -> Option<Zeroizing<Vec<u8>>> {
+    fn read_small_conflict_body(
+        resp: Response,
+        deadline: std::time::Instant,
+    ) -> Option<Zeroizing<Vec<u8>>> {
         const LIMIT: u64 = 16 * 1024;
         if resp.content_length().is_some_and(|length| length > LIMIT) {
             return None;
         }
-        let mut body = Zeroizing::new(Vec::with_capacity(LIMIT as usize + 1));
-        resp.take(LIMIT + 1).read_to_end(&mut body).ok()?;
+        let body = read_bounded(resp, LIMIT + 1, LIMIT as usize + 1, Some(deadline)).ok()?;
         if body.len() as u64 > LIMIT {
             return None;
         }
         Some(body)
+    }
+
+    /// Classify Busbar 1.6.0's stale `If-Match` 409 `version_conflict` (`stale_if_match`) as a
+    /// definite no-effect refusal without echoing server-supplied text.
+    fn stale_if_match_conflict(body: &[u8]) -> Option<&'static str> {
+        #[derive(Deserialize)]
+        struct ErrorBody {
+            code: Secret,
+            #[serde(default)]
+            reason: Option<Secret>,
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            error: ErrorBody,
+        }
+        let value: Envelope = serde_json::from_slice(body).ok()?;
+        let code = value.error.code.expose();
+        let reason = value.error.reason.as_ref().map(Secret::expose);
+        if code == "version_conflict" || reason == Some("stale_if_match") {
+            Some("version conflict (409 Conflict): target changed since the ETag supplied via --if-match; nothing changed — re-read the current ETag and retry")
+        } else {
+            None
+        }
     }
 
     /// Recognize only the committed contract from a bounded, zeroized 409 body.
@@ -644,8 +705,8 @@ impl Client {
 
     /// GET a relative admin path and decode the JSON body into `T`.
     fn get<T: DeserializeOwned>(&self, rel: &str) -> Result<T> {
-        let resp = self.execute(self.http.get(self.url(rel)), false, rel)?;
-        Self::decode(resp)
+        let (resp, deadline) = self.execute(self.http.get(self.url(rel)), false, rel)?;
+        Self::decode(resp, deadline)
     }
 
     /// Send a request with a JSON body (or none) and decode into `T`.
@@ -659,8 +720,8 @@ impl Client {
         if let Some(b) = body {
             req = req.json(b);
         }
-        let resp = self.execute(req, true, rel)?;
-        Self::decode(resp).context(self.undecodable_mutation_context())
+        let (resp, deadline) = self.execute(req, true, rel)?;
+        Self::decode(resp, deadline).context(self.undecodable_mutation_context())
     }
 
     /// Send an already-encoded JSON body and decode into `T`. The request is the one
@@ -678,8 +739,8 @@ impl Client {
             .timeout(LARGE_UPLOAD_TIMEOUT)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(body);
-        let resp = self.execute(req, mutation, rel)?;
-        let decoded = Self::decode(resp);
+        let (resp, deadline) = self.execute(req, mutation, rel)?;
+        let decoded = Self::decode(resp, deadline);
         if !mutation {
             decoded
         } else {
@@ -690,7 +751,7 @@ impl Client {
     /// Send a request expecting NO body back (204). Returns Ok(()) on success.
     fn send_no_content(&self, method: Method, rel: &str) -> Result<()> {
         let req = self.http.request(method, self.url(rel));
-        let resp = self.execute(req, true, rel)?;
+        let (resp, _) = self.execute(req, true, rel)?;
         anyhow::ensure!(
             resp.status() == StatusCode::NO_CONTENT,
             "gateway returned {}; deletion not confirmed (expected 204 No Content); inspect gateway state before retrying; do not retry blindly",
@@ -703,8 +764,8 @@ impl Client {
     /// rotate body holds a once-shown credential, and serde quotes the offending value
     /// (`invalid type: string "…"`). Only the error class, its position and the body length are
     /// reported, which is enough to diagnose a version skew without printing a secret.
-    fn decode<T: DeserializeOwned>(resp: Response) -> Result<T> {
-        let body = Self::read_body(resp)?;
+    fn decode<T: DeserializeOwned>(resp: Response, deadline: std::time::Instant) -> Result<T> {
+        let body = Self::read_body(resp, deadline)?;
         serde_json::from_slice(&body).map_err(|e| {
             let class = match e.classify() {
                 serde_json::error::Category::Io => "an I/O error",
@@ -722,12 +783,12 @@ impl Client {
         })
     }
 
-    fn read_body(resp: Response) -> Result<Zeroizing<Vec<u8>>> {
+    fn read_body(resp: Response, deadline: std::time::Instant) -> Result<Zeroizing<Vec<u8>>> {
         const LIMIT: u64 = 32 * 1024 * 1024;
         let length = resp.content_length().unwrap_or(0);
         anyhow::ensure!(length <= LIMIT, "gateway response exceeds the 32 MiB limit");
         let hint = usize::try_from(length).unwrap_or(0);
-        let body = read_bounded(resp, LIMIT + 1, hint)
+        let body = read_bounded(resp, LIMIT + 1, hint, Some(deadline))
             .map_err(|e| anyhow!("reading the gateway response body failed ({})", e.kind()))?;
         anyhow::ensure!(
             body.len() as u64 <= LIMIT,
@@ -820,14 +881,14 @@ impl Client {
     /// `GET /api/v1/admin/plugins?type=` — the plugin catalog for one plugin type
     /// (`auth` | `hooks` | `secret` | `store` | `export` | `plane` | `transport`).
     pub fn list_plugins(&self, plugin_type: &str) -> Result<PluginPage> {
-        let resp = self.execute(
+        let (resp, deadline) = self.execute(
             self.http
                 .get(self.url("/plugins"))
                 .query(&[("type", plugin_type)]),
             false,
             "/plugins",
         )?;
-        Self::decode(resp)
+        Self::decode(resp, deadline)
     }
 
     /// `POST /api/v1/admin/plugins` — install a signed plugin tarball (bytes ride as base64;
@@ -885,8 +946,8 @@ impl Client {
             if let Some(ref c) = cursor {
                 req = req.query(&[("cursor", c.as_str())]);
             }
-            let resp = self.execute(req, false, "/kinds")?;
-            let page: KindsPage = Self::decode(resp)?;
+            let (resp, page_deadline) = self.execute(req, false, "/kinds")?;
+            let page: KindsPage = Self::decode(resp, page_deadline)?;
             for item in page.items {
                 if let Some(field) = item.grant_field {
                     anyhow::ensure!(
@@ -926,8 +987,9 @@ impl Client {
     /// (including keys colliding with `serde_json`'s `arbitrary_precision` internals) and exact
     /// numeric tokens are preserved unchanged.
     pub fn config(&self) -> Result<String> {
-        let resp = self.execute(self.http.get(self.url("/config")), false, "/config")?;
-        let body = Self::read_body(resp)?;
+        let (resp, deadline) =
+            self.execute(self.http.get(self.url("/config")), false, "/config")?;
+        let body = Self::read_body(resp, deadline)?;
         let text = std::str::from_utf8(&body).map_err(|_| {
             anyhow!(
                 "decoding the gateway response: invalid UTF-8 ({} bytes)",
@@ -950,6 +1012,25 @@ impl Client {
             )
         })?;
         Ok(text.to_owned())
+    }
+
+    /// `GET /api/v1/admin/config` — return the `ETag` response header verbatim for `--if-match`
+    /// on `config apply`.
+    pub fn config_etag(&self) -> Result<String> {
+        let (resp, _) = self.execute(self.http.get(self.url("/config")), false, "/config")?;
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .ok_or_else(|| {
+                anyhow!("gateway response for GET /config did not include an ETag header")
+            })?
+            .to_str()
+            .map_err(|_| anyhow!("gateway returned a non-ASCII ETag header"))?;
+        anyhow::ensure!(
+            is_valid_if_match(etag),
+            "gateway returned an invalid or oversized ETag header"
+        );
+        Ok(etag.to_owned())
     }
 
     /// `POST /api/v1/admin/config/apply` — apply a full config carried in the body.
@@ -1214,6 +1295,9 @@ pub struct KeyView {
     pub enabled: bool,
     #[serde(default)]
     pub created_at: u64,
+    /// Quoted optimistic-concurrency ETag for `keys delete --if-match` (Busbar 1.6.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
     #[serde(flatten)]
     pub grants: PlaneGrants,
 }

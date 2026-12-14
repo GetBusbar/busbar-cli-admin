@@ -14,7 +14,7 @@
 
 #[cfg(all(feature = "fips", feature = "non-fips"))]
 compile_error!(
-    "features `fips` and `non-fips` are mutually exclusive: build FIPS with `--no-default-features --features fips` so non-FIPS `aws-lc-sys` is not compiled alongside AWS-LC FIPS"
+    "features `fips` and `non-fips` are mutually exclusive: build FIPS with `--no-default-features --features fips` so non-FIPS TLS policy is not enabled alongside AWS-LC FIPS"
 );
 
 #[cfg(not(any(feature = "fips", feature = "non-fips")))]

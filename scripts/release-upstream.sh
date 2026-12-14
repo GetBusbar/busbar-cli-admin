@@ -4,6 +4,11 @@ set -euo pipefail
 unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
 # Never honor local refs/replace/* substitutions when authenticating tags or verifying clean trees.
 export GIT_NO_REPLACE_OBJECTS=1
+NEW_RELEASE=0
+if [ "${1:-}" = "--new-release" ]; then
+  NEW_RELEASE=1
+  shift
+fi
 CORE_TAG=${1:?core release tag}
 CORE=${2:?path to the paired core checkout}
 [[ "$CORE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
@@ -165,7 +170,7 @@ mutated=1
 mv "$fresh" "$ROOT/openapi.json"
 printf '%s\n' "$CORE_VER" > "$ROOT/.busbar-core"
 
-if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
+if [ "$NEW_RELEASE" -eq 0 ] && git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   current=$(awk '
     BEGIN { in_pkg = 0 }
     /^\[/ { in_pkg = ($0 == "[package]") }
@@ -192,7 +197,7 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   # the exact tag object ID published on origin, is an ancestor of HEAD, AND carries the exact same
   # openapi.json and .busbar-core as HEAD.
   published_commit=$(git -C "$ROOT" rev-parse -q --verify "refs/tags/$current^{commit}" 2>/dev/null) || {
-    echo "spec and .busbar-core match $CORE_TAG, but local release tag $current is missing and HEAD is not the release commit" >&2
+    echo "spec and .busbar-core match $CORE_TAG, but local release tag $current is missing and HEAD is not the release commit (pass --new-release to cut the next patch version)" >&2
     exit 1
   }
   verify_release_tag "$current" "$published_commit" || exit 1
@@ -211,7 +216,7 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
     exit 1
   }
   git -C "$ROOT" diff --quiet "$published_commit" HEAD -- openapi.json .busbar-core || {
-    echo "release tag $current ($published_commit) was cut for a different openapi.json/.busbar-core than HEAD; bump Cargo.toml or cut a new release" >&2
+    echo "release tag $current ($published_commit) was cut for a different openapi.json/.busbar-core than HEAD; pass --new-release to bump Cargo.toml and cut a new release" >&2
     exit 1
   }
   echo "::notice::spec, core pin, and verified published tag $current already current -> idempotent no-op"

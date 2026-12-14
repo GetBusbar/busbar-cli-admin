@@ -121,3 +121,20 @@ git -C "$WORK/client" show HEAD:openapi.json | grep '"1.6.0"' >/dev/null
 [ "$(git -C "$WORK/client" rev-parse 'refs/tags/v0.2.4^{commit}')" = "$(git -C "$WORK/client" rev-parse HEAD)" ]
 git -C "$WORK/client" -c gpg.program=false -c gpg.x509.program=false -c "gpg.ssh.allowedSignersFile=$WORK/client/release/allowed_signers" \
   verify-tag refs/tags/v0.2.4 >/dev/null 2>&1
+
+# 5. Pre-refreshed main (openapi.json and .busbar-core already at 1.6.0 while Cargo.toml is still
+# 0.2.3 and v0.2.3 is an older lightweight tag on 1.5.0) cuts v0.2.4 cleanly with --new-release.
+git -C "$WORK/client" reset -q --hard HEAD~1
+git -C "$WORK/client" tag -d v0.2.3 v0.2.4 >/dev/null
+git -C "$WORK/client" tag v0.2.3 HEAD
+printf '1.6.0\n' > "$WORK/client/.busbar-core"
+cp "$WORK/spec.json" "$WORK/client/openapi.json"
+git -C "$WORK/client" add .busbar-core openapi.json
+git -C "$WORK/client" commit -qm "chore: pre-refresh openapi.json to 1.6.0"
+: > "$WORK/calls"
+(cd "$WORK/client" && bash scripts/release-upstream.sh --new-release v1.6.0 "$WORK/core")
+grep -qx qualified "$WORK/calls"
+grep -qx pushed "$WORK/calls"
+git -C "$WORK/client" show HEAD:Cargo.toml | grep -x 'version = "0.2.4"' >/dev/null
+git -C "$WORK/client" -c gpg.program=false -c gpg.x509.program=false -c "gpg.ssh.allowedSignersFile=$WORK/client/release/allowed_signers" \
+  verify-tag refs/tags/v0.2.4 >/dev/null 2>&1

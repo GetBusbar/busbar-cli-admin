@@ -1568,6 +1568,7 @@ fn if_match_cli_flag_allowed_only_on_config_apply_and_keys_delete() {
             "--if-match",
             "\"v1\"",
         ][..],
+        &["busbar-admin", "config", "etag", "--if-match", "\"v1\""][..],
     ] {
         let cli = Cli::try_parse_from(argv).expect("non-conditional command should parse");
         assert!(
@@ -1575,4 +1576,48 @@ fn if_match_cli_flag_allowed_only_on_config_apply_and_keys_delete() {
             "command must reject --if-match: {argv:?}"
         );
     }
+
+    let cli =
+        Cli::try_parse_from(["busbar-admin", "config", "etag"]).expect("config etag should parse");
+    assert!(!command_supports_idempotency_key(&cli.command));
+
+    let k: KeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":1,"etag":"\"k-1\""}"#,
+    )
+    .unwrap();
+    let mut human = Vec::new();
+    write_key_view(&k, false, &mut human).unwrap();
+    assert!(
+        String::from_utf8(human)
+            .unwrap()
+            .contains("etag:       \"k-1\""),
+        "keys get must display etag"
+    );
+    let mut json_out = Vec::new();
+    write_key_view(&k, true, &mut json_out).unwrap();
+    let decoded: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(decoded["etag"], "\"k-1\"");
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_sink_refuses_publish_if_staging_entry_was_replaced() {
+    let path = tmp("replaced-staging.json");
+    let mut sink = SecretSink::open(&path).unwrap();
+    let staged_path = sink.temporary.clone().expect("regular staging file");
+    // Simulate another principal replacing the staging name with a different inode before publish.
+    std::fs::remove_file(&staged_path).unwrap();
+    std::fs::write(&staged_path, "decoy-file").unwrap();
+    let err = sink
+        .write(&created())
+        .expect_err("swapped staging inode must be refused before rename");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("replaced before publication"),
+        "unexpected error: {rendered}"
+    );
+    assert!(
+        !path.exists(),
+        "decoy file must never be published to the destination path"
+    );
 }

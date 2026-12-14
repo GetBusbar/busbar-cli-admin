@@ -20,11 +20,6 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
     ),
     // Key views (KeyView / CreatedKeyView / RotatedKeyView): audit/lifecycle metadata is
     // intentionally omitted from the compact CLI key tables and views.
-    (
-        "KeyView",
-        "expires_at",
-        "expiry is shown on mint/rotate; table focuses on state/group/pools",
-    ),
     ("KeyView", "minted_by", "audit provenance not rendered"),
     ("KeyView", "minted_via", "audit provenance not rendered"),
     (
@@ -37,7 +32,6 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
         "binding_mode",
         "binding mode metadata not rendered",
     ),
-    ("KeyView", "admin", "admin-scope metadata not rendered"),
     ("KeyView", "revocation", "revocation detail not rendered"),
     ("KeyView", "deleted_at", "tombstone timestamp not rendered"),
     ("KeyView", "rotation", "rotation metadata not rendered"),
@@ -71,11 +65,6 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
         "CreatedKeyView",
         "binding_mode",
         "binding mode metadata not rendered",
-    ),
-    (
-        "CreatedKeyView",
-        "admin",
-        "admin-scope metadata not rendered",
     ),
     (
         "CreatedKeyView",
@@ -125,11 +114,6 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
     ),
     (
         "RotatedKeyView",
-        "admin",
-        "admin-scope metadata not rendered",
-    ),
-    (
-        "RotatedKeyView",
         "revocation",
         "revocation detail not rendered",
     ),
@@ -149,12 +133,6 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
         "credential inventory not rendered",
     ),
     ("RotatedKeyView", "origin", "origin metadata not rendered"),
-    // HookView: per-scope attachment details are omitted from the compact `hooks list` table.
-    (
-        "HookView",
-        "attachments",
-        "attachment details not rendered in hooks list table",
-    ),
 ];
 
 pub(crate) fn spec() -> &'static serde_json::Value {
@@ -556,6 +534,8 @@ fn sample_key_view() -> KeyView {
         state: "active".into(),
         enabled: true,
         created_at: 0,
+        expires_at: Some(1_800_000_000),
+        aud: Some("https://api.example".into()),
         etag: Some("\"k-1\"".into()),
         admin: Some(KeyAdminView {
             scope: "read-only".into(),
@@ -694,6 +674,7 @@ fn key_shapes_match_the_spec() {
             created_at: 0,
             token: "bbk".into(),
             expires_at: 0,
+            aud: Some("https://api.example".into()),
             group_provisioned: false,
             aws_access_key_id: None,
             aws_secret_access_key: None,
@@ -724,6 +705,7 @@ fn key_shapes_match_the_spec() {
             created_at: 0,
             token: None,
             expires_at: None,
+            aud: Some("https://api.example".into()),
             secret: None,
             admin: Some(KeyAdminView {
                 scope: "full".into(),
@@ -866,6 +848,20 @@ fn hook_shapes_match_the_spec() {
             phase: vec!["request".into()],
             fires_at: vec!["request".into()],
             groups: vec![],
+            attachments: vec![HookAttachmentView {
+                target: "pools.default".into(),
+                instance: None,
+                position: 0,
+            }],
+        },
+    );
+    assert_matches(
+        spec,
+        "HookAttachment",
+        &HookAttachmentView {
+            target: "pools.default".into(),
+            instance: Some("main".into()),
+            position: 1,
         },
     );
     assert_matches(

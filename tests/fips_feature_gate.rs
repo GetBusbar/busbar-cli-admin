@@ -18,14 +18,15 @@ fn nc4a_fips_and_non_fips_are_mutually_exclusive_at_compile_time() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read Cargo.toml");
 
-    // Verify Cargo.toml does not unconditionally enable `aws_lc_rs` on `rustls`.
+    // Verify Cargo.toml does not unconditionally enable `aws_lc_rs` on `rustls` (must be gated
+    // behind the explicit `non-fips` or `fips` feature selection).
     let rustls_line = cargo_toml
         .lines()
         .find(|l| l.trim_start().starts_with("rustls ="))
         .expect("rustls dependency in Cargo.toml");
     assert!(
         !rustls_line.contains("aws_lc_rs"),
-        "rustls must not unconditionally enable aws_lc_rs (leaks aws-lc-sys into --features fips): {rustls_line}"
+        "rustls must not unconditionally enable aws_lc_rs outside feature flags: {rustls_line}"
     );
     assert!(
         cargo_toml.contains("default = [\"non-fips\"]"),

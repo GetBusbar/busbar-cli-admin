@@ -115,10 +115,45 @@ fn rotated() -> RotatedKeyView {
     .unwrap()
 }
 
-fn tmp(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("busbar-admin-test-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    d.join(name)
+struct TempPath {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl std::ops::Deref for TempPath {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<std::path::Path> for TempPath {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if self.path.is_dir() {
+                let _ =
+                    std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn tmp(name: &str) -> TempPath {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("busbar-admin-test-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    TempPath { dir, path }
 }
 
 #[test]
@@ -1346,4 +1381,121 @@ fn grants_summary_prefixes_single_non_pool_plane_grant() {
     .unwrap();
     assert_eq!(grants_summary(&models_only.grants).to_string(), "models:*");
     assert_eq!(grants_summary(&tools_only.grants).to_string(), "tools:*");
+}
+
+#[test]
+fn idempotency_key_cli_flag_allowed_only_on_mutating_commands() {
+    for argv in [
+        &[
+            "busbar-admin",
+            "--idempotency-key",
+            "op-1",
+            "keys",
+            "create",
+            "svc",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "rotate",
+            "vk_1",
+            "--idempotency-key",
+            "op-2",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "revoke",
+            "vk_1",
+            "--idempotency-key",
+            "op-3",
+        ][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "delete",
+            "vk_1",
+            "--idempotency-key",
+            "op-4",
+        ][..],
+        &[
+            "busbar-admin",
+            "config",
+            "apply",
+            "cfg.json",
+            "--idempotency-key",
+            "op-5",
+        ][..],
+        &[
+            "busbar-admin",
+            "plugins",
+            "install",
+            "p.tar.gz",
+            "--idempotency-key",
+            "op-6",
+        ][..],
+        &[
+            "busbar-admin",
+            "plugins",
+            "reload",
+            "--idempotency-key",
+            "op-7",
+        ][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).expect("mutating command should parse");
+        assert!(cli.global.idempotency_key.is_some());
+        assert!(
+            command_supports_idempotency_key(&cli.command),
+            "expected mutating command to support --idempotency-key: {argv:?}"
+        );
+    }
+
+    for argv in [
+        &["busbar-admin", "--idempotency-key", "op-1", "info"][..],
+        &["busbar-admin", "keys", "list", "--idempotency-key", "op-1"][..],
+        &[
+            "busbar-admin",
+            "keys",
+            "get",
+            "vk_1",
+            "--idempotency-key",
+            "op-1",
+        ][..],
+        &["busbar-admin", "hooks", "list", "--idempotency-key", "op-1"][..],
+        &[
+            "busbar-admin",
+            "config",
+            "version",
+            "--idempotency-key",
+            "op-1",
+        ][..],
+        &[
+            "busbar-admin",
+            "config",
+            "show",
+            "--idempotency-key",
+            "op-1",
+        ][..],
+        &[
+            "busbar-admin",
+            "plugins",
+            "list",
+            "--idempotency-key",
+            "op-1",
+        ][..],
+        &[
+            "busbar-admin",
+            "plugins",
+            "inspect",
+            "p.tar.gz",
+            "--idempotency-key",
+            "op-1",
+        ][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).expect("read-only command should parse");
+        assert!(
+            !command_supports_idempotency_key(&cli.command),
+            "read-only command must reject --idempotency-key: {argv:?}"
+        );
+    }
 }

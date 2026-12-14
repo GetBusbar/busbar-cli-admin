@@ -212,6 +212,12 @@ struct GlobalOpts {
     #[arg(long, global = true, value_name = "PATH")]
     output_secret_to: Option<std::path::PathBuf>,
 
+    /// Caller-supplied `Idempotency-Key` header for mutating operations (1..=128 of [A-Za-z0-9._:-]).
+    /// Retrying an uncertain mutation (such as `keys create` or `keys rotate`) with the same key
+    /// and identical arguments replays the original response within the gateway's replay window.
+    #[arg(long, global = true, value_name = "KEY")]
+    idempotency_key: Option<String>,
+
     /// Skip TLS certificate verification (DEV ONLY).
     #[arg(long, global = true)]
     insecure: bool,
@@ -466,6 +472,12 @@ fn run() -> Result<()> {
     {
         anyhow::bail!("--output-secret-to is only valid with `keys create` and `keys rotate`");
     }
+    let idempotency_key = g.idempotency_key.as_deref();
+    if idempotency_key.is_some() && !command_supports_idempotency_key(&cli.command) {
+        anyhow::bail!(
+            "--idempotency-key is only valid with mutating commands (keys create/rotate/revoke/delete, config apply, plugins install/reload)"
+        );
+    }
 
     if g.insecure && !suppress_token_warning {
         writeln!(
@@ -479,7 +491,10 @@ fn run() -> Result<()> {
         client_cert: g.client_cert.as_deref(),
         client_key: g.client_key.as_deref(),
     };
-    let c = Client::new(endpoint, &token, tls)?;
+    let mut c = Client::new(endpoint, &token, tls)?;
+    if let Some(key) = idempotency_key {
+        c = c.with_idempotency_key(key)?;
+    }
     drop(token);
     let json = g.json;
 
@@ -512,6 +527,19 @@ fn run() -> Result<()> {
             PluginsCmd::Reload => cmd_plugins_reload(&c, json),
         },
     }
+}
+
+fn command_supports_idempotency_key(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Keys(
+            KeysCmd::Create(_)
+                | KeysCmd::Rotate { .. }
+                | KeysCmd::Revoke { .. }
+                | KeysCmd::Delete { .. }
+        ) | Command::Config(ConfigCmd::Apply { .. })
+            | Command::Plugins(PluginsCmd::Install { .. } | PluginsCmd::Reload)
+    )
 }
 
 fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {

@@ -184,6 +184,24 @@ git -C "$WORK/core" replace -d "$real_core_commit"
 rm -f "$WORK/core/backdoor.txt"
 git -C "$WORK/core" reset -q --hard "$real_core_commit"
 
+# 11. Tracked modifications hidden behind git assume-unchanged or skip-worktree index flags
+# must be detected and refused before any cargo call.
+for flag in assume-unchanged skip-worktree; do
+  git -C "$WORK/core" update-index "--$flag" crates/busbar-core-admin/src/v1/json/openapi.json
+  printf '{"info":{"version":"1.6.0"},"hidden":"%s"}\n' "$flag" \
+    > "$WORK/core/crates/busbar-core-admin/src/v1/json/openapi.json"
+  # Sanity: plain git diff reports clean despite the modified tracked file.
+  git -C "$WORK/core" diff --quiet
+  : > "$WORK/calls"
+  if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+    echo "qualify-release validated a paired core checkout with $flag modification" >&2; exit 1
+  fi
+  grep -q 'hidden index flags' "$WORK/output"
+  [ ! -s "$WORK/calls" ]
+  git -C "$WORK/core" update-index "--no-$flag" crates/busbar-core-admin/src/v1/json/openapi.json
+  git -C "$WORK/core" checkout -q -- crates/busbar-core-admin/src/v1/json/openapi.json
+done
+
 for layout in root dist; do
   if [ "$layout" = dist ]; then
     mkdir -p "$WORK/core/dist/default"

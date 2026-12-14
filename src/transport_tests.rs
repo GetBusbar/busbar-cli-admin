@@ -618,36 +618,309 @@ fn spdx_expr_allowed(expr: &str, allowed: &[String]) -> bool {
     matches!(parse_or(&toks, &mut pos, allowed), Some(true)) && pos == toks.len()
 }
 
-fn extract_quoted_strings(input: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = input;
-    while let Some(start) = rest.find('"') {
-        rest = &rest[start + 1..];
-        let Some(end) = rest.find('"') else {
-            break;
-        };
-        out.push(rest[..end].to_string());
-        rest = &rest[end + 1..];
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TomlVal {
+    Str(String),
+    Bool(bool),
+    Num(String),
+    Array(Vec<TomlVal>),
+    Table(TomlTable),
+}
+
+type TomlTable = std::collections::BTreeMap<String, TomlVal>;
+
+struct TomlParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> TomlParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            src: input.as_bytes(),
+            pos: 0,
+        }
     }
-    out
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn skip_inline_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                self.pos += 1;
+            }
+            if self.peek() == Some(b'#') {
+                while let Some(b) = self.peek() {
+                    self.pos += 1;
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect(&mut self, ch: u8) -> Result<(), String> {
+        match self.peek() {
+            Some(b) if b == ch => {
+                self.pos += 1;
+                Ok(())
+            }
+            other => Err(format!(
+                "expected {:?} at byte {}, got {:?}",
+                ch as char,
+                self.pos,
+                other.map(|b| b as char)
+            )),
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        match self.peek() {
+            Some(b'"') => {
+                self.pos += 1;
+                let mut out = String::new();
+                while let Some(b) = self.peek() {
+                    self.pos += 1;
+                    match b {
+                        b'"' => return Ok(out),
+                        b'\\' => {
+                            let esc = self
+                                .peek()
+                                .ok_or_else(|| "unterminated escape in TOML string".to_string())?;
+                            self.pos += 1;
+                            match esc {
+                                b'"' => out.push('"'),
+                                b'\\' => out.push('\\'),
+                                b'n' => out.push('\n'),
+                                b'r' => out.push('\r'),
+                                b't' => out.push('\t'),
+                                other => {
+                                    return Err(format!(
+                                        "unsupported TOML escape \\{} at byte {}",
+                                        other as char, self.pos
+                                    ))
+                                }
+                            }
+                        }
+                        _ => {
+                            let start = self.pos - 1;
+                            while let Some(next) = self.peek() {
+                                if next == b'"' || next == b'\\' {
+                                    break;
+                                }
+                                self.pos += 1;
+                            }
+                            let chunk = std::str::from_utf8(&self.src[start..self.pos])
+                                .map_err(|e| format!("invalid UTF-8 in TOML string: {e}"))?;
+                            out.push_str(chunk);
+                        }
+                    }
+                }
+                Err("unterminated TOML basic string".to_string())
+            }
+            Some(b'\'') => {
+                self.pos += 1;
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b == b'\'' {
+                        let s = std::str::from_utf8(&self.src[start..self.pos])
+                            .map_err(|e| format!("invalid UTF-8 in TOML literal string: {e}"))?;
+                        self.pos += 1;
+                        return Ok(s.to_string());
+                    }
+                    self.pos += 1;
+                }
+                Err("unterminated TOML literal string".to_string())
+            }
+            _ => Err(format!("expected TOML string at byte {}", self.pos)),
+        }
+    }
+
+    fn parse_key(&mut self) -> Result<String, String> {
+        self.skip_inline_ws();
+        if matches!(self.peek(), Some(b'"' | b'\'')) {
+            return self.parse_string();
+        }
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(format!("expected TOML key at byte {}", self.pos));
+        }
+        Ok(std::str::from_utf8(&self.src[start..self.pos])
+            .expect("ASCII key")
+            .to_string())
+    }
+
+    fn parse_value(&mut self) -> Result<TomlVal, String> {
+        self.skip_ws_and_comments();
+        match self.peek() {
+            Some(b'"' | b'\'') => self.parse_string().map(TomlVal::Str),
+            Some(b'[') => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Ok(TomlVal::Array(items));
+                    }
+                    items.push(self.parse_value()?);
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(TomlVal::Array(items));
+                        }
+                        other => {
+                            return Err(format!(
+                                "expected ',' or ']' in TOML array at byte {}, got {:?}",
+                                self.pos,
+                                other.map(|b| b as char)
+                            ))
+                        }
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                let mut map = std::collections::BTreeMap::new();
+                loop {
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Ok(TomlVal::Table(map));
+                    }
+                    let key = self.parse_key()?;
+                    self.skip_inline_ws();
+                    self.expect(b'=')?;
+                    let val = self.parse_value()?;
+                    if map.insert(key.clone(), val).is_some() {
+                        return Err(format!("duplicate key `{key}` in TOML inline table"));
+                    }
+                    self.skip_ws_and_comments();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(TomlVal::Table(map));
+                        }
+                        other => {
+                            return Err(format!(
+                                "expected ',' or '}}' in TOML inline table at byte {}, got {:?}",
+                                self.pos,
+                                other.map(|b| b as char)
+                            ))
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if self.pos == start {
+                    return Err(format!("unexpected token in TOML at byte {}", self.pos));
+                }
+                let raw = std::str::from_utf8(&self.src[start..self.pos]).expect("ASCII bare val");
+                match raw {
+                    "true" => Ok(TomlVal::Bool(true)),
+                    "false" => Ok(TomlVal::Bool(false)),
+                    _ if raw.as_bytes()[0].is_ascii_digit()
+                        || matches!(raw.as_bytes()[0], b'+' | b'-') =>
+                    {
+                        Ok(TomlVal::Num(raw.to_string()))
+                    }
+                    _ => Err(format!("invalid TOML bare value `{raw}` at byte {start}")),
+                }
+            }
+            None => Err("unexpected EOF while parsing TOML value".to_string()),
+        }
+    }
+
+    fn parse_document(&mut self) -> Result<std::collections::BTreeMap<String, TomlTable>, String> {
+        let mut sections: std::collections::BTreeMap<String, TomlTable> =
+            std::collections::BTreeMap::new();
+        let mut current = String::new();
+        loop {
+            self.skip_ws_and_comments();
+            let Some(b) = self.peek() else {
+                break;
+            };
+            if b == b'[' {
+                self.pos += 1;
+                self.skip_inline_ws();
+                current = self.parse_key()?;
+                self.skip_inline_ws();
+                self.expect(b']')?;
+                sections.entry(current.clone()).or_default();
+                self.skip_inline_ws();
+                if matches!(self.peek(), Some(b'#')) {
+                    self.skip_ws_and_comments();
+                } else if !matches!(self.peek(), None | Some(b'\r' | b'\n')) {
+                    return Err(format!(
+                        "unexpected trailing token after [{current}] at byte {}",
+                        self.pos
+                    ));
+                }
+            } else {
+                let key = self.parse_key()?;
+                self.skip_inline_ws();
+                self.expect(b'=')?;
+                let val = self.parse_value()?;
+                let table = sections.entry(current.clone()).or_default();
+                if table.insert(key.clone(), val).is_some() {
+                    return Err(format!("duplicate TOML key `{current}.{key}`"));
+                }
+                self.skip_inline_ws();
+                if matches!(self.peek(), Some(b'#')) {
+                    self.skip_ws_and_comments();
+                } else if !matches!(self.peek(), None | Some(b'\r' | b'\n')) {
+                    return Err(format!(
+                        "unexpected trailing token after `{key}` at byte {}",
+                        self.pos
+                    ));
+                }
+            }
+        }
+        Ok(sections)
+    }
 }
 
-fn parse_inline_str(line: &str, key: &str) -> Option<String> {
-    let needle = format!("{key} = \"");
-    let after = line.split(&needle).nth(1)?;
-    let end = after.find('"')?;
-    Some(after[..end].to_string())
-}
-
-fn parse_inline_list(line: &str, key: &str) -> Vec<String> {
-    let needle = format!("{key} = [");
-    let Some(after) = line.split(&needle).nth(1) else {
-        return Vec::new();
+fn toml_str_list(val: &TomlVal, ctx: &str) -> Result<Vec<String>, String> {
+    let TomlVal::Array(items) = val else {
+        return Err(format!("{ctx} must be an array of strings"));
     };
-    let Some(end) = after.find(']') else {
-        return Vec::new();
-    };
-    extract_quoted_strings(&after[..end])
+    items
+        .iter()
+        .map(|item| match item {
+            TomlVal::Str(s) => Ok(s.clone()),
+            _ => Err(format!("{ctx} contains a non-string entry: {item:?}")),
+        })
+        .collect()
 }
 
 fn version_matches_prefix(version: &str, prefix: &str) -> bool {
@@ -664,81 +937,139 @@ struct DenyPolicy {
     skip_versions: Vec<(String, String)>,
     allowed_registries: Vec<String>,
     allowed_git: Vec<String>,
+    multiple_versions: String,
+    wildcards: String,
+    unknown_registry: String,
+    unknown_git: String,
 }
 
-fn parse_deny_toml(raw: &str) -> DenyPolicy {
-    let mut section = String::new();
-    let mut array_key = String::new();
-    let mut policy = DenyPolicy {
-        allowed_licenses: Vec::new(),
-        banned_crates: Vec::new(),
-        denied_features: Vec::new(),
-        skip_versions: Vec::new(),
-        allowed_registries: Vec::new(),
-        allowed_git: Vec::new(),
-    };
-    for raw_line in raw.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') && !line.contains('=') {
-            section = line[1..line.len() - 1].trim().to_string();
-            array_key.clear();
-            continue;
-        }
-        if !array_key.is_empty() {
-            if line == "]" {
-                array_key.clear();
-                continue;
-            }
-            match (section.as_str(), array_key.as_str()) {
-                ("licenses", "allow") => {
-                    policy.allowed_licenses.extend(extract_quoted_strings(line));
-                }
-                ("bans", "deny") => {
-                    if let Some(spec) = parse_inline_str(line, "crate") {
-                        let (name, ver) = match spec.split_once('@') {
-                            Some((n, v)) => (n.to_string(), Some(v.to_string())),
-                            None => (spec, None),
-                        };
-                        let wrappers = parse_inline_list(line, "wrappers");
-                        policy.banned_crates.push((name, ver, wrappers));
-                    }
-                }
-                ("bans", "features") => {
-                    if let Some(name) = parse_inline_str(line, "crate") {
-                        let denied = parse_inline_list(line, "deny");
-                        policy.denied_features.push((name, denied));
-                    }
-                }
-                ("bans", "skip") => {
-                    if let Some(spec) = parse_inline_str(line, "crate") {
-                        let (name, ver) = spec
-                            .split_once('@')
-                            .expect("deny.toml skip entry must be crate@version");
-                        policy
-                            .skip_versions
-                            .push((name.to_string(), ver.to_string()));
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if let Some((lhs, rhs)) = line.split_once('=') {
-            let key = lhs.trim();
-            let val = rhs.trim();
-            if val == "[" {
-                array_key = key.to_string();
-            } else if section == "sources" && key == "allow-registry" {
-                policy.allowed_registries = extract_quoted_strings(val);
-            } else if section == "sources" && key == "allow-git" {
-                policy.allowed_git = extract_quoted_strings(val);
-            }
+fn parse_deny_toml(raw: &str) -> Result<DenyPolicy, String> {
+    let sections = TomlParser::new(raw).parse_document()?;
+    for sec in sections.keys() {
+        if !matches!(sec.as_str(), "licenses" | "bans" | "sources") {
+            return Err(format!(
+                "unsupported or unenforced deny.toml section [{sec}]"
+            ));
         }
     }
-    policy
+    let licenses = sections
+        .get("licenses")
+        .ok_or_else(|| "deny.toml missing [licenses] section".to_string())?;
+    let allowed_licenses = toml_str_list(
+        licenses
+            .get("allow")
+            .ok_or_else(|| "deny.toml missing [licenses].allow".to_string())?,
+        "[licenses].allow",
+    )?;
+
+    let bans = sections
+        .get("bans")
+        .ok_or_else(|| "deny.toml missing [bans] section".to_string())?;
+    let req_str = |table: &std::collections::BTreeMap<String, TomlVal>,
+                   key: &str,
+                   ctx: &str|
+     -> Result<String, String> {
+        match table.get(key) {
+            Some(TomlVal::Str(s)) => Ok(s.clone()),
+            _ => Err(format!("{ctx} missing string key `{key}`")),
+        }
+    };
+    let multiple_versions = req_str(bans, "multiple-versions", "[bans]")?;
+    let wildcards = req_str(bans, "wildcards", "[bans]")?;
+
+    let mut banned_crates = Vec::new();
+    let TomlVal::Array(deny_items) = bans
+        .get("deny")
+        .ok_or_else(|| "deny.toml missing [bans].deny".to_string())?
+    else {
+        return Err("[bans].deny must be an array".to_string());
+    };
+    for (idx, item) in deny_items.iter().enumerate() {
+        let TomlVal::Table(tbl) = item else {
+            return Err(format!("[bans].deny[{idx}] must be an inline table"));
+        };
+        let spec = req_str(tbl, "crate", &format!("[bans].deny[{idx}]"))?;
+        let (name, ver) = match spec.split_once('@') {
+            Some((n, v)) => (n.to_string(), Some(v.to_string())),
+            None => (spec, None),
+        };
+        let wrappers = match tbl.get("wrappers") {
+            Some(v) => toml_str_list(v, &format!("[bans].deny[{idx}].wrappers"))?,
+            None => Vec::new(),
+        };
+        banned_crates.push((name, ver, wrappers));
+    }
+
+    let mut denied_features = Vec::new();
+    let TomlVal::Array(feat_items) = bans
+        .get("features")
+        .ok_or_else(|| "deny.toml missing [bans].features".to_string())?
+    else {
+        return Err("[bans].features must be an array".to_string());
+    };
+    for (idx, item) in feat_items.iter().enumerate() {
+        let TomlVal::Table(tbl) = item else {
+            return Err(format!("[bans].features[{idx}] must be an inline table"));
+        };
+        let name = req_str(tbl, "crate", &format!("[bans].features[{idx}]"))?;
+        let denied = toml_str_list(
+            tbl.get("deny")
+                .ok_or_else(|| format!("[bans].features[{idx}] missing `deny` array"))?,
+            &format!("[bans].features[{idx}].deny"),
+        )?;
+        if denied.is_empty() {
+            return Err(format!("[bans].features[{idx}].deny must not be empty"));
+        }
+        denied_features.push((name, denied));
+    }
+
+    let mut skip_versions = Vec::new();
+    if let Some(skip_val) = bans.get("skip") {
+        let TomlVal::Array(skip_items) = skip_val else {
+            return Err("[bans].skip must be an array".to_string());
+        };
+        for (idx, item) in skip_items.iter().enumerate() {
+            let TomlVal::Table(tbl) = item else {
+                return Err(format!("[bans].skip[{idx}] must be an inline table"));
+            };
+            let spec = req_str(tbl, "crate", &format!("[bans].skip[{idx}]"))?;
+            let (name, ver) = spec
+                .split_once('@')
+                .ok_or_else(|| format!("[bans].skip[{idx}].crate must be crate@version"))?;
+            skip_versions.push((name.to_string(), ver.to_string()));
+        }
+    }
+
+    let sources = sections
+        .get("sources")
+        .ok_or_else(|| "deny.toml missing [sources] section".to_string())?;
+    let unknown_registry = req_str(sources, "unknown-registry", "[sources]")?;
+    let unknown_git = req_str(sources, "unknown-git", "[sources]")?;
+    let allowed_registries = toml_str_list(
+        sources
+            .get("allow-registry")
+            .ok_or_else(|| "deny.toml missing [sources].allow-registry".to_string())?,
+        "[sources].allow-registry",
+    )?;
+    let allowed_git = toml_str_list(
+        sources
+            .get("allow-git")
+            .ok_or_else(|| "deny.toml missing [sources].allow-git".to_string())?,
+        "[sources].allow-git",
+    )?;
+
+    Ok(DenyPolicy {
+        allowed_licenses,
+        banned_crates,
+        denied_features,
+        skip_versions,
+        allowed_registries,
+        allowed_git,
+        multiple_versions,
+        wildcards,
+        unknown_registry,
+        unknown_git,
+    })
 }
 
 fn check_source_allowed(source: Option<&str>, policy: &DenyPolicy) -> bool {
@@ -818,16 +1149,11 @@ fn manifest_has_wildcard_dependency(raw: &str) -> bool {
 fn deny_toml_policy_is_enforced_across_all_builds() {
     let deny_raw =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/deny.toml")).unwrap();
-    assert!(
-        !deny_raw.contains("[advisories]"),
-        "deny.toml must not declare sections that CI cannot enforce"
-    );
-    assert!(deny_raw.contains("unknown-registry = \"deny\""));
-    assert!(deny_raw.contains("unknown-git = \"deny\""));
-    assert!(deny_raw.contains("multiple-versions = \"deny\""));
-    assert!(deny_raw.contains("wildcards = \"deny\""));
-
-    let policy = parse_deny_toml(&deny_raw);
+    let policy = parse_deny_toml(&deny_raw).expect("parse deny.toml");
+    assert_eq!(policy.unknown_registry, "deny");
+    assert_eq!(policy.unknown_git, "deny");
+    assert_eq!(policy.multiple_versions, "deny");
+    assert_eq!(policy.wildcards, "deny");
     assert!(!policy.allowed_licenses.is_empty());
     assert!(!policy.banned_crates.is_empty());
     assert!(!policy.denied_features.is_empty());
@@ -1054,7 +1380,49 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
 fn deny_toml_policy_evaluators_reject_violations() {
     let deny_raw =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/deny.toml")).unwrap();
-    let policy = parse_deny_toml(&deny_raw);
+    let policy = parse_deny_toml(&deny_raw).expect("parse deny.toml");
+
+    // Compact/reformatted TOML (no spaces around `=`, single quotes, inline arrays) must parse
+    // identically without silently dropping any rule, and malformed entries must fail closed.
+    let compact = r#"
+[licenses]
+allow=['MIT',"Apache-2.0"]
+[bans]
+multiple-versions="deny"
+wildcards='deny'
+deny=[{crate="ring",reason="no ring"},{crate='aws-lc-rs',wrappers=['busbar-admin']}]
+features=[{crate="reqwest",deny=["http3",'default-tls']}]
+skip=[{crate="syn@2"}]
+[sources]
+unknown-registry="deny"
+unknown-git='deny'
+allow-registry=["https://github.com/rust-lang/crates.io-index"]
+allow-git=[]
+"#;
+    let parsed_compact = parse_deny_toml(compact).expect("compact valid TOML must parse");
+    assert_eq!(parsed_compact.allowed_licenses, vec!["MIT", "Apache-2.0"]);
+    assert_eq!(parsed_compact.banned_crates.len(), 2);
+    assert_eq!(parsed_compact.banned_crates[0].0, "ring");
+    assert_eq!(parsed_compact.banned_crates[1].2, vec!["busbar-admin"]);
+    assert_eq!(
+        parsed_compact.denied_features,
+        vec![(
+            "reqwest".to_string(),
+            vec!["http3".to_string(), "default-tls".to_string()]
+        )]
+    );
+    assert!(
+        parse_deny_toml(&compact.replace(r#"crate="ring""#, r#"name="ring""#)).is_err(),
+        "malformed [bans].deny entry missing `crate` must fail closed instead of dropping the ban"
+    );
+    assert!(
+        parse_deny_toml(&compact.replace(r#"deny=["http3",'default-tls']"#, "deny=[]")).is_err(),
+        "empty [bans].features deny list must fail closed"
+    );
+    assert!(
+        parse_deny_toml(&format!("{compact}\n[advisories]\nignore=[]\n")).is_err(),
+        "unenforced section in deny.toml must fail closed"
+    );
 
     // Sources: crates.io allowed; git and unknown registries refused.
     assert!(check_source_allowed(

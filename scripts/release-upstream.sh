@@ -259,7 +259,11 @@ if git -C "$ROOT" rev-parse -q --verify "refs/tags/$next" >/dev/null; then
   echo "derived next release tag $next already exists locally" >&2
   exit 1
 fi
-if git -C "$ROOT" ls-remote --tags origin "refs/tags/$next" | awk -v r="refs/tags/$next" '$2 == r { found = 1 } END { exit !found }'; then
+remote_next=$(git -C "$ROOT" ls-remote --tags origin "refs/tags/$next") || {
+  echo "failed to query origin tags for $next" >&2
+  exit 1
+}
+if printf '%s\n' "$remote_next" | awk -v r="refs/tags/$next" '$2 == r { found = 1 } END { exit !found }'; then
   echo "derived next release tag $next already exists on origin" >&2
   exit 1
 fi

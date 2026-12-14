@@ -1873,6 +1873,81 @@ fn deadline_writer_never_mutates_shared_fd_nonblock_flag() {
 
 #[cfg(unix)]
 #[test]
+fn interruptible_write_bounds_blocked_shared_fd_without_mutating_flags() {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let fifo = tmp("raced-post-poll.fifo");
+    nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let mut filler = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OFlag::O_NONBLOCK.bits())
+        .open(&fifo)
+        .unwrap();
+    let block = [b'a'; 4096];
+    let mut filled = 0usize;
+    while let Ok(n) = filler.write(&block) {
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    while let Ok(n) = filler.write(b"b") {
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    let blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let shared_dup = blocking_writer.try_clone().unwrap();
+    let shared_fd = shared_dup.as_raw_fd();
+    assert!(
+        !OFlag::from_bits_retain(fcntl(shared_fd, FcntlArg::F_GETFL).unwrap())
+            .contains(OFlag::O_NONBLOCK)
+    );
+    // Bypass poll(POLLOUT) and call write_once_interruptible directly on a full blocking FIFO to
+    // simulate another writer filling the pipe between poll() and write(2).
+    let start = std::time::Instant::now();
+    let err = write_once_interruptible(
+        &blocking_writer,
+        b"canary-post-poll",
+        start + std::time::Duration::from_millis(80),
+        "raced fifo",
+    )
+    .expect_err("blocking write on full FIFO must abort at deadline via SIGUSR2");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err:#}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "interruptible write must return promptly at deadline"
+    );
+    assert!(
+        !OFlag::from_bits_retain(fcntl(shared_fd, FcntlArg::F_GETFL).unwrap())
+            .contains(OFlag::O_NONBLOCK),
+        "interruptible write must never set O_NONBLOCK on the shared open file description"
+    );
+    let mut drained = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = filler.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        drained.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(
+        drained.len(),
+        filled,
+        "no bytes may be emitted after interruptible write timeout"
+    );
+    assert!(
+        !drained.windows(6).any(|w| w == b"canary"),
+        "credential bytes must never arrive after timeout"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn stderr_diagnostic_write_times_out_on_stalled_pipe() {
     use nix::fcntl::OFlag;
     use std::os::unix::fs::OpenOptionsExt as _;

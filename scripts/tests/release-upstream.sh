@@ -133,7 +133,10 @@ SH
   # Pre-commit refusal rolls back refreshed files to pre-run HEAD so they stay in sync and retryable.
   [ "$(cat "$WORK/client/.busbar-core")" = "$orig_core_ver" ]
   [ "$(jq -er '.info.version' "$WORK/client/openapi.json")" = "$orig_core_ver" ]
-  if grep -Eq '^git (tag|push|commit|add)( |$)' "$RELEASE_CALLS"; then
+  cmp -s "$WORK/client/Cargo.toml" "$ROOT/Cargo.toml"
+  cmp -s "$WORK/client/Cargo.lock" "$ROOT/Cargo.lock"
+  if grep -Eq '^git (push|commit|add)( |$)' "$RELEASE_CALLS" \
+    || grep -E '^git tag( |$)' "$RELEASE_CALLS" | grep -qv '^git tag -l '; then
     cat "$RELEASE_CALLS"; echo 'release mutation reached after qualification refusal' >&2; exit 1
   fi
 done

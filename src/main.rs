@@ -1468,9 +1468,10 @@ impl<'a> SecretSink<'a> {
             if non_regular_inherited {
                 #[cfg(unix)]
                 {
-                    let mut buf = Zeroizing::new(Vec::new());
+                    let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(4096));
                     {
-                        let mut sanitized = JsonSanitizingWriter::new(&mut *buf);
+                        let mut sanitized =
+                            JsonSanitizingWriter::new(ZeroizingBufWriter::new(&mut *buf));
                         serde_json::to_writer_pretty(&mut sanitized, view)
                             .context("writing credential JSON")?;
                         sanitized
@@ -1676,7 +1677,9 @@ fn write_inherited_with_deadline(
         let remaining = deadline
             .checked_duration_since(std::time::Instant::now())
             .filter(|d| !d.is_zero())
-            .ok_or_else(|| anyhow!("timed out writing credential to inherited descriptor"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!("timed out writing credential to inherited descriptor")
+            })?;
         let ms = u16::try_from(remaining.as_millis().max(1)).unwrap_or(u16::MAX);
         let mut fds = [PollFd::new(file.as_fd(), PollFlags::POLLOUT)];
         match poll(&mut fds, PollTimeout::from(ms)) {

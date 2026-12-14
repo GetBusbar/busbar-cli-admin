@@ -1749,6 +1749,7 @@ fn inherited_non_regular_sink_times_out_when_pipe_buffer_is_full() {
         .unwrap();
     let block = [b'a'; 4096];
     while filler.write(&block).is_ok_and(|n| n > 0) {}
+    while filler.write(&[b'b']).is_ok_and(|n| n > 0) {}
     let mut blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
     let start = std::time::Instant::now();
     let err = write_inherited_with_deadline(

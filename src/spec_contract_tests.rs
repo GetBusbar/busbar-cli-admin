@@ -557,6 +557,7 @@ fn sample_key_view() -> KeyView {
         enabled: true,
         created_at: 0,
         etag: Some("\"k-1\"".into()),
+        allow_caller_credential: Some(vec!["*".into()]),
         grants,
     }
 }

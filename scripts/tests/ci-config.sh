@@ -125,8 +125,10 @@ done
 printf 'job:\n  tags: [\n    "linux${BUSBAR_POOL_SUFFIX}", # protected\n    "native-protected"\n  ]\n' > "$tmp_ci/good.yml"
 bash "$ROOT/scripts/ci/check-pool-tags.sh" "$tmp_ci/good.yml" || refuse "check-pool-tags.sh rejected valid multiline protected tag fixture"
 
-# Protected-ref include must cover EVERY job whose effective tags interpolate BUSBAR_POOL_SUFFIX
-# so protected refs never fall back to shared runners if the group variable is missing.
+# Protected-ref include must bind EVERY job whose effective tags interpolate BUSBAR_POOL_SUFFIX
+# to a literal *-protected runner tag (no variable interpolation) and must not be shadowed by a
+# job-level `tags:` key in .gitlab-ci.yml, so even an empty project/pipeline BUSBAR_POOL_SUFFIX
+# override can never route protected jobs onto shared runners.
 GUARD="$ROOT/.gitlab/ci/protected-unix-guard.yml"
 [ -f "$GUARD" ] || refuse "missing .gitlab/ci/protected-unix-guard.yml"
 bash "$ROOT/scripts/ci/check-pool-tags.sh" "$GUARD" || refuse "check-pool-tags.sh rejected .gitlab/ci/protected-unix-guard.yml"
@@ -138,21 +140,34 @@ ruby -rpsych -e '
   reserved = %w[include workflow stages default variables cache services image before_script after_script pages]
   default_tags = Array(ci_doc.dig("default", "tags")).map(&:to_s)
   missing = []
+  shadowed = []
   overridden = []
   ci_doc.each do |name, cfg|
     next if reserved.include?(name) || name.start_with?(".") || !cfg.is_a?(Hash)
-    tags = cfg.key?("tags") ? Array(cfg["tags"]).map(&:to_s) : default_tags
+    ext_tags = []
+    if cfg.key?("extends")
+      Array(cfg["extends"]).each do |parent|
+        p = ci_doc[parent.to_s]
+        ext_tags = Array(p["tags"]).map(&:to_s) if p.is_a?(Hash) && p.key?("tags")
+      end
+    end
+    tags = cfg.key?("tags") ? Array(cfg["tags"]).map(&:to_s) : (ext_tags.empty? ? default_tags : ext_tags)
     next unless tags.any? { |t| t.include?("BUSBAR_POOL_SUFFIX") }
-    # In GitLab CI, job-level variables in the main YAML override included job variables.
+    if cfg.key?("tags")
+      shadowed << name
+    end
     job_vars = cfg["variables"]
     if job_vars.is_a?(Hash) && job_vars.key?("BUSBAR_POOL_SUFFIX") && job_vars["BUSBAR_POOL_SUFFIX"] != "-protected"
       overridden << "#{name}=#{job_vars["BUSBAR_POOL_SUFFIX"].inspect}"
     end
+    g_tags = guard_doc.is_a?(Hash) ? Array(guard_doc.dig(name, "tags")).map(&:to_s) : []
+    want_tags = tags.map { |t| t.gsub("${BUSBAR_POOL_SUFFIX}", "-protected") }
     val = guard_doc.is_a?(Hash) ? guard_doc.dig(name, "variables", "BUSBAR_POOL_SUFFIX") : nil
-    missing << name unless val == "-protected"
+    missing << name unless val == "-protected" && g_tags == want_tags && g_tags.all? { |t| t.end_with?("-protected") && !t.include?("$") }
   end
-  unless missing.empty? && overridden.empty?
-    warn "FAIL: .gitlab/ci/protected-unix-guard.yml missing BUSBAR_POOL_SUFFIX: \"-protected\" for job(s): #{missing.join(", ")}" unless missing.empty?
+  unless missing.empty? && shadowed.empty? && overridden.empty?
+    warn "FAIL: .gitlab/ci/protected-unix-guard.yml missing literal *-protected tags or BUSBAR_POOL_SUFFIX: \"-protected\" for job(s): #{missing.join(", ")}" unless missing.empty?
+    warn "FAIL: .gitlab-ci.yml sets direct job-level tags: shadowing protected-unix-guard.yml for job(s): #{shadowed.join(", ")}" unless shadowed.empty?
     warn "FAIL: .gitlab-ci.yml overrides BUSBAR_POOL_SUFFIX at job level (takes precedence over include): #{overridden.join(", ")}" unless overridden.empty?
     exit 1
   end

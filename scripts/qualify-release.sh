@@ -121,6 +121,34 @@ git -C "$CORE" show "$core_head:$paired_rel" | cmp -s - "$paired" || {
   echo "paired core spec does not match .busbar-core" >&2; exit 1;
 }
 
+# Isolate Cargo configuration discovery so developer-level `.cargo/config.toml` path/patch/source
+# overrides (in $CARGO_HOME, $HOME/.cargo, or any ancestor directory above $ROOT or $CORE) can
+# never substitute local dependencies during release qualification.
+for tree in "$ROOT" "$CORE"; do
+  anc=$(dirname "$(cd "$tree" && pwd -P)")
+  while :; do
+    for cfg in "$anc/.cargo/config" "$anc/.cargo/config.toml"; do
+      if [ -e "$cfg" ]; then
+        echo "refusing ancestor Cargo config outside signed checkout: $cfg" >&2
+        exit 1
+      fi
+    done
+    parent=$(dirname "$anc")
+    [ "$parent" = "$anc" ] && break
+    anc=$parent
+  done
+done
+for v in $(env | awk -F= '/^CARGO_(PATHS|PATCH_|SOURCE_|REGISTRIES_)/ {print $1}'); do
+  unset "$v"
+done
+orig_cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+isolated_cargo_home=$(mktemp -d)
+trap 'rm -rf "$isolated_cargo_home"' EXIT
+for sub in registry git bin; do
+  [ -e "$orig_cargo_home/$sub" ] && ln -s "$orig_cargo_home/$sub" "$isolated_cargo_home/$sub"
+done
+export CARGO_HOME="$isolated_cargo_home"
+
 # These tests read the refreshed JSON; compiling the hand-written client does not.
 BUSBAR_SPEC="$PWD/openapi.json" cargo test --locked spec_contract -- --nocapture
 BUSBAR_SPEC="$paired" cargo test --locked spec_contract -- --nocapture

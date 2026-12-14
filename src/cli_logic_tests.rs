@@ -1647,6 +1647,10 @@ fn secret_sink_reports_error_when_parent_directory_moved_before_publish() {
         "unexpected error: {rendered}"
     );
     assert!(
+        !rendered.contains("no verified recovery file"),
+        "already-published moved directory must not contradict itself with staging-absent replay advice: {rendered}"
+    );
+    assert!(
         moved_dir.join("cred.json").exists(),
         "credential must still have been published safely in the original directory handle"
     );

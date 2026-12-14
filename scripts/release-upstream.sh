@@ -181,17 +181,31 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   [ -n "$current" ] || {
     echo "cannot determine current package version from Cargo.toml" >&2; exit 1;
   }
-  # Always retry publication of an already-committed release HEAD (even when --new-release was
-  # passed) so retrying after a failed push never skips the uncommitted tag to the next patch.
+  # Retry publication of an already-committed release HEAD unless --new-release was requested AND
+  # the exact verified local signed tag is already published on origin (in which case fall through
+  # to bump and cut the next patch release).
   if [ "$(git -C "$ROOT" log -1 --format=%s)" = "release: $current — refresh openapi.json to busbar $CORE_TAG" ]; then
-    bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
-    [ "$(git -C "$ROOT" rev-parse HEAD)" = "$candidate_commit" ] || {
-      echo "HEAD moved during release qualification" >&2; exit 1;
-    }
-    committed=1
-    publish_release "$current" "$candidate_commit"
-    echo "::notice::ensured publication of $current"
-    exit 0
+    already_published=0
+    if [ "$NEW_RELEASE" -eq 1 ] \
+      && git -C "$ROOT" rev-parse -q --verify "refs/tags/$current" >/dev/null 2>&1 \
+      && verify_release_tag "$current" "$candidate_commit" >/dev/null 2>&1; then
+      local_tag_obj=$(git -C "$ROOT" rev-parse "refs/tags/$current")
+      remote_tag_line=$(git -C "$ROOT" ls-remote --tags origin "refs/tags/$current" 2>/dev/null || true)
+      remote_tag_obj=$(printf '%s\n' "$remote_tag_line" | awk -v ref="refs/tags/$current" '$2 == ref { print $1; exit }')
+      if [ -n "$remote_tag_obj" ] && [ "$remote_tag_obj" = "$local_tag_obj" ]; then
+        already_published=1
+      fi
+    fi
+    if [ "$already_published" -eq 0 ]; then
+      bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
+      [ "$(git -C "$ROOT" rev-parse HEAD)" = "$candidate_commit" ] || {
+        echo "HEAD moved during release qualification" >&2; exit 1;
+      }
+      committed=1
+      publish_release "$current" "$candidate_commit"
+      echo "::notice::ensured publication of $current"
+      exit 0
+    fi
   fi
   if [ "$NEW_RELEASE" -eq 0 ]; then
     # Spec and core pin match HEAD, but HEAD is not the release commit (for example, a later

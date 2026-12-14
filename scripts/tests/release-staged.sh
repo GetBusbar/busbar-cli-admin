@@ -38,6 +38,8 @@ exit 2
 SH
 cat > "$WORK/bin/cargo" <<'SH'
 #!/usr/bin/env bash
+[ -z "${RUSTC:-}" ] || { echo "inherited RUSTC leaked into release-upstream cargo: $RUSTC" >&2; exit 19; }
+[ -z "${RUSTUP_TOOLCHAIN:-}" ] || { echo "inherited RUSTUP_TOOLCHAIN leaked into release-upstream cargo" >&2; exit 19; }
 if [ "${STAGED_FAIL_CARGO:-0}" = 1 ]; then
   echo "simulated cargo failure" >&2
   exit 18
@@ -89,7 +91,7 @@ printf '{"info":{"version":"1.6.0"}}\n' > "$WORK/spec.json"
 # 1. Staged changes are refused in preflight before qualification.
 printf 'private work\n' > "$WORK/client/unrelated"
 git -C "$WORK/client" add unrelated
-if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/refusal.log" 2>&1; then
+if (cd "$WORK/client" && RUSTC=/rogue/rustc RUSTUP_TOOLCHAIN=rogue bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/refusal.log" 2>&1; then
   echo 'release accepted staged work' >&2; exit 1
 fi
 grep -q 'staged changes must be unstaged before releasing' "$WORK/refusal.log"
@@ -97,7 +99,7 @@ grep -q 'staged changes must be unstaged before releasing' "$WORK/refusal.log"
 
 # 2. Untracked inputs outside /target/ are refused in preflight.
 git -C "$WORK/client" reset -q -- unrelated
-if (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/untracked.log" 2>&1; then
+if (cd "$WORK/client" && RUSTC=/rogue/rustc RUSTUP_TOOLCHAIN=rogue bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/untracked.log" 2>&1; then
   echo 'release accepted untracked input' >&2; exit 1
 fi
 grep -q 'untracked inputs outside /target/' "$WORK/untracked.log"
@@ -126,7 +128,7 @@ grep -qx 'version = "0.2.3"' "$WORK/client/Cargo.toml"
 
 # 4. Immediate retry on the clean checkout succeeds with portable manifest edit and signed tag.
 : > "$WORK/calls"
-(cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core")
+(cd "$WORK/client" && RUSTC=/rogue/rustc RUSTUP_TOOLCHAIN=rogue bash scripts/release-upstream.sh v1.6.0 "$WORK/core")
 grep -qx qualified "$WORK/calls"
 grep -qx pushed "$WORK/calls"
 [ "$(git -C "$WORK/client" log -1 --format=%s)" = 'release: v0.2.4 — refresh openapi.json to busbar v1.6.0' ]

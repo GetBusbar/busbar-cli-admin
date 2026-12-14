@@ -31,11 +31,30 @@ grep -E '^  retry:' "$CI" | grep -q 'stuck_or_timeout_failure' && refuse "defaul
 grep -q '"qa"' "$CI" && grep -q '"main"' "$CI" || refuse "no pipeline for pushes to qa/main"
 grep -q 'CI_COMMIT_TAG' "$CI" || refuse "no pipeline for tags"
 
-# Owner directive #50: CI runs only when expected. Never-guards: only v* release tags, and branch pushes only on
-# dev, qa, main and the merge train (archive/* tags and feature-branch pushes get no pipeline).
-grep -Fq -- "- if: '\$CI_COMMIT_TAG && \$CI_COMMIT_TAG !~ /^v[0-9]/'" "$CI" || refuse "workflow lacks the never-guard for non-release tags"
-grep -Fq -- "- if: '\$CI_PIPELINE_SOURCE == \"push\" && \$CI_COMMIT_BRANCH && \$CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\\/.+)\$/'" "$CI" || refuse "workflow lacks the never-guard for pushes to other branches"
-grep -Fq -- "- if: '\$CI_COMMIT_BRANCH =~ /^train\\/.+\$/'" "$CI" || refuse "workflow lacks an acceptance rule for train/* merge-train branches"
+# Owner directive #50: CI runs only when expected. Verify workflow.rules structurally so both
+# condition AND action (`when: never`) are asserted together on parsed YAML.
+ruby -rpsych -e '
+  doc = Psych.safe_load(File.read(ARGV[0]))
+  rules = Array(doc.dig("workflow", "rules"))
+  has_tag_never = rules.any? do |r|
+    r.is_a?(Hash) &&
+      r["if"] == "$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v[0-9]/" &&
+      r["when"] == "never"
+  end
+  has_branch_never = rules.any? do |r|
+    r.is_a?(Hash) &&
+      r["if"] == "$CI_PIPELINE_SOURCE == \"push\" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\\/.+)$/" &&
+      r["when"] == "never"
+  end
+  has_train_accept = rules.any? do |r|
+    r.is_a?(Hash) &&
+      r["if"] == "$CI_COMMIT_BRANCH =~ /^train\\/.+$/" &&
+      r["when"] != "never"
+  end
+  abort "FAIL: workflow.rules lacks never-guard (if + when: never) for non-release tags" unless has_tag_never
+  abort "FAIL: workflow.rules lacks never-guard (if + when: never) for non-protected branch pushes" unless has_branch_never
+  abort "FAIL: workflow.rules lacks acceptance rule for train/* merge-train branches" unless has_train_accept
+' "$CI" || fail=1
 
 # FIPS positive gate: CI must compile and test the real FIPS-only feature set.
 grep -Fq -- "cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings" "$CI" || refuse "CI does not run clippy on the FIPS-only feature set"

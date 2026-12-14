@@ -158,7 +158,13 @@ mv "$fresh" "$ROOT/openapi.json"
 printf '%s\n' "$CORE_VER" > "$ROOT/.busbar-core"
 
 if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
-  current=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"/v\1/p' Cargo.toml | head -n1)
+  current=$(awk '
+    BEGIN { in_pkg = 0 }
+    /^\[/ { in_pkg = ($0 == "[package]") }
+    in_pkg && /^version = "[0-9]+\.[0-9]+\.[0-9]+"/ {
+      sub(/^version = "/, ""); sub(/".*$/, ""); print "v" $0; exit
+    }
+  ' "$ROOT/Cargo.toml")
   [ -n "$current" ] || {
     echo "cannot determine current package version from Cargo.toml" >&2; exit 1;
   }
@@ -213,8 +219,8 @@ read -r latest < <(git -C "$ROOT" tag -l 'v*' --sort=-v:refname) || true
 }
 next="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1))"
 if git -C "$ROOT" rev-parse -q --verify "refs/tags/$next" >/dev/null; then
-  echo "::notice::$next already exists -> idempotent no-op"
-  exit 0
+  echo "derived next release tag $next already exists locally" >&2
+  exit 1
 fi
 nver=${next#v}
 bump_manifest_version "$nver"

@@ -715,7 +715,9 @@ impl Client {
     /// `GET /api/v1/admin/kinds?category=plane` — discover every declared plane's `grant_field`
     /// (`allowed_<root term>`), paginating across all pages.
     pub fn plane_grant_fields(&self) -> Result<Vec<String>> {
+        const MAX_PLANE_GRANT_FIELDS: usize = 4096;
         let mut fields = Vec::new();
+        let mut seen_fields = std::collections::BTreeSet::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::BTreeSet::new();
         let mut pages = 0usize;
@@ -733,7 +735,11 @@ impl Client {
             let page: KindsPage = Self::decode(resp)?;
             for item in page.items {
                 if let Some(field) = item.grant_field {
-                    if is_plane_grant_field(&field) && !fields.contains(&field) {
+                    if is_plane_grant_field(&field) && seen_fields.insert(field.clone()) {
+                        anyhow::ensure!(
+                            fields.len() < MAX_PLANE_GRANT_FIELDS,
+                            "GET /kinds returned more than {MAX_PLANE_GRANT_FIELDS} plane grant fields"
+                        );
                         fields.push(field);
                     }
                 }

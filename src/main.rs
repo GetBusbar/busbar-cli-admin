@@ -962,12 +962,10 @@ fn cmd_keys_create(
     } else {
         &mut stderr
     };
-    let declared_grant_fields =
-        if a.allow_all || a.no_pools || !a.allowed_pools.is_empty() || !a.grants.is_empty() {
-            c.plane_grant_fields()?
-        } else {
-            Vec::new()
-        };
+    // Always verify Busbar 1.6.0 plane-grant discovery via `GET /kinds?category=plane` before
+    // minting. On pre-1.6.0 gateways (where `/kinds` is absent), omitting `allowed_pools` meant
+    // all pools rather than no access; failing closed here prevents an unintended all-pools grant.
+    let declared_grant_fields = c.plane_grant_fields()?;
     let req = build_create_key_req(a, &declared_grant_fields, warnings)?;
     let created = c.create_key(&req)?;
     render_created(&created, json, sink.as_mut(), &mut std::io::stdout().lock())
@@ -1461,7 +1459,33 @@ impl<'a> SecretSink<'a> {
         let staging = self.staging.take();
         let mut published = false;
         let result = (|| -> Result<()> {
-            {
+            #[cfg(unix)]
+            let non_regular_inherited =
+                staging.is_none() && !self.file.metadata().map(|m| m.is_file()).unwrap_or(false);
+            #[cfg(not(unix))]
+            let non_regular_inherited = false;
+
+            if non_regular_inherited {
+                #[cfg(unix)]
+                {
+                    let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(4096));
+                    {
+                        let mut sanitized =
+                            JsonSanitizingWriter::new(ZeroizingBufWriter::new(&mut *buf));
+                        serde_json::to_writer_pretty(&mut sanitized, view)
+                            .context("writing credential JSON")?;
+                        sanitized
+                            .write_all(b"\n")
+                            .context("writing credential newline")?;
+                        sanitized.flush().context("flushing credential output")?;
+                    }
+                    write_inherited_with_deadline(
+                        &mut self.file,
+                        &buf,
+                        INHERITED_SINK_WRITE_TIMEOUT,
+                    )?;
+                }
+            } else {
                 // Buffered (and wiped) like stdout JSON, with consistent DEL/C1/bidi escaping
                 // even when writing directly to an inherited terminal descriptor (/dev/fd/1).
                 let mut sanitized =
@@ -1629,6 +1653,62 @@ impl Drop for SecretSink<'_> {
             directory.remove(staging);
         }
     }
+}
+
+#[cfg(unix)]
+const INHERITED_SINK_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Write `data` to an inherited non-regular Unix descriptor (pipe, FIFO, socket, or terminal)
+/// under a bounded deadline using `poll(POLLOUT)` and POSIX `PIPE_BUF`-sized (512-byte) chunks so
+/// a stalled reader can never hang credential delivery indefinitely without mutating `O_NONBLOCK`
+/// on the shared open file description.
+#[cfg(unix)]
+fn write_inherited_with_deadline(
+    file: &mut std::fs::File,
+    data: &[u8],
+    timeout: std::time::Duration,
+) -> Result<()> {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use std::os::fd::AsFd as _;
+    const PIPE_CHUNK: usize = 512;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                anyhow::anyhow!("timed out writing credential to inherited descriptor")
+            })?;
+        let ms = u16::try_from(remaining.as_millis().max(1)).unwrap_or(u16::MAX);
+        let mut fds = [PollFd::new(file.as_fd(), PollFlags::POLLOUT)];
+        match poll(&mut fds, PollTimeout::from(ms)) {
+            Ok(0) => anyhow::bail!("timed out writing credential to inherited descriptor"),
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => {
+                return Err(
+                    anyhow::Error::new(e).context("polling inherited credential descriptor")
+                );
+            }
+        }
+        let revents = fds[0].revents().unwrap_or(PollFlags::empty());
+        if revents.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+            && !revents.contains(PollFlags::POLLOUT)
+        {
+            anyhow::bail!(
+                "inherited credential descriptor became unwritable (broken pipe or error)"
+            );
+        }
+        let end = (offset + PIPE_CHUNK).min(data.len());
+        match file.write(&data[offset..end]) {
+            Ok(0) => anyhow::bail!("inherited credential descriptor accepted zero bytes"),
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(anyhow::Error::new(e).context("writing credential output")),
+        }
+    }
+    Ok(())
 }
 
 fn wipe_json(value: &mut serde_json::Value) {

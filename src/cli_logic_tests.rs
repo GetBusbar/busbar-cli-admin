@@ -1675,3 +1675,95 @@ fn raw_json_fallback_normalizes_carriage_return_whitespace() {
     let decoded: serde_json::Value = serde_json::from_str(&rendered).unwrap();
     assert!(decoded.is_object());
 }
+
+#[test]
+fn grantless_keys_create_fails_closed_on_pre_1_6_gateway_without_kinds() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_bg = Arc::clone(&requests);
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        requests_bg.fetch_add(1, Ordering::SeqCst);
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        // Pre-1.6.0 gateway does not implement GET /kinds -> returns 404.
+        let reply = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(reply.as_bytes()).unwrap();
+        req
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let args = KeyCreateArgs {
+        name: "svc".into(),
+        group: None,
+        parent: None,
+        expires_in: None,
+        expires_at: None,
+        labels: Vec::new(),
+        grants: Vec::new(),
+        allowed_pools: Vec::new(),
+        allow_all: false,
+        no_pools: false,
+        issue: Vec::new(),
+        issue_aws_credential: false,
+    };
+    let err = cmd_keys_create(&client, &args, true, None)
+        .expect_err("grantless keys create must fail closed when GET /kinds returns 404");
+    assert!(err.to_string().contains("404"), "{err:#}");
+    let first_req = worker.join().unwrap();
+    assert!(
+        first_req.starts_with("GET /api/v1/admin/kinds?category=plane"),
+        "expected GET /kinds preflight before POST /keys, got: {first_req}"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "must not dispatch POST /keys after GET /kinds fails"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn inherited_non_regular_sink_times_out_when_pipe_buffer_is_full() {
+    use nix::fcntl::OFlag;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let fifo = tmp("stalled-sink.fifo");
+    nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    // Open O_RDWR | O_NONBLOCK to fill the pipe buffer without blocking, then verify
+    // write_inherited_with_deadline times out cleanly once the buffer is full.
+    let mut filler = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OFlag::O_NONBLOCK.bits())
+        .open(&fifo)
+        .unwrap();
+    let block = [b'a'; 4096];
+    while filler.write(&block).is_ok_and(|n| n > 0) {}
+    while filler.write(b"b").is_ok_and(|n| n > 0) {}
+    let mut blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let start = std::time::Instant::now();
+    let err = write_inherited_with_deadline(
+        &mut blocking_writer,
+        b"{\"token\":\"canary\"}\n",
+        std::time::Duration::from_millis(80),
+    )
+    .expect_err("full pipe with stalled reader must time out instead of blocking forever");
+    assert!(
+        err.to_string().contains("timed out writing credential"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "timeout must return promptly"
+    );
+}

@@ -239,6 +239,25 @@ pub fn is_valid_idempotency_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
+/// Validate a quoted Busbar 1.6.0 deployment configuration ETag (`^"dep_[0-9a-f]{32}\.[0-9]+"$`).
+fn is_valid_config_etag(etag: &str) -> bool {
+    let Some(inner) = etag
+        .strip_prefix("\"dep_")
+        .and_then(|s| s.strip_suffix('"'))
+    else {
+        return false;
+    };
+    let Some((hex, gen_str)) = inner.split_once('.') else {
+        return false;
+    };
+    hex.len() == 32
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && !gen_str.is_empty()
+        && gen_str.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Validate an `If-Match` ETag header value (non-empty printable ASCII, bounded to 512 bytes).
 pub fn is_valid_if_match(value: &str) -> bool {
     !value.trim().is_empty()
@@ -1044,6 +1063,11 @@ impl Client {
                 body.len()
             )
         })?;
+        anyhow::ensure!(
+            text.trim_start().starts_with('{'),
+            "decoding the gateway response: expected a JSON object for GET /config ({} bytes; the body is withheld because it may carry a credential)",
+            body.len()
+        );
         Ok(text.to_owned())
     }
 
@@ -1060,11 +1084,8 @@ impl Client {
             .to_str()
             .map_err(|_| anyhow!("gateway returned a non-ASCII ETag header"))?;
         anyhow::ensure!(
-            is_valid_if_match(etag)
-                && etag.len() >= 2
-                && etag.starts_with('"')
-                && etag.ends_with('"'),
-            "gateway returned an invalid, wildcard, or unquoted ETag header"
+            is_valid_if_match(etag) && is_valid_config_etag(etag),
+            "gateway returned an invalid, wildcard, or malformed deployment ETag header"
         );
         Ok(etag.to_owned())
     }

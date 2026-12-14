@@ -158,9 +158,9 @@ busbar-admin config show             # the effective running config (redacted, n
 busbar-admin config apply cfg.json   # POST /api/v1/admin/config/apply
 ```
 
-The apply file is JSON of the shape `{"config": {...}, "providers": {...}}` (the
-`config.yaml` / `providers.yaml` shapes). An applied config is **live but not written to
-disk** — the next reload/restart returns to disk truth. Pass `--if-match <ETAG>` on `config apply`
+The apply file is JSON of the shape `{"config": {...}}` with an optional `"providers": {...}`
+member (the `config.yaml` / `providers.yaml` shapes). An applied config is **live but not written
+to disk** — the next reload/restart returns to disk truth. Pass `--if-match <ETAG>` on `config apply`
 (using `busbar-admin config etag`) or `keys delete` (using the `etag` shown by `busbar-admin keys get`)
 to guard against concurrent updates (`409 version_conflict`, with nothing changed, if the target
 moved). If the gateway returns HTTP 200 with `"applied": false`, `config apply --json` prints

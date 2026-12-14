@@ -1750,6 +1750,113 @@ fn grantless_keys_create_fails_closed_on_pre_1_6_gateway_without_kinds() {
     );
 }
 
+#[test]
+fn grantless_keys_create_allows_403_on_kinds_for_post_keys_only_credentials() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let mut buf = [0; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let reply = if req.starts_with("GET /api/v1/admin/kinds") {
+                        // 1.6.0 gateway exists, but credential only holds post_keys scope.
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if req.starts_with("POST /api/v1/admin/keys") {
+                        let body = r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_test","expires_at":0}"#;
+                        let resp = format!(
+                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        seen.push(req);
+                        continue;
+                    } else {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                    seen.push(req);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("mock listener accept failed: {e}"),
+            }
+        }
+        seen
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let args = KeyCreateArgs {
+        name: "svc".into(),
+        group: None,
+        parent: None,
+        expires_in: None,
+        expires_at: None,
+        labels: Vec::new(),
+        grants: Vec::new(),
+        allowed_pools: Vec::new(),
+        allow_all: false,
+        no_pools: false,
+        issue: Vec::new(),
+        issue_aws_credential: false,
+    };
+    let secret_path = tmp("post-keys-only-secret.txt");
+    cmd_keys_create(&client, &args, true, Some(&secret_path))
+        .expect("grantless keys create should succeed when GET /kinds returns 403 Forbidden");
+    stop.store(true, Ordering::SeqCst);
+    let seen = worker.join().unwrap();
+    assert_eq!(
+        seen.len(),
+        2,
+        "expected GET /kinds then POST /keys: {seen:?}"
+    );
+    assert!(seen[0].starts_with("GET /api/v1/admin/kinds?category=plane"));
+    assert!(seen[1].starts_with("POST /api/v1/admin/keys"));
+}
+
+#[test]
+fn key_view_preserves_and_renders_allow_caller_credential_without_plane_grants() {
+    let raw = r#"{"id":"vk_pt","name":"passthrough","state":"active","enabled":true,"created_at":0,"allow_caller_credential":["openai"]}"#;
+    let view: KeyView = serde_json::from_str(raw).unwrap();
+    assert_eq!(
+        view.allow_caller_credential.as_deref(),
+        Some(&["openai".to_string()][..])
+    );
+    let reencoded: serde_json::Value = serde_json::to_value(&view).unwrap();
+    assert_eq!(
+        reencoded["allow_caller_credential"],
+        serde_json::json!(["openai"])
+    );
+
+    let mut rendered = Vec::new();
+    write_key_view(&mut rendered, &view).unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    assert!(
+        text.contains("allow_caller_credential: openai"),
+        "expected allow_caller_credential in text output, got:\n{text}"
+    );
+    assert!(
+        !text.contains("grants:     (none)"),
+        "passthrough-only key must not report grants: (none):\n{text}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn inherited_non_regular_sink_times_out_without_emitting_bytes_after_deadline() {

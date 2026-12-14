@@ -507,14 +507,13 @@ impl Client {
         url
     }
 
-    /// Execute a prepared request under a true end-to-end deadline, mapping transport + HTTP errors
-    /// onto helpful messages.
-    fn execute(
+    /// Build and dispatch a prepared request under a true end-to-end deadline, returning the raw
+    /// HTTP response before status-code classification.
+    fn execute_raw(
         &self,
         mut req: RequestBuilder,
         mutation: bool,
-        rel: &str,
-    ) -> Result<(Response, std::time::Instant)> {
+    ) -> Result<(Response, Method, std::time::Instant)> {
         if mutation {
             if let Some(key) = &self.idempotency_key {
                 req = req.header(IDEMPOTENCY_KEY, key.clone());
@@ -539,6 +538,18 @@ impl Client {
                 error
             }
         })?;
+        Ok((resp, method, deadline))
+    }
+
+    /// Execute a prepared request under a true end-to-end deadline, mapping transport + HTTP errors
+    /// onto helpful messages.
+    fn execute(
+        &self,
+        req: RequestBuilder,
+        mutation: bool,
+        rel: &str,
+    ) -> Result<(Response, std::time::Instant)> {
+        let (resp, method, deadline) = self.execute_raw(req, mutation)?;
         let status = resp.status();
         let resp = self
             .check_status(resp, &method, rel, deadline)
@@ -971,6 +982,18 @@ impl Client {
     /// `GET /api/v1/admin/kinds?category=plane` — discover every declared plane's `grant_field`
     /// (`allowed_<root term>`), paginating across all pages.
     pub fn plane_grant_fields(&self) -> Result<Vec<String>> {
+        Ok(self.plane_grant_fields_inner(false)?.unwrap_or_default())
+    }
+
+    /// Like [`Self::plane_grant_fields`], but returns `Ok(None)` if the first page returns HTTP
+    /// 403 Forbidden (proving the 1.6.0 `/kinds` route exists while permitting `post_keys`-only
+    /// admin credentials to mint when no explicit plane-grant flags are given). HTTP 404 on
+    /// pre-1.6.0 gateways still fails closed.
+    pub fn plane_grant_fields_if_allowed(&self) -> Result<Option<Vec<String>>> {
+        self.plane_grant_fields_inner(true)
+    }
+
+    fn plane_grant_fields_inner(&self, allow_forbidden: bool) -> Result<Option<Vec<String>>> {
         const MAX_PLANE_GRANT_FIELDS: usize = 4096;
         const MAX_CURSOR_BYTES: usize = 4096;
         let deadline = std::time::Instant::now() + MAX_GRANT_DISCOVERY_BUDGET;
@@ -998,7 +1021,11 @@ impl Client {
             if let Some(ref c) = cursor {
                 req = req.query(&[("cursor", c.as_str())]);
             }
-            let (resp, page_deadline) = self.execute(req, false, "/kinds")?;
+            let (resp, method, page_deadline) = self.execute_raw(req, false)?;
+            if allow_forbidden && pages == 1 && resp.status() == StatusCode::FORBIDDEN {
+                return Ok(None);
+            }
+            let resp = self.check_status(resp, &method, "/kinds", page_deadline)?;
             let page: KindsPage = Self::decode(resp, page_deadline)?;
             for item in page.items {
                 if let Some(field) = item.grant_field {
@@ -1030,7 +1057,7 @@ impl Client {
                 _ => break,
             }
         }
-        Ok(seen_fields.into_iter().collect())
+        Ok(Some(seen_fields.into_iter().collect()))
     }
 
     /// `GET /api/v1/admin/config` — the effective running config as validated raw UTF-8 JSON.
@@ -1364,6 +1391,9 @@ pub struct KeyView {
     /// Quoted optimistic-concurrency ETag for `keys delete --if-match` (Busbar 1.6.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// Passthrough caller-credential grants (`["*"]` = all, `[]`/absent = none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_caller_credential: Option<Vec<String>>,
     #[serde(flatten)]
     pub grants: PlaneGrants,
 }

@@ -16,10 +16,18 @@ fn parse(version: &str) -> (u64, u64, u64, bool) {
     )
 }
 
+fn is_allowed_release(version: &str) -> bool {
+    let (major, minor, patch, is_release) = parse(version);
+    is_release && (major, minor, patch) >= (0, 2, 19)
+}
+
 #[test]
 fn lockfiles_resolve_pin_project_lite_at_0_2_19_or_newer() {
-    assert!(parse("0.2.19-rc.1") < (0, 2, 19, true));
-    assert!(parse("0.2.19") >= (0, 2, 19, true));
+    assert!(!is_allowed_release("0.2.19-rc.1"));
+    assert!(!is_allowed_release("0.2.20-rc.1"));
+    assert!(!is_allowed_release("0.2.18"));
+    assert!(is_allowed_release("0.2.19"));
+    assert!(is_allowed_release("0.2.20"));
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock");
     let text = std::fs::read_to_string(path).expect("Cargo.lock must exist");
     let mut checked = 0;
@@ -35,7 +43,7 @@ fn lockfiles_resolve_pin_project_lite_at_0_2_19_or_newer() {
             .trim_start_matches("version = ")
             .trim_matches('"');
         assert!(
-            parse(version) >= (0, 2, 19, true),
+            is_allowed_release(version),
             "Cargo.lock resolves pin-project-lite {version}; 0.2.19 or newer (non-prerelease) is required"
         );
         checked += 1;

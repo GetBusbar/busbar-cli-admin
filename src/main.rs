@@ -972,10 +972,16 @@ fn cmd_keys_create(
     } else {
         &mut warning_buf
     };
-    // Always verify Busbar 1.6.0 plane-grant discovery via `GET /kinds?category=plane` before
-    // minting. On pre-1.6.0 gateways (where `/kinds` is absent), omitting `allowed_pools` meant
-    // all pools rather than no access; failing closed here prevents an unintended all-pools grant.
-    let declared_grant_fields = c.plane_grant_fields()?;
+    // Verify Busbar 1.6.0 plane-grant discovery via `GET /kinds?category=plane` before minting.
+    // On pre-1.6.0 gateways (where `/kinds` is absent -> 404), omitting `allowed_pools` meant all
+    // pools rather than no access; failing closed on 404 prevents an unintended all-pools grant.
+    // When no `--no-pools` or `--grant` flags require the full plane list, a 403 Forbidden proves
+    // the 1.6.0 `/kinds` route exists while allowing `post_keys`-only admin credentials to mint.
+    let declared_grant_fields = if a.no_pools || !a.grants.is_empty() {
+        c.plane_grant_fields()?
+    } else {
+        c.plane_grant_fields_if_allowed()?.unwrap_or_default()
+    };
     let req = build_create_key_req(a, &declared_grant_fields, warnings)?;
     if !warning_buf.is_empty() {
         // Advisory only: an unwritable or stalled stderr must not block the mint.
@@ -2308,7 +2314,11 @@ fn write_key_view(k: &KeyView, json: bool, out: &mut dyn Write) -> Result<()> {
         out,
         format_args!("  group:      {}", k.group.as_deref().unwrap_or("(none)")),
     )?;
-    if k.grants.is_empty() {
+    let has_passthrough = k
+        .allow_caller_credential
+        .as_deref()
+        .is_some_and(|list| !list.is_empty());
+    if k.grants.is_empty() && !has_passthrough {
         write_terminal_line(out, format_args!("  grants:     (none)"))?;
     } else {
         for (field, items) in k.grants.iter() {
@@ -2321,6 +2331,22 @@ fn write_key_view(k: &KeyView, json: bool, out: &mut dyn Write) -> Result<()> {
                 }
                 Some(list) => {
                     write_terminal_line(out, format_args!("  {field}: {}", CommaList(list)))?;
+                }
+            }
+        }
+        if let Some(list) = k.allow_caller_credential.as_deref() {
+            match list {
+                [] => {
+                    write_terminal_line(out, format_args!("  allow_caller_credential: (none)"))?;
+                }
+                [single] if single == "*" => {
+                    write_terminal_line(out, format_args!("  allow_caller_credential: * (all)"))?;
+                }
+                items => {
+                    write_terminal_line(
+                        out,
+                        format_args!("  allow_caller_credential: {}", CommaList(items)),
+                    )?;
                 }
             }
         }

@@ -1845,7 +1845,7 @@ fn key_view_preserves_and_renders_allow_caller_credential_without_plane_grants()
     );
 
     let mut rendered = Vec::new();
-    write_key_view(&mut rendered, &view).unwrap();
+    write_key_view(&view, false, &mut rendered).unwrap();
     let text = String::from_utf8(rendered).unwrap();
     assert!(
         text.contains("allow_caller_credential: openai"),

@@ -395,9 +395,14 @@ enum ConfigCmd {
     },
 }
 
+static SECRET_WRITTEN_TO_STDERR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn main() {
     if let Err(e) = run() {
-        let _ = write_stderr_line_bounded(format_args!("error: {e:#}"));
+        if !SECRET_WRITTEN_TO_STDERR.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = write_stderr_line_bounded(format_args!("error: {e:#}"));
+        }
         std::process::exit(1);
     }
 }
@@ -1096,6 +1101,7 @@ impl SinkDirectory {
         {
             use nix::fcntl::{openat, OFlag};
             use std::os::fd::AsRawFd as _;
+            use std::os::unix::fs::PermissionsExt as _;
             // Allocate the owned destination before the raw source; no unsafe ownership conversion.
             let target = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
             let raw = RawSecretFd(openat(
@@ -1113,6 +1119,9 @@ impl SinkDirectory {
                 name: Some(entry.clone()),
             };
             duplicate_onto(raw.0, &target)?;
+            // Enforce mode 0600 on the open descriptor regardless of process umask (for example
+            // umask 0777 would otherwise create an unreadable 0000 credential file).
+            target.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             Ok((target, entry))
         }
         #[cfg(not(unix))]
@@ -1584,6 +1593,9 @@ impl<'a> SecretSink<'a> {
             }
             Ok(())
         })();
+        if result.is_ok() && self.shares_stderr {
+            SECRET_WRITTEN_TO_STDERR.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         match temporary {
             Some(_) if published => result,
             Some(path) => result.with_context(|| {
@@ -1733,8 +1745,9 @@ fn install_sigusr2_interrupt_handler() -> std::io::Result<()> {
 /// Runs `write(2)` on a scoped worker thread and, if `deadline` expires while `write(2)` is
 /// blocked (for example when a concurrent writer filled a shared pipe between `poll(POLLOUT)` and
 /// `write(2)` on macOS), sends `pthread_kill(..., SIGUSR2)` (installed without `SA_RESTART`) until
-/// the worker exits with `EINTR` and joins before returning `TimedOut`. Zero bytes can be emitted
-/// after timeout and the shared open file description's flags are never touched.
+/// the worker exits and joins before returning `TimedOut`. If `write(2)` completed only after the
+/// deadline had already expired, `TimedOut` is still returned so the caller never treats a late
+/// completion as clean. The shared open file description's flags are never touched.
 #[cfg(unix)]
 fn write_once_interruptible(
     file: &std::fs::File,

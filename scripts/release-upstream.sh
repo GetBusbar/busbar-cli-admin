@@ -245,7 +245,7 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
 fi
 
 latest=
-read -r latest < <(git -C "$ROOT" tag -l 'v*' --sort=-v:refname) || true
+read -r latest < <(git -C "$ROOT" tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$') || true
 [[ "$latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || {
   echo "cannot derive a patch release from tag $latest" >&2; exit 1;
 }

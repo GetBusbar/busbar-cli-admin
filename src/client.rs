@@ -1023,7 +1023,7 @@ impl Client {
                     );
                     anyhow::ensure!(
                         seen_cursors.insert(next.clone()),
-                        "GET /kinds pagination repeated cursor `{next}`"
+                        "GET /kinds pagination returned a repeated cursor"
                     );
                     cursor = Some(next);
                 }

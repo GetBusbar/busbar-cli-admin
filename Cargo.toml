@@ -15,7 +15,11 @@ default = ["non-fips"]
 non-fips = ["rustls/aws_lc_rs", "aws-lc-rs/aws-lc-sys"]
 # AWS-LC FIPS in FIPS mode: approved suites and groups only, in Engine's FIPS key exchange order (src/tls.rs).
 # Build with `--no-default-features --features fips` (mutually exclusive with `non-fips`); `aws-lc-rs/fips`
-# binds cryptographic operations to `aws-lc-fips-sys` and `src/tls.rs` asserts `provider.fips()` at startup.
+# binds all runtime cryptographic operations to `aws-lc-fips-sys` and `src/tls.rs` asserts `provider.fips()`
+# at startup. Upstream `rustls/fips` (0.23.46) still transitively enables `aws-lc-rs/aws-lc-sys` at compile
+# time because `rustls`'s `fips` feature depends on `rustls/aws_lc_rs`; `aws-lc-rs` routes all runtime crypto
+# exclusively through `aws-lc-fips-sys` when `fips` is active, and strict single-module Enterprise builds
+# patch `aws-lc-rs` via the Enterprise FIPS overlay.
 fips = ["rustls/fips", "aws-lc-rs/fips"]
 
 [[bin]]

@@ -1217,9 +1217,22 @@ impl<'a> SecretSink<'a> {
         lock_name.push(name);
         lock_name.push(".busbar-lock");
         let lock_entry = EntryName::new(&lock_name)?;
-        let (mut lock_file, lock) = directory.create(&lock_entry).with_context(|| format!(
-            "locking --output-secret-to {} via {}; another writer or stale lock may exist (stop all writers and prevent restarts before removing a stale lock; the recorded PID is only a clue)",
-            path.display(), directory.path.join(&lock_name).display()))?;
+        let (mut lock_file, lock) = directory.create(&lock_entry).map_err(|err| {
+            let lock_path = directory.path.join(&lock_name);
+            if is_already_exists_err(&err) {
+                err.context(format!(
+                    "locking --output-secret-to {} via {}; another writer or stale lock may exist (stop all writers and prevent restarts before removing a stale lock; the recorded PID is only a clue)",
+                    path.display(),
+                    lock_path.display()
+                ))
+            } else {
+                err.context(format!(
+                    "locking --output-secret-to {} via {}",
+                    path.display(),
+                    lock_path.display()
+                ))
+            }
+        })?;
         let pid = std::process::id();
         writeln!(lock_file, "{pid}").context("recording credential writer")?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1910,13 +1923,59 @@ fn should_pretty_print_raw_json(input: &str) -> bool {
     true
 }
 
+/// Returns true when an error from `Directory::create` indicates the entry already exists
+/// (a competing writer or stale lock) rather than another OS error like `ENAMETOOLONG` or `EACCES`.
+fn is_already_exists_err(err: &anyhow::Error) -> bool {
+    #[cfg(unix)]
+    if err
+        .downcast_ref::<nix::errno::Errno>()
+        .is_some_and(|e| *e == nix::errno::Errno::EEXIST)
+    {
+        return true;
+    }
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+}
+
+/// Write a UTF-8 JSON slice while JSON-escaping DEL (`U+007F`), C1 controls (`U+0080..=U+009F`),
+/// and Unicode bidi override/isolate controls as `\uXXXX`. Valid RFC 8259 JSON never contains
+/// those characters outside string literals, so escaping them preserves exact JSON semantics while
+/// preventing raw terminal-control or bidi-spoofing output.
+fn write_json_sanitized_str(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
+    fn is_unsafe_json_terminal_char(c: char) -> bool {
+        matches!(
+            c,
+            '\u{007f}'..='\u{009f}'
+                | '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+    }
+    let mut last = 0;
+    for (idx, ch) in s.char_indices() {
+        if is_unsafe_json_terminal_char(ch) {
+            if idx > last {
+                out.write_all(&s.as_bytes()[last..idx])?;
+            }
+            write!(out, "\\u{:04x}", ch as u32)?;
+            last = idx + ch.len_utf8();
+        }
+    }
+    if last < s.len() {
+        out.write_all(&s.as_bytes()[last..])?;
+    }
+    Ok(())
+}
+
 /// Pretty-print an already-validated UTF-8 RFC 8259 JSON document without deserializing through
 /// `serde_json::Value`, preserving opaque object keys (including `$serde_json::private::Number`)
-/// and exact numeric tokens verbatim while writing contiguous slices. Falls back to verbatim
+/// and exact numeric tokens verbatim while writing contiguous slices. Falls back to compact
 /// output if pretty-printing would exceed linear depth/size bounds.
 fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
     if !should_pretty_print_raw_json(input) {
-        out.write_all(input.as_bytes())?;
+        write_json_sanitized_str(input, out)?;
         if !input.ends_with('\n') {
             out.write_all(b"\n")?;
         }
@@ -1955,7 +2014,7 @@ fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
                         i += 1;
                     }
                 }
-                out.write_all(&bytes[start..i])?;
+                write_json_sanitized_str(&input[start..i], out)?;
             }
             b'{' | b'[' => {
                 let open = bytes[i];
@@ -2010,7 +2069,7 @@ fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
                 {
                     i += 1;
                 }
-                out.write_all(&bytes[start..i])?;
+                write_json_sanitized_str(&input[start..i], out)?;
             }
         }
     }

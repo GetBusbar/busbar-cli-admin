@@ -1217,3 +1217,50 @@ fn config_apply_forwards_exact_bytes_without_corrupting_serde_internal_keys() {
         );
     }
 }
+
+#[test]
+fn write_pretty_raw_json_escapes_del_c1_and_bidi_controls() {
+    let raw = "{\"note\":\"ok\u{007f}del\u{009b}c1\u{202e}rlo\"}";
+    let mut pretty = Vec::new();
+    write_pretty_raw_json(raw, &mut pretty).unwrap();
+    let pretty_str = String::from_utf8(pretty).unwrap();
+    assert!(!pretty_str.contains('\u{007f}'));
+    assert!(!pretty_str.contains('\u{009b}'));
+    assert!(!pretty_str.contains('\u{202e}'));
+    assert!(pretty_str.contains("\\u007f"));
+    assert!(pretty_str.contains("\\u009b"));
+    assert!(pretty_str.contains("\\u202e"));
+    let parsed: serde_json::Value = serde_json::from_str(&pretty_str).unwrap();
+    assert_eq!(parsed["note"], "ok\u{007f}del\u{009b}c1\u{202e}rlo");
+
+    // Deep nesting fallback path must also sanitize DEL/C1/bidi controls.
+    let deep = format!(
+        "{}\"\u{007f}\u{009b}\u{202e}\"{}",
+        "[".repeat(80),
+        "]".repeat(80)
+    );
+    let mut fallback = Vec::new();
+    write_pretty_raw_json(&deep, &mut fallback).unwrap();
+    let fallback_str = String::from_utf8(fallback).unwrap();
+    assert!(!fallback_str.contains('\u{007f}'));
+    assert!(!fallback_str.contains('\u{009b}'));
+    assert!(!fallback_str.contains('\u{202e}'));
+    assert!(fallback_str.contains("\\u007f\\u009b\\u202e"));
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_sink_non_eexist_error_does_not_blame_stale_lock() {
+    let dir = tmp("sink-enametoolong");
+    std::fs::create_dir_all(&dir).unwrap();
+    // 250-byte target filename makes `.NAME.busbar-lock` 263 bytes (> 255 NAME_MAX), triggering
+    // ENAMETOOLONG rather than EEXIST.
+    let long_target = dir.join("a".repeat(250));
+    let err = SecretSink::open(&long_target).err().unwrap();
+    let msg = format!("{err:#}");
+    assert!(
+        !msg.contains("stale lock"),
+        "ENAMETOOLONG must not misreport a stale lock: {msg}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

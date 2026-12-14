@@ -388,7 +388,7 @@ fn ring_is_in_no_build_of_the_cli() {
         .args(["tree", "--locked", "--all-features", "--target", "all"])
         .args([
             "--edges",
-            "normal,build",
+            "normal,build,dev",
             "--prefix",
             "none",
             "--invert",
@@ -480,7 +480,7 @@ fn no_non_module_crypto_crates_in_any_build() {
             "--target",
             "all",
             "--edges",
-            "normal,build",
+            "normal,build,dev",
             "--prefix",
             "none",
             "--format",
@@ -757,15 +757,70 @@ fn check_source_allowed(source: Option<&str>, policy: &DenyPolicy) -> bool {
     false
 }
 
-/// Enforces every section of `deny.toml` (`[licenses]`, `[bans]`, `[sources]`) offline against
-/// `Cargo.toml`, `Cargo.lock`, and `cargo metadata --locked` for both default and FIPS builds.
+fn manifest_has_wildcard_dependency(raw: &str) -> bool {
+    let is_wildcard_val = |v: &str| {
+        let t = v.trim();
+        t == "\"*\"" || t == "'*'"
+    };
+    let mut in_dep_section = false;
+    let mut in_dotted_dep = false;
+    for raw_line in raw.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim();
+            in_dotted_dep = sec.contains("dependencies.")
+                || sec.contains("dev-dependencies.")
+                || sec.contains("build-dependencies.");
+            in_dep_section = in_dotted_dep
+                || sec == "dependencies"
+                || sec == "dev-dependencies"
+                || sec == "build-dependencies"
+                || sec.ends_with(".dependencies")
+                || sec.ends_with(".dev-dependencies")
+                || sec.ends_with(".build-dependencies");
+            continue;
+        }
+        if !in_dep_section {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim();
+        let val = rhs.trim();
+        if in_dotted_dep {
+            if key == "version" && is_wildcard_val(val) {
+                return true;
+            }
+        } else if is_wildcard_val(val) {
+            return true;
+        } else if val.starts_with('{') && val.ends_with('}') {
+            let inner = &val[1..val.len() - 1];
+            for item in inner.split(',') {
+                if let Some((ik, iv)) = item.split_once('=') {
+                    if ik.trim() == "version" && is_wildcard_val(iv) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Enforces every section of `deny.toml` (`[licenses]`, `[bans]`, `[sources]`) directly during
+/// `cargo test --locked` against `Cargo.toml`, `Cargo.lock`, `cargo tree`, and `cargo metadata`
+/// for both default and FIPS builds (including workspace dev-dependencies compiled by `cargo test`).
 #[test]
 fn deny_toml_policy_is_enforced_across_all_builds() {
     let deny_raw =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/deny.toml")).unwrap();
     assert!(
         !deny_raw.contains("[advisories]"),
-        "deny.toml must not declare sections that CI cannot enforce offline"
+        "deny.toml must not declare sections that CI cannot enforce"
     );
     assert!(deny_raw.contains("unknown-registry = \"deny\""));
     assert!(deny_raw.contains("unknown-git = \"deny\""));
@@ -779,16 +834,14 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
     assert!(!policy.allowed_registries.is_empty());
     assert!(policy.allowed_git.is_empty());
 
-    // [bans].wildcards = "deny": refuse wildcard version requirements in Cargo.toml.
+    // [bans].wildcards = "deny": refuse wildcard version requirements in Cargo.toml regardless of
+    // TOML whitespace around `=`.
     let cargo_toml =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
-    for line in cargo_toml.lines() {
-        let code = line.split('#').next().unwrap_or("").trim();
-        assert!(
-            !code.contains("= \"*\"") && !code.contains("version = \"*\""),
-            "Cargo.toml contains wildcard dependency version: {line}"
-        );
-    }
+    assert!(
+        !manifest_has_wildcard_dependency(&cargo_toml),
+        "Cargo.toml contains a wildcard dependency version"
+    );
 
     // [sources]: every sourced package in Cargo.lock (even optional/inactive entries) must come
     // from an allowed registry (never git+ or an unapproved registry).
@@ -805,9 +858,10 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
     }
 
     // Evaluate [sources], [licenses], [bans].deny/wrappers/features/multiple-versions on the
-    // exact compiled dependency graph (via `cargo tree --edges normal,build`, which excludes
-    // unactivated weak optional deps such as `rustls-webpki`'s `ring?/alloc`) paired with
-    // `cargo metadata --locked` for BOTH default and FIPS-only feature sets.
+    // exact compiled dependency graph (via `cargo tree --edges normal,build,dev`, covering
+    // workspace dev-dependencies compiled by `cargo test` while excluding unactivated weak
+    // optional deps such as `rustls-webpki`'s `ring?/alloc`) paired with `cargo metadata --locked`
+    // for BOTH default and FIPS-only feature sets.
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let feature_sets: &[&[&str]] = &[&[], &["--no-default-features", "--features", "fips"]];
     for extra in feature_sets {
@@ -817,7 +871,7 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
             "--target",
             "all",
             "--edges",
-            "normal,build",
+            "normal,build,dev",
             "--prefix",
             "none",
             "--format",
@@ -1046,6 +1100,57 @@ fn deny_toml_policy_evaluators_reject_violations() {
     assert!(version_matches_prefix("0.22.1", "0.22"));
     assert!(!version_matches_prefix("0.220.0", "0.22"));
     assert!(version_matches_prefix("2.0.119", "2"));
+
+    // Wildcard detection handles arbitrary TOML whitespace and table forms.
+    assert!(manifest_has_wildcard_dependency(
+        "[dependencies]\nfoo=\"*\"\n"
+    ));
+    assert!(manifest_has_wildcard_dependency(
+        "[dev-dependencies]\nfoo={version=\"*\",features=[\"a\"]}\n"
+    ));
+    assert!(manifest_has_wildcard_dependency(
+        "[dependencies.foo]\nversion='*'\n"
+    ));
+    assert!(!manifest_has_wildcard_dependency(
+        "[dependencies]\nfoo = \"1\"\nbar = { version = \"2.0\" }\n"
+    ));
+}
+
+#[test]
+fn tls_handshake_error_reports_tls_failure_not_unreachable() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        // Drain the full hybrid PQ ClientHello (~2.6 KiB) before replying so the kernel never
+        // sends a TCP RST on close.
+        let mut hello = [0u8; 8192];
+        let _ = stream.read(&mut hello);
+        // TLS fatal handshake_failure(40) alert record.
+        let _ = stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+        let _ = stream.flush();
+        let _ = stream.read(&mut hello);
+    });
+    let client = Client::new(&format!("https://{address}"), "token", Tls::default()).unwrap();
+    let err = client
+        .info()
+        .expect_err("TLS alert on https endpoint must fail TLS handshake");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("TLS handshake with"),
+        "expected distinct TLS handshake error, got: {msg}"
+    );
+    assert!(
+        msg.contains("HandshakeFailure") || msg.contains("alert"),
+        "expected underlying rustls alert detail, got: {msg}"
+    );
+    assert!(
+        !msg.contains("no gateway reachable"),
+        "TLS handshake failure must not be misreported as unreachable: {msg}"
+    );
+    worker.join().unwrap();
 }
 
 #[test]

@@ -42,6 +42,13 @@ if [ "$sub" = push ]; then
   printf 'push %s\n' "${args[*]:$((i + 1))}" >> "$RETRY_WORK/calls"
   exit 0
 fi
+if [ "$sub" = ls-remote ]; then
+  printf 'ls-remote %s\n' "${args[*]:$((i + 1))}" >> "$RETRY_WORK/calls"
+  if [ "${RETRY_REMOTE_TAG_PUBLISHED:-0}" = "1" ]; then
+    printf '0000000000000000000000000000000000000000\trefs/tags/v0.2.4\n'
+  fi
+  exit 0
+fi
 exec "$REAL_GIT" "${args[@]}"
 EOF
 cat > "$WORK/client/scripts/qualify-release.sh" <<'EOF'
@@ -186,3 +193,22 @@ if git -C "$WORK/client" rev-parse -q --verify refs/tags/v0.2.4 >/dev/null; then
   echo 'failed new tag was not cleaned up' >&2; exit 1
 fi
 if grep -q '^push' "$WORK/calls"; then echo 'unauthorized new tag pushed' >&2; exit 1; fi
+
+# 11. Maintenance commit landed after an interrupted push (release commit is no longer HEAD):
+# must refuse rather than silently claiming idempotent no-op when origin lacks refs/tags/v0.2.4,
+# and succeed as idempotent no-op only once refs/tags/v0.2.4 is confirmed published on origin.
+git -C "$WORK/client" config user.signingkey "$WORK/k1"
+printf 'maintenance\n' > "$WORK/client/README.md"
+git -C "$WORK/client" add README.md
+git -C "$WORK/client" commit -qm "docs: maintenance note"
+: > "$WORK/calls"
+if (cd "$WORK/client" && RETRY_REMOTE_TAG_PUBLISHED=0 bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unpublished-head.log" 2>&1; then
+  echo 'release silently returned idempotent no-op while v0.2.4 was unpublished on origin' >&2; exit 1
+fi
+grep -q 'not published on origin' "$WORK/unpublished-head.log"
+if grep -q '^push' "$WORK/calls"; then echo 'unpublished non-HEAD pushed' >&2; exit 1; fi
+
+: > "$WORK/calls"
+(cd "$WORK/client" && RETRY_REMOTE_TAG_PUBLISHED=1 bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/published-head.log" 2>&1
+grep -q 'idempotent no-op' "$WORK/published-head.log"
+if grep -q '^push' "$WORK/calls"; then echo 'already-published no-op pushed' >&2; exit 1; fi

@@ -239,6 +239,16 @@ fn schema_accepts(
             .iter()
             .all(|variant| schema_accepts(spec, variant, value));
     }
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+        if !allowed.contains(value) {
+            return false;
+        }
+    }
+    if let Some(expected) = schema.get("const") {
+        if value != expected {
+            return false;
+        }
+    }
     if let Some(types) = schema.get("type").and_then(Value::as_array) {
         return types.iter().any(|kind| {
             let mut variant = schema.clone();
@@ -829,7 +839,7 @@ struct ClientOperation {
     req_schema: Option<&'static str>,
     resp_status: &'static str,
     resp_schema: Option<&'static str>,
-    query_params: &'static [&'static str],
+    query_params: &'static [(&'static str, &'static [&'static str])],
 }
 
 const CLIENT_OPERATIONS: &[ClientOperation] = &[
@@ -903,7 +913,18 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         req_schema: None,
         resp_status: "200",
         resp_schema: Some("Page_PluginView"),
-        query_params: &["type"],
+        query_params: &[(
+            "type",
+            &[
+                "store",
+                "auth",
+                "hooks",
+                "secret",
+                "export",
+                "plane",
+                "transport",
+            ],
+        )],
     },
     ClientOperation {
         method: "post",
@@ -935,7 +956,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         req_schema: None,
         resp_status: "200",
         resp_schema: Some("KindsPage"),
-        query_params: &["category", "cursor"],
+        query_params: &[("category", &["plane"]), ("cursor", &["cursor-1"])],
     },
     ClientOperation {
         method: "get",
@@ -1007,23 +1028,42 @@ fn check_client_operations(spec: &serde_json::Value) -> Result<(), String> {
                 ));
             }
         }
-        for &param in op.query_params {
-            let declared = method_obj
+        for &(param, samples) in op.query_params {
+            let param_obj = method_obj
                 .get("parameters")
                 .and_then(|p| p.as_array())
-                .map(|arr| {
-                    arr.iter().any(|p| {
+                .and_then(|arr| {
+                    arr.iter().find(|p| {
                         p.get("in").and_then(|v| v.as_str()) == Some("query")
                             && p.get("name").and_then(|v| v.as_str()) == Some(param)
                     })
                 })
-                .unwrap_or(false);
-            if !declared {
-                return Err(format!(
-                    "{} {}: missing query parameter `{param}`",
+                .ok_or_else(|| {
+                    format!(
+                        "{} {}: missing query parameter `{param}`",
+                        op.method.to_uppercase(),
+                        op.path
+                    )
+                })?;
+            let param_schema = param_obj.get("schema").ok_or_else(|| {
+                format!(
+                    "{} {}: query parameter `{param}` missing schema",
                     op.method.to_uppercase(),
                     op.path
-                ));
+                )
+            })?;
+            for &sample in samples {
+                if !schema_accepts(
+                    spec,
+                    param_schema,
+                    &serde_json::Value::String(sample.into()),
+                ) {
+                    return Err(format!(
+                        "{} {}: query parameter `{param}` schema rejects client value `{sample}`",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
             }
         }
     }
@@ -1057,4 +1097,20 @@ fn spec_contract_rejects_removed_plugins_inspect_operation() {
         err.contains("/api/v1/admin/plugins/inspect"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn spec_contract_rejects_incompatible_kinds_category_enum() {
+    let mut mutated = spec().clone();
+    let params = mutated["paths"]["/api/v1/admin/kinds"]["get"]["parameters"]
+        .as_array_mut()
+        .expect("kinds parameters");
+    let category = params
+        .iter_mut()
+        .find(|p| p["name"] == "category")
+        .expect("category parameter");
+    category["schema"]["enum"] = serde_json::json!(["auth", "store"]);
+    let err = check_client_operations(&mutated)
+        .expect_err("removing `plane` from GET /kinds category enum must fail contract gate");
+    assert!(err.contains("plane"), "unexpected error: {err}");
 }

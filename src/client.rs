@@ -225,6 +225,41 @@ pub struct Client {
     endpoint: String,
 }
 
+/// TCP + TLS connect deadline so dead or blackholed gateways fail predictably without starving
+/// TLS setup on busy hosts.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default total request timeout for ordinary metadata, key, and status calls.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Extended transfer timeout for large JSON uploads (plugin tarballs up to 128 MiB / ~171 MiB
+/// base64 and config applies up to 32 MiB) so legitimate installs over slower links do not abort
+/// mid-transfer as uncertain mutations.
+const LARGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Extract a `rustls::Error` (or tokio-rustls handshake EOF) from anywhere in a
+/// reqwest/hyper-rustls/std::io error chain so TLS handshake and certificate verification
+/// failures are reported distinctly from unreachable hosts.
+fn tls_error_detail(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    fn inspect(e: &(dyn std::error::Error + 'static)) -> Option<String> {
+        if let Some(tls) = e.downcast_ref::<rustls::Error>() {
+            return Some(tls.to_string());
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            if let Some(inner) = io.get_ref() {
+                if let Some(found) = inspect(inner) {
+                    return Some(found);
+                }
+            }
+            if io.kind() == std::io::ErrorKind::UnexpectedEof
+                && io.to_string().contains("tls handshake")
+            {
+                return Some(io.to_string());
+            }
+        }
+        e.source().and_then(inspect)
+    }
+    inspect(err)
+}
+
 impl Client {
     /// Build a client. `endpoint` is the gateway base (e.g. `http://localhost:8081`); `token` is
     /// the admin token sent as `x-admin-token` and `Authorization: Bearer`. TLS knobs mirror the
@@ -278,7 +313,8 @@ impl Client {
         crate::tls::install()?;
         let mut builder = HttpClient::builder()
             .default_headers(headers)
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
             // Never follow redirects. The admin token rides as the custom `x-admin-token` header,
             // and reqwest strips `Authorization` across a cross-origin redirect but NOT custom
             // headers — so a malicious or MITM'd 3xx to another host would exfiltrate the token.
@@ -367,16 +403,20 @@ impl Client {
     /// Turn a reqwest transport error into an actionable message (connection refused, DNS, TLS…).
     fn transport_error(&self, e: reqwest::Error) -> anyhow::Error {
         let e = e.without_url();
-        if e.is_connect() {
-            return anyhow!(
-                "no gateway reachable at {} (connection failed): {e}",
-                self.endpoint
-            );
-        }
         if e.is_timeout() {
             return anyhow!("request to {} timed out", self.endpoint);
         }
-        anyhow!("request to {} failed: {e}", self.endpoint)
+        if e.is_connect() {
+            if let Some(detail) = tls_error_detail(&e) {
+                return anyhow!("TLS handshake with {} failed: {detail}", self.endpoint);
+            }
+            let endpoint = self.endpoint.clone();
+            return anyhow::Error::new(e).context(format!(
+                "no gateway reachable at {endpoint} (connection failed)"
+            ));
+        }
+        let endpoint = self.endpoint.clone();
+        anyhow::Error::new(e).context(format!("request to {endpoint} failed"))
     }
 
     /// Report HTTP status without echoing untrusted response bodies; 401/403 get dedicated hints.
@@ -490,6 +530,7 @@ impl Client {
         let req = self
             .http
             .request(method, self.url(rel))
+            .timeout(LARGE_UPLOAD_TIMEOUT)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(body);
         let resp = self.execute(req, mutation, rel)?;

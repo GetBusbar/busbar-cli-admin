@@ -1462,40 +1462,33 @@ impl<'a> SecretSink<'a> {
         let staging = self.staging.take();
         let mut published = false;
         let result = (|| -> Result<()> {
+            // Stream through the fixed-capacity zeroizing buffer (never reallocating) with
+            // consistent DEL/C1/bidi escaping, and bound non-regular inherited Unix descriptors
+            // with a synchronous deadline writer.
             #[cfg(unix)]
-            let non_regular_inherited =
-                staging.is_none() && !self.file.metadata().map(|m| m.is_file()).unwrap_or(false);
-            #[cfg(not(unix))]
-            let non_regular_inherited = false;
-
-            if non_regular_inherited {
-                #[cfg(unix)]
-                {
-                    let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(4096));
-                    {
-                        let mut sanitized =
-                            JsonSanitizingWriter::new(ZeroizingBufWriter::new(&mut *buf));
-                        serde_json::to_writer_pretty(&mut sanitized, view)
-                            .context("writing credential JSON")?;
-                        sanitized
-                            .write_all(b"\n")
-                            .context("writing credential newline")?;
-                        sanitized.flush().context("flushing credential output")?;
-                    }
-                    write_inherited_with_deadline(&self.file, buf, INHERITED_SINK_WRITE_TIMEOUT)?;
-                }
+            let mut deadline_writer;
+            #[cfg(unix)]
+            let out: &mut dyn Write = if staging.is_none()
+                && !self.file.metadata().map(|m| m.is_file()).unwrap_or(false)
+            {
+                deadline_writer = DeadlineWriter::new(
+                    &mut self.file,
+                    std::time::Instant::now() + INHERITED_SINK_WRITE_TIMEOUT,
+                    "credential to inherited descriptor",
+                );
+                &mut deadline_writer
             } else {
-                // Buffered (and wiped) like stdout JSON, with consistent DEL/C1/bidi escaping
-                // even when writing directly to an inherited terminal descriptor (/dev/fd/1).
-                let mut sanitized =
-                    JsonSanitizingWriter::new(ZeroizingBufWriter::new(&mut self.file));
-                serde_json::to_writer_pretty(&mut sanitized, view)
-                    .context("writing credential JSON")?;
-                sanitized
-                    .write_all(b"\n")
-                    .context("writing credential newline")?;
-                sanitized.flush().context("flushing credential output")?;
-            }
+                &mut self.file
+            };
+            #[cfg(not(unix))]
+            let out: &mut dyn Write = &mut self.file;
+            let mut sanitized = JsonSanitizingWriter::new(ZeroizingBufWriter::new(out));
+            serde_json::to_writer_pretty(&mut sanitized, view)
+                .context("writing credential JSON")?;
+            sanitized
+                .write_all(b"\n")
+                .context("writing credential newline")?;
+            sanitized.flush().context("flushing credential output")?;
             if let Some(staging) = &staging {
                 self.file.sync_all().context("syncing credential output")?;
                 let directory = self.directory.as_ref().expect("regular sink directory");
@@ -1663,99 +1656,138 @@ const INHERITED_SINK_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::f
 #[cfg(unix)]
 const STDERR_DIAGNOSTIC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Execute a blocking I/O closure on a helper thread under a hard wall-clock deadline.
-///
-/// Even if a syscall (such as `write(2)` after another process steals pipe buffer space following
-/// `poll(POLLOUT)`) blocks inside the kernel, the caller still returns promptly at `deadline`.
+/// RAII guard that temporarily enables `O_NONBLOCK` on a Unix descriptor for a single `write(2)`
+/// syscall and restores the original status flags immediately on drop.
 #[cfg(unix)]
-fn run_with_deadline<F>(deadline: std::time::Instant, label: &'static str, f: F) -> Result<()>
-where
-    F: FnOnce() -> Result<()> + Send + 'static,
-{
-    use std::sync::mpsc;
-    let (tx, rx) = mpsc::sync_channel::<Result<()>>(1);
-    std::thread::Builder::new()
-        .name("bounded-fd-write".into())
-        .spawn(move || {
-            let _ = tx.send(f());
+struct NonBlockGuard {
+    fd: std::os::fd::RawFd,
+    restore: Option<nix::fcntl::OFlag>,
+}
+
+#[cfg(unix)]
+impl NonBlockGuard {
+    fn enter(fd: std::os::fd::RawFd) -> std::io::Result<Self> {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        let orig =
+            OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).map_err(std::io::Error::from)?);
+        if orig.contains(OFlag::O_NONBLOCK) {
+            return Ok(Self { fd, restore: None });
+        }
+        fcntl(fd, FcntlArg::F_SETFL(orig | OFlag::O_NONBLOCK)).map_err(std::io::Error::from)?;
+        Ok(Self {
+            fd,
+            restore: Some(orig),
         })
-        .with_context(|| format!("spawning bounded writer for {label}"))?;
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    match rx.recv_timeout(remaining) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => anyhow::bail!("timed out writing {label}"),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            anyhow::bail!("bounded writer thread for {label} exited unexpectedly")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NonBlockGuard {
+    fn drop(&mut self) {
+        if let Some(orig) = self.restore {
+            let _ = nix::fcntl::fcntl(self.fd, nix::fcntl::FcntlArg::F_SETFL(orig));
         }
     }
 }
 
-/// Write `data` to a Unix non-regular descriptor (pipe, FIFO, socket, or terminal) under a hard
-/// wall-clock deadline without mutating `O_NONBLOCK` on the shared open file description.
+/// Synchronous `Write` wrapper for non-regular Unix descriptors (pipes, FIFOs, sockets, terminals)
+/// bounded by one cumulative wall-clock deadline.
 ///
-/// The helper thread polls `POLLOUT` and writes POSIX `PIPE_BUF`-sized (512-byte) chunks so a
-/// stalled reader normally times out cleanly inside `poll` (zeroizing `data` before returning),
-/// while [`run_with_deadline`] guarantees the same upper bound even if a concurrent writer consumes
-/// pipe capacity between `poll` and `write(2)`.
+/// Waits in `poll(POLLOUT)` without altering file-status flags, then enables `O_NONBLOCK` only for
+/// the individual non-blocking `write(2)` call via [`NonBlockGuard`] (restored immediately on
+/// return). Because every write is synchronous and non-blocking on the calling thread, a concurrent
+/// writer consuming pipe capacity between `poll` and `write` returns `WouldBlock` rather than
+/// blocking past the deadline, and no background writer can ever emit bytes after timeout.
 #[cfg(unix)]
-fn write_fd_with_deadline(
-    file: &std::fs::File,
-    data: Zeroizing<Vec<u8>>,
-    timeout: std::time::Duration,
+struct DeadlineWriter<'a> {
+    file: &'a mut std::fs::File,
+    deadline: std::time::Instant,
     label: &'static str,
-) -> Result<()> {
-    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-    use std::os::fd::AsFd as _;
-    const PIPE_CHUNK: usize = 512;
-    let mut writer = file
-        .try_clone()
-        .with_context(|| format!("duplicating {label} descriptor"))?;
-    let deadline = std::time::Instant::now() + timeout;
-    run_with_deadline(deadline, label, move || {
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let remaining = deadline
+}
+
+#[cfg(unix)]
+impl<'a> DeadlineWriter<'a> {
+    fn new(file: &'a mut std::fs::File, deadline: std::time::Instant, label: &'static str) -> Self {
+        Self {
+            file,
+            deadline,
+            label,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Write for DeadlineWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        const PIPE_CHUNK: usize = 512;
+        loop {
+            let remaining = self
+                .deadline
                 .checked_duration_since(std::time::Instant::now())
                 .filter(|d| !d.is_zero())
-                .ok_or_else(|| anyhow::anyhow!("timed out writing {label}"))?;
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out writing {}", self.label),
+                    )
+                })?;
             let ms = u16::try_from(remaining.as_millis().max(1)).unwrap_or(u16::MAX);
-            let mut fds = [PollFd::new(writer.as_fd(), PollFlags::POLLOUT)];
+            let mut fds = [PollFd::new(self.file.as_fd(), PollFlags::POLLOUT)];
             match poll(&mut fds, PollTimeout::from(ms)) {
-                Ok(0) => anyhow::bail!("timed out writing {label}"),
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out writing {}", self.label),
+                    ));
+                }
                 Ok(_) => {}
                 Err(nix::errno::Errno::EINTR) => continue,
-                Err(e) => {
-                    return Err(
-                        anyhow::Error::new(e).context(format!("polling {label} descriptor"))
-                    );
-                }
+                Err(e) => return Err(std::io::Error::from(e)),
             }
             let revents = fds[0].revents().unwrap_or(PollFlags::empty());
             if revents.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
                 && !revents.contains(PollFlags::POLLOUT)
             {
-                anyhow::bail!("{label} descriptor became unwritable (broken pipe or error)");
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    format!(
+                        "{} descriptor became unwritable (broken pipe or error)",
+                        self.label
+                    ),
+                ));
             }
-            let end = (offset + PIPE_CHUNK).min(data.len());
-            match writer.write(&data[offset..end]) {
-                Ok(0) => anyhow::bail!("{label} descriptor accepted zero bytes"),
-                Ok(n) => offset += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(anyhow::Error::new(e).context(format!("writing {label}"))),
+            let chunk = buf.len().min(PIPE_CHUNK);
+            let write_result = {
+                let _guard = NonBlockGuard::enter(self.file.as_raw_fd())?;
+                self.file.write(&buf[..chunk])
+            };
+            match write_result {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        format!("{} descriptor accepted zero bytes", self.label),
+                    ));
+                }
+                Ok(n) => return Ok(n),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::Interrupted
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
             }
         }
-        Ok(())
-    })
-}
+    }
 
-/// Write `data` to an inherited non-regular Unix descriptor under a hard deadline.
-#[cfg(unix)]
-fn write_inherited_with_deadline(
-    file: &std::fs::File,
-    data: Zeroizing<Vec<u8>>,
-    timeout: std::time::Duration,
-) -> Result<()> {
-    write_fd_with_deadline(file, data, timeout, "credential to inherited descriptor")
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Write pre-formatted diagnostic bytes to `stderr`, bounding non-regular Unix descriptors (such as
@@ -1770,7 +1802,7 @@ fn write_stderr_bytes_bounded(data: Zeroizing<Vec<u8>>) -> Result<()> {
             .try_clone_to_owned()
             .context("duplicating stderr descriptor")?;
         let file = std::fs::File::from(owned);
-        write_bytes_to_fd_bounded(&file, data, STDERR_DIAGNOSTIC_TIMEOUT, "stderr")
+        write_bytes_to_fd_bounded(&file, &data, STDERR_DIAGNOSTIC_TIMEOUT, "stderr")
     }
     #[cfg(not(unix))]
     {
@@ -1791,20 +1823,23 @@ fn write_stderr_line_bounded(args: std::fmt::Arguments<'_>) -> Result<()> {
 #[cfg(unix)]
 fn write_bytes_to_fd_bounded(
     file: &std::fs::File,
-    data: Zeroizing<Vec<u8>>,
+    data: &[u8],
     timeout: std::time::Duration,
     label: &'static str,
 ) -> Result<()> {
-    if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
-        let mut handle = file
-            .try_clone()
-            .with_context(|| format!("duplicating {label} descriptor"))?;
+    let mut handle = file
+        .try_clone()
+        .with_context(|| format!("duplicating {label} descriptor"))?;
+    if handle.metadata().map(|m| m.is_file()).unwrap_or(false) {
         handle
-            .write_all(&data)
+            .write_all(data)
             .with_context(|| format!("writing {label}"))?;
         return Ok(());
     }
-    write_fd_with_deadline(file, data, timeout, label)
+    let mut bounded = DeadlineWriter::new(&mut handle, std::time::Instant::now() + timeout, label);
+    bounded
+        .write_all(data)
+        .with_context(|| format!("writing {label}"))
 }
 
 fn wipe_json(value: &mut serde_json::Value) {

@@ -20,11 +20,25 @@ PORT=${BUSBAR_ITEST_PORT:-19080}
 ADMIN_PORT=${BUSBAR_ITEST_ADMIN_PORT:-19081}
 READY_TIMEOUT=${BUSBAR_ITEST_READY_TIMEOUT:-60}
 case "$READY_TIMEOUT" in
-  ''|*[!0-9]*|0) echo "BUSBAR_ITEST_READY_TIMEOUT must be a positive integer: $READY_TIMEOUT" >&2; exit 1 ;;
+  ''|*[!0-9]*|0*) echo "BUSBAR_ITEST_READY_TIMEOUT must be a positive decimal integer without leading zeros: $READY_TIMEOUT" >&2; exit 1 ;;
 esac
 WORK=$(mktemp -d)
 BUSBAR_PID=
 PROBE_PID=
+terminate_probe() {
+  if [ -n "${PROBE_PID:-}" ]; then
+    kill "$PROBE_PID" 2>/dev/null || true
+    for _ in {1..10}; do
+      kill -0 "$PROBE_PID" 2>/dev/null || break
+      sleep 0.05
+    done
+    if kill -0 "$PROBE_PID" 2>/dev/null; then
+      kill -KILL "$PROBE_PID" 2>/dev/null || true
+    fi
+    wait "$PROBE_PID" 2>/dev/null || true
+    PROBE_PID=
+  fi
+}
 cleanup() {
   local ec=$?
   trap - EXIT
@@ -32,11 +46,7 @@ cleanup() {
     echo "=== busbar log ===" >&2
     cat "$WORK/busbar.log" >&2
   fi
-  if [ -n "$PROBE_PID" ]; then
-    kill "$PROBE_PID" 2>/dev/null || true
-    kill -KILL "$PROBE_PID" 2>/dev/null || true
-    wait "$PROBE_PID" 2>/dev/null || true
-  fi
+  terminate_probe
   if [ -n "$BUSBAR_PID" ]; then
     kill "$BUSBAR_PID" 2>/dev/null || true
     # Poll in this shell: no watchdog helper is left sleeping after ordinary exits.
@@ -139,7 +149,7 @@ BUSBAR_PID=$!
 # Wait for the admin listener (`info --json` reporting ready) under a hard wall-clock deadline
 # that also bounds each individual `busbar-admin info --json` probe.
 ready=0
-ready_deadline=$(( $(date +%s) + READY_TIMEOUT ))
+ready_deadline=$(( $(date +%s) + 10#$READY_TIMEOUT ))
 while [ "$(date +%s)" -lt "$ready_deadline" ]; do
   kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited before readiness" >&2; exit 1; }
   "$ADM" info --json >"$WORK/ready.json" 2>"$WORK/ready.err" &
@@ -147,24 +157,13 @@ while [ "$(date +%s)" -lt "$ready_deadline" ]; do
   probe_timed_out=0
   while kill -0 "$PROBE_PID" 2>/dev/null; do
     if ! kill -0 "$BUSBAR_PID" 2>/dev/null; then
-      kill "$PROBE_PID" 2>/dev/null || true
-      wait "$PROBE_PID" 2>/dev/null || true
-      PROBE_PID=
+      terminate_probe
       echo "busbar exited during readiness" >&2
       exit 1
     fi
     if [ "$(date +%s)" -ge "$ready_deadline" ]; then
       probe_timed_out=1
-      kill "$PROBE_PID" 2>/dev/null || true
-      for _ in {1..10}; do
-        kill -0 "$PROBE_PID" 2>/dev/null || break
-        sleep 0.05
-      done
-      if kill -0 "$PROBE_PID" 2>/dev/null; then
-        kill -KILL "$PROBE_PID" 2>/dev/null || true
-      fi
-      wait "$PROBE_PID" 2>/dev/null || true
-      PROBE_PID=
+      terminate_probe
       printf 'busbar-admin info --json exceeded the %ss readiness deadline\n' "$READY_TIMEOUT" >"$WORK/ready.err"
       break
     fi
@@ -179,11 +178,11 @@ while [ "$(date +%s)" -lt "$ready_deadline" ]; do
   if [ "$probe_rc" -eq 0 ]; then
     kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited during readiness" >&2; exit 1; }
     [ "$(date +%s)" -le "$ready_deadline" ] || break
-    if jq -e '(.readiness == null) or (.readiness.ready == true)' "$WORK/ready.json" >/dev/null 2>&1; then
+    if jq -e '.readiness.ready == true' "$WORK/ready.json" >/dev/null 2>&1; then
       ready=1
       break
     fi
-    printf 'gateway info reported readiness.ready=false\n' >"$WORK/ready.err"
+    printf 'gateway info did not report readiness.ready=true\n' >"$WORK/ready.err"
   fi
   [ "$(date +%s)" -lt "$ready_deadline" ] || break
   sleep 0.5

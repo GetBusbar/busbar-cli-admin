@@ -22,6 +22,10 @@ case "${1:-}" in
   '')
     echo "$$" > "$CALLER_STATE.pid"
     if [ "$CALLER_CASE" = exited ]; then exit 23; fi
+    if [ "$CALLER_CASE" = term-stubborn ]; then
+      while [ ! -f "$CALLER_STATE.probe_ready" ]; do sleep 0.01; done
+      exit 23
+    fi
     if [ "$CALLER_CASE" = stubborn ]; then
       # Ignore TERM with no child processes, and announce readiness only after installing the trap
       # so cleanup cannot win a startup race.
@@ -349,3 +353,48 @@ if [ -f "$CALLER_STATE.pid" ]; then
   rm "$CALLER_STATE.pid"
 fi
 [ -z "$(ls -A "$TMPDIR")" ] || { echo 'stalled readiness leaked temporary credentials' >&2; exit 1; }
+
+# Leading-zero timeout values (such as 08/09, invalid octal in bash arithmetic) must fail
+# immediately at validation before launching busbar.
+if BUSBAR_ITEST_READY_TIMEOUT=08 bash "$ROOT/scripts/integration.sh" "$WORK/legacy-busbar" "$WORK/admin" >"$WORK/octal-timeout.log" 2>&1; then
+  echo 'leading-zero BUSBAR_ITEST_READY_TIMEOUT unexpectedly passed' >&2; exit 1
+fi
+grep -q 'without leading zeros' "$WORK/octal-timeout.log" || { cat "$WORK/octal-timeout.log"; exit 1; }
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'octal timeout leaked temporary credentials' >&2; exit 1; }
+
+# A 1.6.0 info response that omits `.readiness` must never be treated as ready.
+cat > "$WORK/missing-readiness-admin" <<'SH'
+#!/usr/bin/env bash
+echo '{"version":"1.6.0"}'
+SH
+chmod +x "$WORK/missing-readiness-admin"
+export CALLER_CASE=missing-readiness CALLER_STATE="$WORK/missing-readiness.applied"
+if BUSBAR_ITEST_READY_TIMEOUT=2 bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/missing-readiness-admin" >"$WORK/missing-readiness.log" 2>&1; then
+  echo 'missing readiness field unexpectedly passed' >&2; exit 1
+fi
+grep -q 'did not report readiness.ready=true' "$WORK/missing-readiness.log" || { cat "$WORK/missing-readiness.log"; exit 1; }
+if [ -f "$CALLER_STATE.pid" ]; then
+  pid=$(cat "$CALLER_STATE.pid")
+  if kill -0 "$pid" 2>/dev/null; then echo "missing-readiness leaked gateway: $pid" >&2; exit 1; fi
+  rm "$CALLER_STATE.pid"
+fi
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'missing readiness leaked temporary credentials' >&2; exit 1; }
+
+# A TERM-ignoring probe active when the gateway exits must still be escalated to SIGKILL promptly.
+cat > "$WORK/term-stubborn-admin" <<'SH'
+#!/usr/bin/env bash
+trap '' TERM
+: > "$CALLER_STATE.probe_ready"
+exec sleep 30
+SH
+chmod +x "$WORK/term-stubborn-admin"
+export CALLER_CASE=term-stubborn CALLER_STATE="$WORK/term-stubborn.applied"
+start_ts=$(date +%s)
+if BUSBAR_ITEST_READY_TIMEOUT=15 bash "$ROOT/scripts/integration.sh" "$WORK/busbar" "$WORK/term-stubborn-admin" >"$WORK/term-stubborn.log" 2>&1; then
+  echo 'exited gateway with TERM-stubborn probe unexpectedly passed' >&2; exit 1
+fi
+elapsed=$(( $(date +%s) - start_ts ))
+[ "$elapsed" -le 5 ] || { echo "TERM-stubborn probe blocked gateway-exit path (${elapsed}s)" >&2; cat "$WORK/term-stubborn.log"; exit 1; }
+grep -q 'busbar exited during readiness' "$WORK/term-stubborn.log" || { cat "$WORK/term-stubborn.log"; exit 1; }
+rm -f "$CALLER_STATE.pid"
+[ -z "$(ls -A "$TMPDIR")" ] || { echo 'TERM-stubborn probe leaked temporary credentials' >&2; exit 1; }

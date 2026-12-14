@@ -180,11 +180,11 @@ interruption, truncated body, or `5xx` leaves a mutation's outcome uncertain —
 `keys create` or `keys rotate`, whose credentials are only shown once — re-running with the same
 `--idempotency-key` and **identical request bytes** replays the original settled response while
 it remains in the gateway's replay window (~10 minutes; secret replay is process-local). Keep the
-input file unchanged across `config apply` retries; grantless `keys create` and explicit
-`--grant FIELD=ITEM` replays with `--idempotency-key` skip `GET /kinds` preflight so replay
-recovery is never blocked by transient discovery errors, while `--allow-all`, `--no-pools`, and
-`--allowed-pool` query `GET /kinds?category=plane` (a concurrent plane-catalog change can alter
-the generated body and produce `409 idempotency_mismatch`).
+input file unchanged across `config apply` retries. With `--idempotency-key`, `keys create`
+requires deterministic grant flags — either no grant flags (zero plane access) or explicit
+`--grant FIELD=ITEM` flags — and refuses discovery-dependent shorthands (`--allow-all`,
+`--no-pools`, `--allowed-pool`) before dispatch so replay recovery never depends on live
+`GET /kinds` availability or plane-catalog stability.
 
 ### JSON output
 

@@ -557,6 +557,11 @@ fn sample_key_view() -> KeyView {
         enabled: true,
         created_at: 0,
         etag: Some("\"k-1\"".into()),
+        admin: Some(KeyAdminView {
+            scope: "read-only".into(),
+            verbs: vec!["get_info".into()],
+            verbs_all: false,
+        }),
         allow_caller_credential: Some(vec!["*".into()]),
         grants,
     }
@@ -697,6 +702,12 @@ fn key_shapes_match_the_spec() {
                 public_id: "AKIA1".into(),
                 secret: "sec".into(),
             }],
+            admin: Some(KeyAdminView {
+                scope: "full".into(),
+                verbs: vec![],
+                verbs_all: true,
+            }),
+            allow_caller_credential: Some(vec!["*".into()]),
             grants: PlaneGrants::default(),
         },
     );
@@ -714,6 +725,12 @@ fn key_shapes_match_the_spec() {
             token: None,
             expires_at: None,
             secret: None,
+            admin: Some(KeyAdminView {
+                scope: "full".into(),
+                verbs: vec![],
+                verbs_all: true,
+            }),
+            allow_caller_credential: Some(vec!["*".into()]),
             grants: PlaneGrants::default(),
         },
     );

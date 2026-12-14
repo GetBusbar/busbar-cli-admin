@@ -90,7 +90,7 @@ use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use client::{
-    Client, CreateKeyReq, CreatedKeyView, InfoView, KeyView, PlaneGrants, PluginView,
+    Client, CreateKeyReq, CreatedKeyView, InfoView, KeyAdminView, KeyView, PlaneGrants, PluginView,
     RotatedKeyView, Secret, Tls,
 };
 
@@ -887,15 +887,23 @@ fn parse_labels<'a>(
     Ok(labels)
 }
 
-/// The GRANTS cell in `keys list`: `(none)` when neither plane grants nor passthrough
-/// `allow_caller_credential` grants any item (absent, `null`, or `[]` in Busbar 1.6.0), `*` for
-/// wildcard-only, or the comma-joined items cut to 12 characters.
-struct GrantsSummary<'a>(&'a PlaneGrants, Option<&'a [String]>);
+/// The GRANTS cell in `keys list`: `(none)` when plane grants, passthrough
+/// `allow_caller_credential`, and `admin` grants are all empty/absent, `*` for wildcard-only,
+/// or the semicolon-joined grants cut to 12 characters.
+struct GrantsSummary<'a>(
+    &'a PlaneGrants,
+    Option<&'a [String]>,
+    Option<&'a KeyAdminView>,
+);
 
 impl std::fmt::Display for GrantsSummary<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const MAX: usize = 12;
-        let mut non_empty: Vec<(&str, &[String])> = self
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(admin) = self.2 {
+            parts.push(format!("admin:{}", admin.scope));
+        }
+        let non_empty: Vec<(&str, &[String])> = self
             .0
             .iter()
             .filter_map(|(field, items)| {
@@ -905,24 +913,29 @@ impl std::fmt::Display for GrantsSummary<'_> {
                     .map(|list| (field.as_str(), list))
             })
             .collect();
-        if let Some(passthrough) = self.1.filter(|list| !list.is_empty()) {
-            non_empty.push(("caller", passthrough));
+        if parts.is_empty()
+            && self.1.filter(|list| !list.is_empty()).is_none()
+            && non_empty.len() == 1
+            && non_empty[0].0 == "allowed_pools"
+        {
+            let summary = non_empty[0].1.join(",");
+            return if summary.chars().nth(MAX).is_none() {
+                f.pad(Cell::whole(summary.chars()).as_str())
+            } else {
+                f.pad(Cell::cut(summary.chars(), MAX).as_str())
+            };
         }
-        if non_empty.is_empty() {
+        for (field, items) in non_empty {
+            let short = field.strip_prefix("allowed_").unwrap_or(field);
+            parts.push(format!("{short}:{}", items.join(",")));
+        }
+        if let Some(passthrough) = self.1.filter(|list| !list.is_empty()) {
+            parts.push(format!("caller:{}", passthrough.join(",")));
+        }
+        if parts.is_empty() {
             return f.pad("(none)");
         }
-        let summary = if non_empty.len() == 1 && non_empty[0].0 == "allowed_pools" {
-            non_empty[0].1.join(",")
-        } else {
-            non_empty
-                .iter()
-                .map(|(field, items)| {
-                    let short = field.strip_prefix("allowed_").unwrap_or(field);
-                    format!("{short}:{}", items.join(","))
-                })
-                .collect::<Vec<_>>()
-                .join(";")
-        };
+        let summary = parts.join(";");
         if summary.chars().nth(MAX).is_none() {
             f.pad(Cell::whole(summary.chars()).as_str())
         } else {
@@ -933,11 +946,15 @@ impl std::fmt::Display for GrantsSummary<'_> {
 
 #[cfg(test)]
 fn grants_summary(grants: &PlaneGrants) -> GrantsSummary<'_> {
-    GrantsSummary(grants, None)
+    GrantsSummary(grants, None, None)
 }
 
 fn key_grants_summary(k: &KeyView) -> GrantsSummary<'_> {
-    GrantsSummary(&k.grants, k.allow_caller_credential.as_deref())
+    GrantsSummary(
+        &k.grants,
+        k.allow_caller_credential.as_deref(),
+        k.admin.as_ref(),
+    )
 }
 
 /// Map `--issue <KIND>` and the legacy `--issue-aws-credential` flag onto the 1.6.0
@@ -1017,16 +1034,18 @@ fn cmd_keys_create(
     // `CreateKeyReq` always serializes the Busbar 1.6.0 `"issue"` field (including `[]`), so any
     // pre-1.6.0 gateway (`deny_unknown_fields`, where omitted `allowed_pools` meant all pools)
     // rejects `POST /keys` with HTTP 400 directly — never failing open even without a `/kinds`
-    // preflight. Query `GET /kinds?category=plane` only when plane-field expansion or pre-submit
-    // validation needs it:
-    // - `--allow-all`, `--no-pools`, `--allowed-pool` always require the gateway's declared planes;
-    // - explicit `--grant FIELD=ITEM` queries `/kinds` unless `--idempotency-key` is supplied (so
-    //   an idempotent replay is never blocked by a transient `/kinds` 5xx or timeout);
-    // - grantless mints skip `/kinds` completely (works for `post_keys`-only tokens and replays).
-    let needs_kinds = a.allow_all
-        || a.no_pools
-        || !a.allowed_pools.is_empty()
-        || (!a.grants.is_empty() && !c.has_idempotency_key());
+    // preflight. Discovery-dependent shorthands (`--allow-all`, `--no-pools`, `--allowed-pool`)
+    // depend on live `GET /kinds?category=plane` output and therefore cannot guarantee byte-exact
+    // replay under `--idempotency-key`; refuse that combination before dispatch so every idempotent
+    // `keys create` is 100% deterministic and never blocked by `/kinds` outages or plane drift.
+    let uses_discovery_shorthand = a.allow_all || a.no_pools || !a.allowed_pools.is_empty();
+    if c.has_idempotency_key() && uses_discovery_shorthand {
+        anyhow::bail!(
+            "--idempotency-key cannot be combined with discovery-dependent flags (--allow-all, --no-pools, --allowed-pool) because GET /kinds outages or catalog changes can block or alter replay; omit grant flags for no access or pass explicit --grant <FIELD>=<ITEM> flags for deterministic replay"
+        );
+    }
+    let needs_kinds =
+        uses_discovery_shorthand || (!a.grants.is_empty() && !c.has_idempotency_key());
     let declared_grant_fields = if needs_kinds {
         Some(c.plane_grant_fields()?)
     } else {
@@ -2368,9 +2387,32 @@ fn write_key_view(k: &KeyView, json: bool, out: &mut dyn Write) -> Result<()> {
         .allow_caller_credential
         .as_deref()
         .is_some_and(|list| !list.is_empty());
-    if k.grants.is_empty() && !has_passthrough {
+    let has_admin = k.admin.is_some();
+    if k.grants.is_empty() && !has_passthrough && !has_admin {
         write_terminal_line(out, format_args!("  grants:     (none)"))?;
     } else {
+        if let Some(admin) = &k.admin {
+            if admin.verbs_all {
+                write_terminal_line(
+                    out,
+                    format_args!("  admin:      {} (all verbs)", admin.scope),
+                )?;
+            } else if admin.verbs.is_empty() {
+                write_terminal_line(
+                    out,
+                    format_args!("  admin:      {} (no verbs)", admin.scope),
+                )?;
+            } else {
+                write_terminal_line(
+                    out,
+                    format_args!(
+                        "  admin:      {} ({})",
+                        admin.scope,
+                        CommaList(&admin.verbs)
+                    ),
+                )?;
+            }
+        }
         for (field, items) in k.grants.iter() {
             match items.as_deref() {
                 None | Some([]) => {
@@ -2488,34 +2530,39 @@ fn write_rotated(
 }
 
 fn cmd_keys_revoke(c: &Client, id: &str, json: bool) -> Result<()> {
+    let summary_out = BoundedStdout::prepare(true)?;
     let v = c.revoke_key(id)?;
-    let output = (|| -> Result<()> {
-        if json {
-            return print_json(&v);
-        }
-        human_println!(
-            "revoked key {} (denylisted; the record remains for audit)",
-            v.revoked
-        );
-        Ok(())
-    })();
-    output.context(
-        "the gateway acknowledged key revocation, but summary output failed; inspect gateway state before retrying",
-    )
+    summary_out
+        .with_writer(|out| {
+            if json {
+                return write_json(&v, out);
+            }
+            write_terminal_line(
+                out,
+                format_args!(
+                    "revoked key {} (denylisted; the record remains for audit)",
+                    v.revoked
+                ),
+            )
+        })
+        .context(
+            "the gateway acknowledged key revocation, but summary output failed; inspect gateway state before retrying",
+        )
 }
 
 fn cmd_keys_delete(c: &Client, id: &str, json: bool) -> Result<()> {
+    let summary_out = BoundedStdout::prepare(true)?;
     c.delete_key(id)?;
-    let output = (|| -> Result<()> {
-        if json {
-            return print_json(&serde_json::json!({"deleted": id}));
-        }
-        human_println!("deleted key {id} (revoked and tombstoned)");
-        Ok(())
-    })();
-    output.context(
-        "the gateway acknowledged key deletion, but summary output failed; inspect gateway state before retrying",
-    )
+    summary_out
+        .with_writer(|out| {
+            if json {
+                return write_json(&serde_json::json!({"deleted": id}), out);
+            }
+            write_terminal_line(out, format_args!("deleted key {id} (revoked and tombstoned)"))
+        })
+        .context(
+            "the gateway acknowledged key deletion, but summary output failed; inspect gateway state before retrying",
+        )
 }
 
 fn cmd_plugins_list(c: &Client, plugin_type: &str, json: bool) -> Result<()> {
@@ -2991,16 +3038,19 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
         .with_context(|| format!("parsing {} as UTF-8 JSON", file.display()))?;
     serde_json::from_str::<serde::de::IgnoredAny>(text)
         .with_context(|| format!("parsing {} as JSON", file.display()))?;
+    let summary_out = BoundedStdout::prepare(true)?;
     let resp = c.config_apply(std::mem::take(&mut *encoded))?;
     if json {
-        print_json(&resp).with_context(|| {
-            if resp.applied {
-                "the gateway applied the config, but its response could not be written; \
-                 inspect gateway state before re-applying"
-            } else {
-                "writing the config apply response"
-            }
-        })?;
+        summary_out
+            .with_writer(|out| write_json(&resp, out))
+            .with_context(|| {
+                if resp.applied {
+                    "the gateway applied the config, but its response could not be written; \
+                     inspect gateway state before re-applying"
+                } else {
+                    "writing the config apply response"
+                }
+            })?;
     }
     // The server signals ACCEPTED-BUT-NOT-APPLIED in-band via `applied: false` on a 200 — a soft
     // failure the HTTP status alone doesn't convey. A scriptable caller (`... && echo ok`) must
@@ -3016,23 +3066,30 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
         );
     }
     if !json {
-        let output = (|| -> Result<()> {
-            human_println!("config applied — now at version {}", resp.config_version);
-            if !resp.reload_to_apply.is_empty() {
-                human_println!(
-                    "restart required to apply: {}",
-                    CommaList(&resp.reload_to_apply)
-                );
-            }
-            if !resp.note.is_empty() {
-                human_println!("note: {}", resp.note);
-            }
-            Ok(())
-        })();
-        output.context(
-            "the gateway applied the config, but its response could not be written; \
-             inspect gateway state before re-applying",
-        )?;
+        summary_out
+            .with_writer(|out| {
+                write_terminal_line(
+                    out,
+                    format_args!("config applied — now at version {}", resp.config_version),
+                )?;
+                if !resp.reload_to_apply.is_empty() {
+                    write_terminal_line(
+                        out,
+                        format_args!(
+                            "restart required to apply: {}",
+                            CommaList(&resp.reload_to_apply)
+                        ),
+                    )?;
+                }
+                if !resp.note.is_empty() {
+                    write_terminal_line(out, format_args!("note: {}", resp.note))?;
+                }
+                Ok(())
+            })
+            .context(
+                "the gateway applied the config, but its response could not be written; \
+                 inspect gateway state before re-applying",
+            )?;
     }
     Ok(())
 }

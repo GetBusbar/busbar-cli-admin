@@ -2543,7 +2543,8 @@ fn cmd_keys_revoke(c: &Client, id: &str, json: bool) -> Result<()> {
                     "revoked key {} (denylisted; the record remains for audit)",
                     v.revoked
                 ),
-            )
+            )?;
+            Ok(())
         })
         .context(
             "the gateway acknowledged key revocation, but summary output failed; inspect gateway state before retrying",
@@ -2558,7 +2559,11 @@ fn cmd_keys_delete(c: &Client, id: &str, json: bool) -> Result<()> {
             if json {
                 return write_json(&serde_json::json!({"deleted": id}), out);
             }
-            write_terminal_line(out, format_args!("deleted key {id} (revoked and tombstoned)"))
+            write_terminal_line(
+                out,
+                format_args!("deleted key {id} (revoked and tombstoned)"),
+            )?;
+            Ok(())
         })
         .context(
             "the gateway acknowledged key deletion, but summary output failed; inspect gateway state before retrying",
@@ -3051,21 +3056,30 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
                     "writing the config apply response"
                 }
             })?;
-    }
-    // The server signals ACCEPTED-BUT-NOT-APPLIED in-band via `applied: false` on a 200 — a soft
-    // failure the HTTP status alone doesn't convey. A scriptable caller (`... && echo ok`) must
-    // see a nonzero exit here, not a "config applied" success line.
-    if !resp.applied {
-        anyhow::bail!(
-            "gateway did NOT apply the config (applied=false){}",
-            if resp.note.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", resp.note)
-            }
-        );
-    }
-    if !json {
+        if !resp.applied {
+            anyhow::bail!(
+                "gateway did NOT apply the config (applied=false){}",
+                if resp.note.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", resp.note)
+                }
+            );
+        }
+    } else {
+        // The server signals ACCEPTED-BUT-NOT-APPLIED in-band via `applied: false` on a 200 — a soft
+        // failure the HTTP status alone doesn't convey. A scriptable caller (`... && echo ok`) must
+        // see a nonzero exit here, not a "config applied" success line.
+        if !resp.applied {
+            anyhow::bail!(
+                "gateway did NOT apply the config (applied=false){}",
+                if resp.note.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", resp.note)
+                }
+            );
+        }
         summary_out
             .with_writer(|out| {
                 write_terminal_line(

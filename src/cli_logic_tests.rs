@@ -93,7 +93,7 @@ fn key_readback_renders_absent_and_null_grants_as_none_never_all() {
     write_key_view(&wildcard, false, &mut out).unwrap();
     let rendered = String::from_utf8(out).unwrap();
     assert!(rendered.contains("allowed_models: * (all)"), "{rendered}");
-    assert_eq!(grants_summary(&wildcard.grants).to_string(), "*");
+    assert_eq!(grants_summary(&wildcard.grants).to_string(), "models:*");
 }
 
 // ── credential output (CREDENTIAL-LOCKDOWN H11) ──────────────────────────────────────────
@@ -631,7 +631,7 @@ fn borrowed_cells_render_exactly_as_the_strings_they_replace() {
     for p in &pools {
         let mut grants = PlaneGrants::default();
         if let Some(items) = p {
-            grants.insert("allowed_models".into(), Some(items.clone()));
+            grants.insert("allowed_pools".into(), Some(items.clone()));
         }
         assert_eq!(
             format!("[{:<12}]", grants_summary(&grants)),

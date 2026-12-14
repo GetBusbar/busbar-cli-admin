@@ -18,14 +18,24 @@ ADM=${2:?path to the busbar-admin binary}
 
 PORT=${BUSBAR_ITEST_PORT:-19080}
 ADMIN_PORT=${BUSBAR_ITEST_ADMIN_PORT:-19081}
+READY_TIMEOUT=${BUSBAR_ITEST_READY_TIMEOUT:-60}
+case "$READY_TIMEOUT" in
+  ''|*[!0-9]*|0) echo "BUSBAR_ITEST_READY_TIMEOUT must be a positive integer: $READY_TIMEOUT" >&2; exit 1 ;;
+esac
 WORK=$(mktemp -d)
 BUSBAR_PID=
+PROBE_PID=
 cleanup() {
   local ec=$?
   trap - EXIT
   if [ "$ec" -ne 0 ] && [ -f "$WORK/busbar.log" ]; then
     echo "=== busbar log ===" >&2
     cat "$WORK/busbar.log" >&2
+  fi
+  if [ -n "$PROBE_PID" ]; then
+    kill "$PROBE_PID" 2>/dev/null || true
+    kill -KILL "$PROBE_PID" 2>/dev/null || true
+    wait "$PROBE_PID" 2>/dev/null || true
   fi
   if [ -n "$BUSBAR_PID" ]; then
     kill "$BUSBAR_PID" 2>/dev/null || true
@@ -74,16 +84,12 @@ fi
 [ -s "$WORK/signing.key" ] || { echo "--generate-signing-key produced no key" >&2; exit 1; }
 # ── admin-auth config grammar ─────────────────────────────────────────────────────────────────
 # The admin-token provider is defined once under top-level `identity-providers:` and referenced by
-# BARE NAME from `auth.admin_auth:` (1.5.3 and later). The pre-1.5.3 inline form is not supported.
-# From 1.6.0 the version IS the discriminator (see "Which grammar" below). The 1.6.0 operator
-# credential is still `token:` on the `admin-tokens` definition, but ONLY a distribution that links
-# the admin-tokens plugin knows that word: core's bare composition root (no plugins) reads the
-# operator words as empty and rejects `token:` as meaningless (BUSBAR-3015). So the 1.6.0 fixture
-# must be run against the default distribution (dist/default), which release qualification builds when present.
-write_config() { # $1 = grammar: v1.6.0 | modern (1.5.3-1.5.5)
+# BARE NAME from `auth.admin_auth:`. The 1.6.0 operator credential is `token:` on the
+# `admin-tokens` definition, which requires a distribution that links the admin-tokens plugin
+# (dist/default, which release qualification builds when present).
+write_config() {
   # JSON is also YAML. Keep the ORIGINAL operator document available for config apply: the
   # redacted GET /config view is a topology projection, never a round-trippable deploy config.
-  local grammar=$1
   jq -n \
     --arg listen "127.0.0.1:${PORT}" \
     --arg admin_listen "127.0.0.1:${ADMIN_PORT}" \
@@ -100,59 +106,77 @@ write_config() { # $1 = grammar: v1.6.0 | modern (1.5.3-1.5.5)
   # A visible topology change proves the returned acknowledgement was actually installed.
   jq -n \
     --slurpfile cfg "$BUSBAR_CONFIG" \
-    --arg grammar "$grammar" \
     '{
       config: ($cfg[0] | .models["apply-proof"] = {provider: "mock"}),
       providers: {
-        mock: (
-          {protocol: "anthropic", base_url: "http://127.0.0.1:9"} +
-          (if $grammar == "v1.6.0" then {api_key: {env: "MOCK_KEY"}} else {api_key_env: "MOCK_KEY"} end)
-        )
+        mock: {protocol: "anthropic", base_url: "http://127.0.0.1:9", api_key: {env: "MOCK_KEY"}}
       }
     }' > "$WORK/apply.json"
 }
 
-# ── Which grammar: picked from the core's REPORTED version ─────────────────────────────────────
-# `busbar --version` prints `busbar <semver>`. A core at or past 1.6.0 gets the 1.6.0 fixture and
-# it is held STRICT: `--validate` must accept it, with no fallback to an older grammar (a 1.6.0
-# core that rejects its own fixture is a real failure, never a vintage difference). An older core
-# gets the 1.5.x identity-providers grammar.
+# ── Core version gate ─────────────────────────────────────────────────────────────────────────
+# `busbar-admin` requires Busbar >= 1.6.0 (`GET /api/v1/admin/kinds?category=plane`) so `keys
+# create` never fails open on privileges against older gateways. A pre-release (1.6.0-dev.1)
+# sorts before 1.6.0 under `sort -V`, so strip the pre-release suffix before comparing.
 CORE_VERSION=$("$BUSBAR_BIN" --version | awk '{print $2}')
 [ -n "$CORE_VERSION" ] || { echo "could not read a version from '$BUSBAR_BIN --version'" >&2; exit 1; }
-# `sort -V` puts the smaller of the two first; the core is >= 1.6.0 iff 1.6.0 sorts first (or ties).
-# A pre-release (1.6.0-dev.1) sorts BEFORE 1.6.0 under -V, so the pre-release suffix is cut first:
-# a 1.6.0 pre-release speaks the 1.6.0 grammar.
 CORE_BASE=${CORE_VERSION%%-*}
-if [ "$(printf '%s\n%s\n' 1.6.0 "$CORE_BASE" | sort -V | head -n1)" = 1.6.0 ]; then
-  GRAMMAR=v1.6.0
-  write_config v1.6.0
-  if ! "$BUSBAR_BIN" --validate > "$WORK/validate.log" 2>&1; then
-    echo "the 1.6.0 config fixture was rejected by busbar $CORE_VERSION --validate:" >&2
-    cat "$WORK/validate.log" >&2
-    exit 1
-  fi
-else
-  GRAMMAR=modern
-  write_config modern
-  if ! "$BUSBAR_BIN" --validate > "$WORK/validate.log" 2>&1; then
-    echo "config fixture rejected by busbar --validate:" >&2
-    cat "$WORK/validate.log" >&2
-    exit 1
-  fi
+if [ "$(printf '%s\n%s\n' 1.6.0 "$CORE_BASE" | sort -V | head -n1)" != 1.6.0 ]; then
+  echo "busbar-admin requires busbar >= 1.6.0 (GET /api/v1/admin/kinds); got busbar $CORE_VERSION" >&2
+  exit 1
 fi
-echo "admin_auth config grammar: $GRAMMAR ($("$BUSBAR_BIN" --version))"
+write_config
+if ! "$BUSBAR_BIN" --validate > "$WORK/validate.log" 2>&1; then
+  echo "the 1.6.0 config fixture was rejected by busbar $CORE_VERSION --validate:" >&2
+  cat "$WORK/validate.log" >&2
+  exit 1
+fi
+echo "admin_auth config grammar: v1.6.0 ($("$BUSBAR_BIN" --version))"
 
 "$BUSBAR_BIN" > "$WORK/busbar.log" 2>&1 &
 BUSBAR_PID=$!
 
-# Wait for the admin listener (`info --json` reporting ready, or absent readiness on 1.5.x)
-# under a shared 60s wall-clock deadline.
+# Wait for the admin listener (`info --json` reporting ready) under a hard wall-clock deadline
+# that also bounds each individual `busbar-admin info --json` probe.
 ready=0
-ready_deadline=$(( $(date +%s) + 60 ))
-for _ in $(seq 1 60); do
-  [ "$(date +%s)" -lt "$ready_deadline" ] || break
+ready_deadline=$(( $(date +%s) + READY_TIMEOUT ))
+while [ "$(date +%s)" -lt "$ready_deadline" ]; do
   kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited before readiness" >&2; exit 1; }
-  if "$ADM" info --json >"$WORK/ready.json" 2>"$WORK/ready.err"; then
+  "$ADM" info --json >"$WORK/ready.json" 2>"$WORK/ready.err" &
+  PROBE_PID=$!
+  probe_timed_out=0
+  while kill -0 "$PROBE_PID" 2>/dev/null; do
+    if ! kill -0 "$BUSBAR_PID" 2>/dev/null; then
+      kill "$PROBE_PID" 2>/dev/null || true
+      wait "$PROBE_PID" 2>/dev/null || true
+      PROBE_PID=
+      echo "busbar exited during readiness" >&2
+      exit 1
+    fi
+    if [ "$(date +%s)" -ge "$ready_deadline" ]; then
+      probe_timed_out=1
+      kill "$PROBE_PID" 2>/dev/null || true
+      for _ in {1..10}; do
+        kill -0 "$PROBE_PID" 2>/dev/null || break
+        sleep 0.05
+      done
+      if kill -0 "$PROBE_PID" 2>/dev/null; then
+        kill -KILL "$PROBE_PID" 2>/dev/null || true
+      fi
+      wait "$PROBE_PID" 2>/dev/null || true
+      PROBE_PID=
+      printf 'busbar-admin info --json exceeded the %ss readiness deadline\n' "$READY_TIMEOUT" >"$WORK/ready.err"
+      break
+    fi
+    sleep 0.1
+  done
+  if [ "$probe_timed_out" = 1 ]; then
+    break
+  fi
+  probe_rc=0
+  wait "$PROBE_PID" || probe_rc=$?
+  PROBE_PID=
+  if [ "$probe_rc" -eq 0 ]; then
     kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited during readiness" >&2; exit 1; }
     [ "$(date +%s)" -le "$ready_deadline" ] || break
     if jq -e '(.readiness == null) or (.readiness.ready == true)' "$WORK/ready.json" >/dev/null 2>&1; then
@@ -252,10 +276,8 @@ if [ -n "${BUSBAR_EXPECTED_GRANT_FIELDS:-}" ]; then
       jq -Rc 'split(",") | map(gsub("^[ \t]+|[ \t]+$"; "") | select(length > 0)) | sort | map({key: ., value: []}) | from_entries'
   )
   [ "$EXPECTED_NP_GRANTS" != "{}" ] || fail "BUSBAR_EXPECTED_GRANT_FIELDS resolved to no grant fields"
-elif [ "$GRAMMAR" = "v1.6.0" ]; then
-  EXPECTED_NP_GRANTS=$(discover_plane_grant_fields)
 else
-  EXPECTED_NP_GRANTS='{"allowed_pools":[]}'
+  EXPECTED_NP_GRANTS=$(discover_plane_grant_fields)
 fi
 
 "$ADM" keys create audit-only --no-pools --json > "$WORK/no-pools.json"
@@ -332,24 +354,19 @@ pass "config version + show"
 # a nonzero exit, never a silent "applied").
 "$ADM" config version --json > "$WORK/version-before.json"
 "$ADM" config show --json > "$WORK/config-before.json"
-if [ "$GRAMMAR" = "v1.6.0" ]; then
-  jq -e '
-    def has_apply_proof:
-      (.planes | type == "object") and
-      any(.planes[];
-        if (.models | type) == "object" then
-          (.models["apply-proof"].provider? == "mock")
-        elif (.models | type) == "array" then
-          any(.models[]; .model == "apply-proof" and .provider == "mock")
-        else false end
-      );
-    (.planes | type == "object") and (has_apply_proof | not)
-  ' "$WORK/config-before.json" >/dev/null \
-    || fail "apply-proof model was already present (or planes missing) before config apply"
-else
-  jq -e '(.models | type == "array") and all(.models[]; .model != "apply-proof")' "$WORK/config-before.json" >/dev/null \
-    || fail "apply-proof model was already present before config apply"
-fi
+jq -e '
+  def has_apply_proof:
+    (.planes | type == "object") and
+    any(.planes[];
+      if (.models | type) == "object" then
+        (.models["apply-proof"].provider? == "mock")
+      elif (.models | type) == "array" then
+        any(.models[]; .model == "apply-proof" and .provider == "mock")
+      else false end
+    );
+  (.planes | type == "object") and (has_apply_proof | not)
+' "$WORK/config-before.json" >/dev/null \
+  || fail "apply-proof model was already present (or planes missing) before config apply"
 if ! "$ADM" config apply "$WORK/apply.json" --json >"$WORK/applied.json" 2>"$WORK/apply.err"; then
   cat "$WORK/apply.err" >&2
   fail "config apply failed"
@@ -359,56 +376,38 @@ fi
 jq -e '.applied == true' "$WORK/applied.json" >/dev/null \
   || fail "config apply did not acknowledge applied=true"
 
-if [ "$GRAMMAR" = "v1.6.0" ]; then
-  # 1.6.0 separates durable config_generation (from /info and GET /config) from the process-local
-  # config_version counter (from POST /config/apply and GET /config.version); verify each independently.
-  jq -en \
-    --slurpfile vbefore "$WORK/version-before.json" \
-    --slurpfile cbefore "$WORK/config-before.json" \
-    --slurpfile applied "$WORK/applied.json" \
-    --slurpfile vafter "$WORK/version-after.json" \
-    --slurpfile cafter "$WORK/config-after.json" \
-    '($vbefore[0].config_generation | type == "number") and
-     ($cbefore[0].config_generation | type == "number") and
-     ($cbefore[0].version | type == "number") and
-     ($applied[0].config_version | type == "number") and
-     ($vafter[0].config_generation | type == "number") and
-     ($cafter[0].config_generation | type == "number") and
-     ($cafter[0].version | type == "number") and
-     ($cbefore[0].config_generation == $vbefore[0].config_generation) and
-     ($vafter[0].config_generation > $vbefore[0].config_generation) and
-     ($cafter[0].config_generation == $vafter[0].config_generation) and
-     ($applied[0].config_version > $cbefore[0].version) and
-     ($cafter[0].version == $applied[0].config_version)' >/dev/null \
-    || fail "config apply did not advance and install the new durable generation and process version"
-  jq -e '
-    (.planes | type == "object") and
-    any(.planes[];
-      if (.models | type) == "object" then
-        (.models["apply-proof"].provider? == "mock")
-      elif (.models | type) == "array" then
-        any(.models[]; .model == "apply-proof" and .provider == "mock")
-      else false end
-    )
-  ' "$WORK/config-after.json" >/dev/null \
-    || fail "the applied model is absent from the running planes config"
-else
-  jq -en \
-    --slurpfile before "$WORK/version-before.json" \
-    --slurpfile applied "$WORK/applied.json" \
-    --slurpfile after "$WORK/version-after.json" \
-    --slurpfile config "$WORK/config-after.json" \
-    '($before[0].config_version | type == "number") and
-     ($applied[0].config_version | type == "number") and
-     ($after[0].config_version | type == "number") and
-     ($config[0].version | type == "number") and
-     ($applied[0].config_version > $before[0].config_version) and
-     ($after[0].config_version == $applied[0].config_version) and
-     ($config[0].version == $applied[0].config_version)' >/dev/null \
-    || fail "config apply did not advance and install the new generation"
-  jq -e '(.models | type == "array") and any(.models[]; .model == "apply-proof" and .provider == "mock")' "$WORK/config-after.json" >/dev/null \
-    || fail "the applied model is absent from the running config"
-fi
+# 1.6.0 separates durable config_generation (from /info and GET /config) from the process-local
+# config_version counter (from POST /config/apply and GET /config.version); verify each independently.
+jq -en \
+  --slurpfile vbefore "$WORK/version-before.json" \
+  --slurpfile cbefore "$WORK/config-before.json" \
+  --slurpfile applied "$WORK/applied.json" \
+  --slurpfile vafter "$WORK/version-after.json" \
+  --slurpfile cafter "$WORK/config-after.json" \
+  '($vbefore[0].config_generation | type == "number") and
+   ($cbefore[0].config_generation | type == "number") and
+   ($cbefore[0].version | type == "number") and
+   ($applied[0].config_version | type == "number") and
+   ($vafter[0].config_generation | type == "number") and
+   ($cafter[0].config_generation | type == "number") and
+   ($cafter[0].version | type == "number") and
+   ($cbefore[0].config_generation == $vbefore[0].config_generation) and
+   ($vafter[0].config_generation > $vbefore[0].config_generation) and
+   ($cafter[0].config_generation == $vafter[0].config_generation) and
+   ($applied[0].config_version > $cbefore[0].version) and
+   ($cafter[0].version == $applied[0].config_version)' >/dev/null \
+  || fail "config apply did not advance and install the new durable generation and process version"
+jq -e '
+  (.planes | type == "object") and
+  any(.planes[];
+    if (.models | type) == "object" then
+      (.models["apply-proof"].provider? == "mock")
+    elif (.models | type) == "array" then
+      any(.models[]; .model == "apply-proof" and .provider == "mock")
+    else false end
+  )
+' "$WORK/config-after.json" >/dev/null \
+  || fail "the applied model is absent from the running planes config"
 pass "config apply (applied=true, version advanced, model installed)"
 
 echo "INTEGRATION OK: keys, inspection, and config apply drove a real busbar ${BUSBAR_BIN##*/} end to end"

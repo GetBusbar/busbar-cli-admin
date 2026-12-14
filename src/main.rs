@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! busbar-admin — a human-facing CLI for the busbar gateway's admin API (`/api/v1/admin`).
 //!
@@ -1696,17 +1696,158 @@ fn open_private_nonblocking_handle(file: &std::fs::File) -> Option<std::fs::File
     }
 }
 
+#[cfg(unix)]
+extern "C" fn noop_sigusr2_handler(_: std::ffi::c_int) {}
+
+#[cfg(unix)]
+fn install_sigusr2_interrupt_handler() -> std::io::Result<()> {
+    use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+    use std::sync::OnceLock;
+    static INSTALLED: OnceLock<std::result::Result<(), i32>> = OnceLock::new();
+    let res = *INSTALLED.get_or_init(|| {
+        let action = SigAction::new(
+            SigHandler::Handler(noop_sigusr2_handler),
+            SaFlags::empty(),
+            SigSet::empty(),
+        );
+        // SAFETY: `noop_sigusr2_handler` is an empty async-signal-safe `extern "C"` handler
+        // installed without `SA_RESTART` solely so `pthread_kill(worker_tid, SIGUSR2)` can
+        // interrupt a blocking `write(2)` on our scoped worker thread with `EINTR` at deadline.
+        #[allow(unsafe_code)]
+        let r = unsafe { sigaction(Signal::SIGUSR2, &action) };
+        r.map(|_| ()).map_err(|e| e as i32)
+    });
+    res.map_err(std::io::Error::from_raw_os_error)
+}
+
+/// Issue a single bounded `write(2)` against `file` without mutating shared `O_NONBLOCK` flags.
+///
+/// Runs `write(2)` on a scoped worker thread and, if `deadline` expires while `write(2)` is
+/// blocked (for example when a concurrent writer filled a shared pipe between `poll(POLLOUT)` and
+/// `write(2)` on macOS), sends `pthread_kill(..., SIGUSR2)` (installed without `SA_RESTART`) until
+/// the worker exits with `EINTR` and joins before returning `TimedOut`. Zero bytes can be emitted
+/// after timeout and the shared open file description's flags are never touched.
+#[cfg(unix)]
+fn write_once_interruptible(
+    file: &std::fs::File,
+    data: &[u8],
+    deadline: std::time::Instant,
+    label: &'static str,
+) -> std::io::Result<usize> {
+    use nix::sys::pthread::{pthread_kill, pthread_self, Pthread};
+    use nix::sys::signal::{pthread_sigmask, SigSet, SigmaskHow, Signal};
+    use std::os::fd::AsFd as _;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Condvar, Mutex,
+    };
+
+    install_sigusr2_interrupt_handler()?;
+    let timeout_err = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out writing {label}"),
+        )
+    };
+    if std::time::Instant::now() >= deadline {
+        return Err(timeout_err());
+    }
+
+    struct WorkerState {
+        tid: Option<Pthread>,
+        done: bool,
+    }
+
+    let state = Mutex::new(WorkerState {
+        tid: None,
+        done: false,
+    });
+    let cvar = Condvar::new();
+    let cancelled = AtomicBool::new(false);
+    let fd = file.as_fd();
+
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("busbar-admin-write".into())
+            .spawn_scoped(scope, || -> std::io::Result<usize> {
+                let mut usr2 = SigSet::empty();
+                usr2.add(Signal::SIGUSR2);
+                let _ = pthread_sigmask(SigmaskHow::SIG_UNBLOCK, Some(&usr2), None);
+                {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if cancelled.load(Ordering::SeqCst) {
+                        st.done = true;
+                        cvar.notify_all();
+                        return Err(timeout_err());
+                    }
+                    st.tid = Some(pthread_self());
+                    cvar.notify_all();
+                }
+                let result = loop {
+                    if cancelled.load(Ordering::SeqCst) {
+                        break Err(timeout_err());
+                    }
+                    match nix::unistd::write(fd, data) {
+                        Ok(n) => break Ok(n),
+                        Err(nix::errno::Errno::EINTR) => {
+                            if cancelled.load(Ordering::SeqCst) {
+                                break Err(timeout_err());
+                            }
+                        }
+                        Err(e) => break Err(std::io::Error::from(e)),
+                    }
+                };
+                {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.tid = None;
+                    st.done = true;
+                    cvar.notify_all();
+                }
+                result
+            })?;
+
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.done {
+            let Some(remaining) = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                cancelled.store(true, Ordering::SeqCst);
+                if let Some(tid) = st.tid {
+                    let _ = pthread_kill(tid, Signal::SIGUSR2);
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(st, std::time::Duration::from_millis(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                continue;
+            };
+            let (guard, _) = cvar
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        drop(st);
+
+        match handle.join() {
+            Ok(res) => res,
+            Err(_) => Err(std::io::Error::other(format!(
+                "{label} writer worker panicked"
+            ))),
+        }
+    })
+}
+
 /// Synchronous `Write` wrapper for non-regular Unix descriptors (pipes, FIFOs, sockets, terminals)
 /// bounded by one cumulative wall-clock deadline.
 ///
 /// Never mutates `O_NONBLOCK` via `F_SETFL` on the caller's or inherited open file description, so
 /// parallel processes sharing `stderr` or an inherited pipe never observe unexpected `EAGAIN` or
 /// flag-restoration races. On Linux, reopens an independent private `O_NONBLOCK` handle via
-/// `/proc/self/fd/<fd>` when supported so even a concurrent writer draining pipe capacity between
-/// `poll(POLLOUT)` and `write(2)` returns `WouldBlock` immediately; on other Unixes (or
-/// descriptors that cannot be reopened independently), waits in `poll(POLLOUT)` and writes at most
-/// `PIPE_BUF` (512 bytes) per ready event. Every write is synchronous on the calling thread, so no
-/// background writer can ever emit bytes after timeout.
+/// `/proc/self/fd/<fd>` when supported; on macOS (or descriptors that cannot be reopened
+/// independently), issues each write through [`write_once_interruptible`] so a concurrent writer
+/// filling the pipe between `poll(POLLOUT)` and `write(2)` still aborts at the deadline with
+/// `TimedOut` and zero bytes emitted after timeout.
 #[cfg(unix)]
 struct DeadlineWriter<'a> {
     file: &'a mut std::fs::File,
@@ -1737,7 +1878,6 @@ impl Write for DeadlineWriter<'_> {
             return Ok(0);
         }
         const PIPE_CHUNK: usize = 512;
-        let target: &mut std::fs::File = self.private_nonblock.as_mut().unwrap_or(self.file);
         loop {
             let remaining = self
                 .deadline
@@ -1750,7 +1890,11 @@ impl Write for DeadlineWriter<'_> {
                     )
                 })?;
             let ms = u16::try_from(remaining.as_millis().max(1)).unwrap_or(u16::MAX);
-            let mut fds = [PollFd::new(target.as_fd(), PollFlags::POLLOUT)];
+            let poll_fd = self
+                .private_nonblock
+                .as_ref()
+                .map_or_else(|| self.file.as_fd(), |nb| nb.as_fd());
+            let mut fds = [PollFd::new(poll_fd, PollFlags::POLLOUT)];
             match poll(&mut fds, PollTimeout::from(ms)) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
@@ -1775,7 +1919,13 @@ impl Write for DeadlineWriter<'_> {
                 ));
             }
             let chunk = buf.len().min(PIPE_CHUNK);
-            match target.write(&buf[..chunk]) {
+            let write_result = match self.private_nonblock.as_mut() {
+                Some(nb) => nb.write(&buf[..chunk]),
+                None => {
+                    write_once_interruptible(self.file, &buf[..chunk], self.deadline, self.label)
+                }
+            };
+            match write_result {
                 Ok(0) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::WriteZero,

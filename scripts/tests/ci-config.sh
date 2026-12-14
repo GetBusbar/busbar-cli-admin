@@ -28,7 +28,7 @@ grep -q 'cargo build --locked --all-targets' "$CI" && refuse "cargo build --all-
 grep -E '^  retry:' "$CI" | grep -q 'stuck_or_timeout_failure' && refuse "default retry includes stuck_or_timeout_failure"
 
 # Promotions and tags get the same checks as dev.
-grep -q '"qa"' "$CI" && grep -q '"main"' "$CI" || refuse "no pipeline for pushes to qa/main"
+grep -q '"dev"' "$CI" && grep -q '"qa"' "$CI" && grep -q '"main"' "$CI" || refuse "no pipeline for pushes to dev/qa/main"
 grep -q 'CI_COMMIT_TAG' "$CI" || refuse "no pipeline for tags"
 
 # Owner directive #50: CI runs only when expected. Verify workflow.rules structurally so condition,
@@ -46,6 +46,11 @@ ruby -rpsych -e '
         r["if"] == "$CI_PIPELINE_SOURCE == \"push\" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\\/.+)$/" &&
         r["when"] == "never"
     end
+    protected_branches_accept_idx = rules.index do |r|
+      r.is_a?(Hash) &&
+        r["if"] == "$CI_COMMIT_BRANCH == \"dev\" || $CI_COMMIT_BRANCH == \"qa\" || $CI_COMMIT_BRANCH == \"main\"" &&
+        r["when"] != "never"
+    end
     train_accept_idx = rules.index do |r|
       r.is_a?(Hash) &&
         r["if"] == "$CI_COMMIT_BRANCH =~ /^train\\/.+$/" &&
@@ -53,6 +58,7 @@ ruby -rpsych -e '
     end
     return "workflow.rules lacks never-guard (if + when: never) for non-release tags" unless tag_never_idx
     return "workflow.rules lacks never-guard (if + when: never) for non-protected branch pushes" unless branch_never_idx
+    return "workflow.rules lacks explicit acceptance rule for dev/qa/main branches" unless protected_branches_accept_idx
     return "workflow.rules lacks acceptance rule for train/* merge-train branches" unless train_accept_idx
     # Both never-guards must occupy the first two slots (indices 0 and 1) so no rule of any kind
     # (unconditional, CI_PIPELINE_SOURCE, tag, or branch) can take first-match precedence over them.

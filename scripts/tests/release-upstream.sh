@@ -39,9 +39,9 @@ if [ "${1:-}" = -C ]; then
   repo=$2
   shift 2
 fi
+while [ "${1:-}" = -c ]; do shift 2; done
 printf 'git %s\n' "$*" >> "$RELEASE_CALLS"
 if [ "$repo" = "$RELEASE_CORE" ]; then
-  while [ "${1:-}" = -c ]; do shift 2; done
   case "$1" in
     rev-parse)
       case "${2:-}" in
@@ -56,6 +56,7 @@ if [ "$repo" = "$RELEASE_CORE" ]; then
           printf 'object 9999999999999999999999999999999999999999\ntype commit\ntag v99.0.1\ntagger Fixture <fixture@example.invalid> 1700000000 +0000\n\nrelease: v99.0.1\n-----BEGIN SSH SIGNATURE-----\nfixture\n-----END SSH SIGNATURE-----\n' ;;
         *) exit 2 ;;
       esac ;;
+    show) cat "$RELEASE_CORE/${2#*:}" ;;
     verify-tag|diff|ls-files) exit 0 ;;
     *) exit 2 ;;
   esac

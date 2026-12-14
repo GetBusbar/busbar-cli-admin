@@ -218,8 +218,6 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
   exit 0
 fi
 
-bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
-
 latest=
 read -r latest < <(git -C "$ROOT" tag -l 'v*' --sort=-v:refname) || true
 [[ "$latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || {
@@ -232,8 +230,10 @@ if git -C "$ROOT" rev-parse -q --verify "refs/tags/$next" >/dev/null; then
 fi
 nver=${next#v}
 bump_manifest_version "$nver"
-# Re-sync the root package entry in Cargo.lock after the version-only change.
-cargo build
+# Re-sync ONLY the workspace root package version in Cargo.lock offline before qualification so
+# qualify-release.sh builds and tests the exact post-bump manifest, lockfile, and binary version.
+cargo update --workspace --offline
+bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
 cargo test --locked
 [ "$(git -C "$ROOT" rev-parse HEAD)" = "$candidate_commit" ] || {
   echo "HEAD moved during release qualification" >&2; exit 1;

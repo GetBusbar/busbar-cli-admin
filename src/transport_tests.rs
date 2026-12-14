@@ -1268,6 +1268,16 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
             compiled.insert((name.to_string(), ver.to_string()));
         }
         assert!(!compiled.is_empty(), "cargo tree returned no packages");
+        if extra.contains(&"fips") {
+            assert!(
+                !compiled.iter().any(|(name, _)| name == "aws-lc-sys"),
+                "FIPS feature build must never compile non-FIPS aws-lc-sys transitively"
+            );
+            assert!(
+                compiled.iter().any(|(name, _)| name == "aws-lc-fips-sys"),
+                "FIPS feature build must compile aws-lc-fips-sys"
+            );
+        }
 
         let mut meta_args = vec!["metadata", "--locked", "--format-version", "1"];
         meta_args.extend_from_slice(extra);
@@ -1825,5 +1835,114 @@ fn idempotency_key_validation_and_mutation_header_semantics() {
         seen[2].contains("idempotency-key: op-2026_01:key.1"),
         "retried mutating POST /rotate must send Idempotency-Key: {}",
         seen[2]
+    );
+}
+
+#[test]
+fn if_match_and_interrupted_body_and_idempotency_conflict_semantics() {
+    use std::io::{Read as _, Write as _};
+
+    // Invalid --if-match values must fail locally.
+    let too_long = "a".repeat(513);
+    for bad in ["", "   ", "bad\r\nheader", "bad\x7fdel", &too_long] {
+        let base = Client::new("http://127.0.0.1:1", "token", Tls::default()).unwrap();
+        let err = base
+            .with_if_match(bad)
+            .err()
+            .expect("invalid --if-match must fail");
+        assert!(err.to_string().contains("--if-match"), "{err}");
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let in_flight = r#"{"code":"BUSBAR-0001","error":{"code":"conflict","reason":"idempotency_in_flight","message":"secret-canary-do-not-echo","request_id":"req_1","retryable":true,"details":{}}}"#;
+        let mismatch = r#"{"code":"BUSBAR-0002","error":{"code":"conflict","reason":"idempotency_mismatch","message":"secret-canary-do-not-echo","request_id":"req_2","retryable":false,"details":{}}}"#;
+        let responses = [
+            // 1. Truncated 200 body on rotate_key with --idempotency-key -> must advise replay.
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52\r\nConnection: close\r\n\r\n{\"id\":\"vk_1\",\"token\":\"bbk_trun".to_string(),
+            // 2. 409 idempotency_in_flight -> wait & retry same key.
+            format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                in_flight.len(),
+                in_flight
+            ),
+            // 3. 409 idempotency_mismatch -> must NOT advise blind retry with same key.
+            format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                mismatch.len(),
+                mismatch
+            ),
+            // 4. DELETE with --if-match receiving 412 Precondition Failed.
+            "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            // 5. DELETE receiving 428 Precondition Required.
+            "HTTP/1.1 428 Precondition Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        ];
+        for reply in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            seen.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+        seen
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key("op-2026_01:key.2")
+        .unwrap()
+        .with_if_match("\"gen-7\"")
+        .unwrap();
+
+    // 1. Truncated 200 body on keyed rotate advises same-key replay.
+    let err = client.rotate_key("vk_1").expect_err("truncated body fails");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("retry with the same --idempotency-key"),
+        "interrupted body must advise replay: {rendered}"
+    );
+    assert!(!rendered.contains("bbk_trun"), "secret leaked: {rendered}");
+
+    // 2. 409 idempotency_in_flight advises waiting and retrying with same key, never echoes body.
+    let err = client.rotate_key("vk_1").expect_err("409 in-flight fails");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("still in flight"), "{rendered}");
+    assert!(
+        rendered.contains("retry with the same --idempotency-key"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("secret-canary"), "{rendered}");
+
+    // 3. 409 idempotency_mismatch reports mismatch without telling caller to retry same bytes.
+    let err = client.rotate_key("vk_1").expect_err("409 mismatch fails");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("different request bytes"), "{rendered}");
+    assert!(
+        !rendered.contains("retry with the same --idempotency-key"),
+        "mismatch must not advise same-key retry: {rendered}"
+    );
+    assert!(!rendered.contains("secret-canary"), "{rendered}");
+
+    // 4. DELETE sends If-Match and reports 412 Precondition Failed clearly.
+    let err = client.delete_key("vk_1").expect_err("412 must fail");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("precondition failed"), "{rendered}");
+    assert!(rendered.contains("--if-match"), "{rendered}");
+
+    // 5. 428 Precondition Required reports --if-match requirement.
+    let err = client.delete_key("vk_1").expect_err("428 must fail");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("requires an --if-match"), "{rendered}");
+
+    let seen = worker.join().unwrap();
+    assert!(
+        seen[3].contains("if-match: \"gen-7\""),
+        "DELETE /keys/vk_1 must send If-Match header: {}",
+        seen[3]
     );
 }

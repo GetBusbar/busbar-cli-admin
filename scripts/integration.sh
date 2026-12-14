@@ -145,8 +145,9 @@ echo "admin_auth config grammar: $GRAMMAR ($("$BUSBAR_BIN" --version))"
 "$BUSBAR_BIN" > "$WORK/busbar.log" 2>&1 &
 BUSBAR_PID=$!
 
-# Wait for the admin listener (a clean `info` is the readiness signal).
+# Wait for the admin listener (a clean `info` is the readiness signal) under a shared 60s wall-clock deadline.
 ready=0
+ready_deadline=$(( $(date +%s) + 60 ))
 for _ in $(seq 1 60); do
   kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited before readiness" >&2; exit 1; }
   if "$ADM" info >/dev/null 2>"$WORK/ready.err"; then
@@ -154,6 +155,7 @@ for _ in $(seq 1 60); do
     ready=1
     break
   fi
+  [ "$(date +%s)" -lt "$ready_deadline" ] || break
   sleep 0.5
 done
 [ "$ready" = 1 ] || {

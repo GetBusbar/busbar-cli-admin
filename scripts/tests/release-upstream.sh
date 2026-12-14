@@ -70,7 +70,11 @@ case "$1" in
     fi
     exit 1 ;;
   ls-files|reset) exit 0 ;;
-  rev-parse) [ "${2:-}" != HEAD ] || echo 1111111111111111111111111111111111111111 ;;
+  rev-parse)
+    case "${2:-}" in
+      HEAD) echo 1111111111111111111111111111111111111111 ;;
+      *) exit 1 ;;
+    esac ;;
   tag) echo v0.2.3 ;;
   *) exit 2 ;;
 esac
@@ -80,6 +84,7 @@ cat > "$WORK/bin/cargo" <<'SH'
 set -euo pipefail
 printf 'cargo %s\n' "$*" >> "$RELEASE_CALLS"
 case "$*" in
+  'update --workspace --offline') exec "$REAL_CARGO" "$@" ;;
   'test --locked spec_contract -- --nocapture') exec "$REAL_CARGO" "$@" ;;
   'build --release --locked --bin '* )
     [ "$RELEASE_CASE" = integration-refusal ] || exit 28

@@ -209,6 +209,9 @@ const X_ADMIN_TOKEN: &str = "x-admin-token";
 /// Header carrying a caller-supplied replay key for mutating admin operations (Busbar 1.6.0).
 const IDEMPOTENCY_KEY: &str = "idempotency-key";
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+/// Header carrying a caller-supplied ETag for optimistic concurrency (`config apply`, `keys delete`).
+const IF_MATCH: &str = "if-match";
+const MAX_IF_MATCH_BYTES: usize = 512;
 const ADMIN_PREFIX: &str = "/api/v1/admin";
 const MAX_PEM_BYTES: u64 = 1024 * 1024;
 
@@ -219,6 +222,13 @@ pub fn is_valid_idempotency_key(key: &str) -> bool {
         && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Validate an `If-Match` ETag header value (non-empty printable ASCII, bounded to 512 bytes).
+pub fn is_valid_if_match(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_IF_MATCH_BYTES
+        && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
 /// TLS / transport knobs, mirroring the Terraform provider (`insecure`, `ca_cert_pem`,
@@ -236,6 +246,7 @@ pub struct Client {
     http: HttpClient,
     endpoint: String,
     idempotency_key: Option<HeaderValue>,
+    if_match: Option<HeaderValue>,
 }
 
 /// TCP + TLS connect deadline so dead or blackholed gateways fail predictably without starving
@@ -394,6 +405,7 @@ impl Client {
             http,
             endpoint,
             idempotency_key: None,
+            if_match: None,
         })
     }
 
@@ -411,11 +423,32 @@ impl Client {
         Ok(self)
     }
 
+    /// Attach a caller-supplied `If-Match` ETag header to mutating requests that support
+    /// optimistic concurrency control (`config apply`, `keys delete`).
+    pub fn with_if_match(mut self, etag: &str) -> Result<Self> {
+        anyhow::ensure!(
+            is_valid_if_match(etag),
+            "--if-match must be a nonempty printable ASCII ETag value (<= {MAX_IF_MATCH_BYTES} bytes)"
+        );
+        let value = HeaderValue::from_str(etag)
+            .context("--if-match contains characters invalid for an HTTP header")?;
+        self.if_match = Some(value);
+        Ok(self)
+    }
+
     fn uncertain_mutation_context(&self) -> &'static str {
         if self.idempotency_key.is_some() {
-            "mutation outcome is uncertain; retry with the same --idempotency-key and identical arguments to replay the original response within the gateway's replay window, or inspect gateway state first"
+            "mutation outcome is uncertain; retry with the same --idempotency-key and identical request bytes to replay the original response within the gateway's replay window, or inspect gateway state first"
         } else {
             "mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly"
+        }
+    }
+
+    fn undecodable_mutation_context(&self) -> &'static str {
+        if self.idempotency_key.is_some() {
+            "gateway acknowledged the operation, but its response could not be decoded; retry with the same --idempotency-key and identical request bytes to replay the original response within the gateway's replay window, or inspect gateway state first"
+        } else {
+            "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly"
         }
     }
 
@@ -432,6 +465,9 @@ impl Client {
         if mutation {
             if let Some(key) = &self.idempotency_key {
                 req = req.header(IDEMPOTENCY_KEY, key.clone());
+            }
+            if let Some(etag) = &self.if_match {
+                req = req.header(IF_MATCH, etag.clone());
             }
         }
         // Building cannot dispatch a request, so it must never imply an uncertain mutation.
@@ -477,34 +513,53 @@ impl Client {
         anyhow::Error::new(e).context(format!("request to {endpoint} failed"))
     }
 
-    /// Report HTTP status without echoing untrusted response bodies; 401/403 get dedicated hints.
+    /// Report HTTP status without echoing untrusted response bodies; 401/403/409/412/428 get
+    /// dedicated fixed hints.
     fn check_status(&self, resp: Response, method: &Method, rel: &str) -> Result<Response> {
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
         }
+        let committed_conflict_op =
+            (method == Method::POST && rel.ends_with("/rotate")) || method == Method::DELETE;
         if status == StatusCode::CONFLICT
-            && ((method == Method::POST && rel.ends_with("/rotate")) || method == Method::DELETE)
+            && (committed_conflict_op || self.idempotency_key.is_some())
         {
-            if let Some(message) = Self::committed_mutation(resp, method, rel) {
-                return Err(anyhow!(message));
+            if let Some(body) = Self::read_small_conflict_body(resp) {
+                if committed_conflict_op {
+                    if let Some(message) = Self::committed_mutation(&body, method, rel) {
+                        return Err(anyhow!(message));
+                    }
+                }
+                if self.idempotency_key.is_some() {
+                    if let Some(message) = Self::idempotency_conflict(&body) {
+                        return Err(anyhow!(message));
+                    }
+                }
             }
-            return Err(anyhow!(
-                "gateway returned {status}; response body withheld because it may contain credentials; {}",
-                self.uncertain_mutation_context()
-            ));
+            if committed_conflict_op {
+                return Err(anyhow!(
+                    "gateway returned {status}; response body withheld because it may contain credentials; {}",
+                    self.uncertain_mutation_context()
+                ));
+            }
         }
         let msg = match status {
             StatusCode::UNAUTHORIZED => format!("admin token rejected ({status})"),
             StatusCode::FORBIDDEN => format!("admin token lacks the required scope ({status})"),
+            StatusCode::PRECONDITION_FAILED => format!(
+                "precondition failed ({status}): target changed since the ETag supplied via --if-match"
+            ),
+            StatusCode::PRECONDITION_REQUIRED => format!(
+                "gateway requires an --if-match ETag for this operation ({status})"
+            ),
             _ => format!("gateway returned {status}; response body withheld because it may contain credentials"),
         };
         Err(anyhow!(msg))
     }
 
-    /// Recognize only the committed contract, with a small bounded, zeroized body.
-    /// All text rendered to the operator is fixed, never supplied by the server.
-    fn committed_mutation(resp: Response, method: &Method, rel: &str) -> Option<&'static str> {
+    /// Read a small bounded 409 error body into zeroized memory for fixed-code classification.
+    fn read_small_conflict_body(resp: Response) -> Option<Zeroizing<Vec<u8>>> {
         const LIMIT: u64 = 16 * 1024;
         if resp.content_length().is_some_and(|length| length > LIMIT) {
             return None;
@@ -514,6 +569,12 @@ impl Client {
         if body.len() as u64 > LIMIT {
             return None;
         }
+        Some(body)
+    }
+
+    /// Recognize only the committed contract from a bounded, zeroized 409 body.
+    /// All text rendered to the operator is fixed, never supplied by the server.
+    fn committed_mutation(body: &[u8], method: &Method, rel: &str) -> Option<&'static str> {
         // Error bodies can carry credentials in any field. The same string type
         // used for minted credentials decodes JSON escapes and wipes on drop.
         #[derive(Deserialize)]
@@ -531,7 +592,7 @@ impl Client {
             recovery: Secret,
             credential_recoverable: bool,
         }
-        let value: Applied = serde_json::from_slice(&body).ok()?;
+        let value: Applied = serde_json::from_slice(body).ok()?;
         if value.error.code.expose() != "mutation_applied"
             || value.effect.expose() != "applied"
             || value.credential_recoverable
@@ -556,6 +617,31 @@ impl Client {
         }
     }
 
+    /// Classify fixed Busbar 1.6.0 `Idempotency-Key` 409 conflict codes from a bounded zeroized
+    /// error body without ever echoing server-supplied text.
+    fn idempotency_conflict(body: &[u8]) -> Option<&'static str> {
+        #[derive(Deserialize)]
+        struct ErrorBody {
+            code: Secret,
+            #[serde(default)]
+            reason: Option<Secret>,
+        }
+        #[derive(Deserialize)]
+        struct Envelope {
+            error: ErrorBody,
+        }
+        let value: Envelope = serde_json::from_slice(body).ok()?;
+        let code = value.error.code.expose();
+        let reason = value.error.reason.as_ref().map(Secret::expose);
+        if reason == Some("idempotency_in_flight") || code == "action_in_flight" {
+            Some("request with this --idempotency-key is still in flight (409 Conflict); wait briefly and retry with the same --idempotency-key and identical request bytes, never a new key")
+        } else if reason == Some("idempotency_mismatch") || code == "idempotency_mismatch" {
+            Some("this --idempotency-key was already used with different request bytes (409 Conflict); inspect gateway state or choose a new --idempotency-key if starting a different action")
+        } else {
+            None
+        }
+    }
+
     /// GET a relative admin path and decode the JSON body into `T`.
     fn get<T: DeserializeOwned>(&self, rel: &str) -> Result<T> {
         let resp = self.execute(self.http.get(self.url(rel)), false, rel)?;
@@ -574,9 +660,7 @@ impl Client {
             req = req.json(b);
         }
         let resp = self.execute(req, true, rel)?;
-        Self::decode(resp).context(
-            "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly",
-        )
+        Self::decode(resp).context(self.undecodable_mutation_context())
     }
 
     /// Send an already-encoded JSON body and decode into `T`. The request is the one
@@ -599,9 +683,7 @@ impl Client {
         if !mutation {
             decoded
         } else {
-            decoded.context(
-                "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly",
-            )
+            decoded.context(self.undecodable_mutation_context())
         }
     }
 

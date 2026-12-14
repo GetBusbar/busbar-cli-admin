@@ -874,6 +874,7 @@ struct ClientOperation {
     resp_schema: Option<&'static str>,
     query_params: &'static [QueryParam],
     idempotency_key: bool,
+    if_match: bool,
 }
 
 const CLIENT_OPERATIONS: &[ClientOperation] = &[
@@ -885,6 +886,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("InfoView"),
         query_params: &[],
         idempotency_key: false,
+        if_match: false,
     },
     ClientOperation {
         method: "get",
@@ -894,6 +896,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("KeyPageView"),
         query_params: &[],
         idempotency_key: false,
+        if_match: false,
     },
     ClientOperation {
         method: "post",
@@ -903,6 +906,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("CreatedKeyView"),
         query_params: &[],
         idempotency_key: true,
+        if_match: false,
     },
     ClientOperation {
         method: "get",
@@ -912,6 +916,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("KeyView"),
         query_params: &[],
         idempotency_key: false,
+        if_match: false,
     },
     ClientOperation {
         method: "post",
@@ -921,6 +926,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("RotatedKeyView"),
         query_params: &[],
         idempotency_key: true,
+        if_match: false,
     },
     ClientOperation {
         method: "post",
@@ -930,6 +936,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("RevokeView"),
         query_params: &[],
         idempotency_key: true,
+        if_match: false,
     },
     ClientOperation {
         method: "delete",
@@ -939,6 +946,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: None,
         query_params: &[],
         idempotency_key: true,
+        if_match: true,
     },
     ClientOperation {
         method: "get",
@@ -948,6 +956,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("Page_HookView"),
         query_params: &[],
         idempotency_key: false,
+        if_match: false,
     },
     ClientOperation {
         method: "get",
@@ -969,6 +978,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
             ],
         }],
         idempotency_key: false,
+        if_match: false,
     },
     ClientOperation {
         method: "post",
@@ -978,6 +988,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("PluginInstallView"),
         query_params: &[],
         idempotency_key: true,
+        if_match: false,
     },
     ClientOperation {
         method: "post",
@@ -987,6 +998,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("PluginSchemaView"),
         query_params: &[],
         idempotency_key: false,
+        if_match: false,
     },
     ClientOperation {
         method: "post",
@@ -996,6 +1008,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("PluginReloadView"),
         query_params: &[],
         idempotency_key: true,
+        if_match: false,
     },
     ClientOperation {
         method: "get",
@@ -1016,6 +1029,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
             },
         ],
         idempotency_key: false,
+        if_match: false,
     },
     ClientOperation {
         method: "get",
@@ -1025,6 +1039,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("EffectiveConfigView"),
         query_params: &[],
         idempotency_key: false,
+        if_match: false,
     },
     ClientOperation {
         method: "post",
@@ -1037,6 +1052,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_schema: Some("ConfigApplyView"),
         query_params: &[],
         idempotency_key: true,
+        if_match: true,
     },
 ];
 
@@ -1250,6 +1266,67 @@ fn check_client_operations(spec: &serde_json::Value) -> Result<(), String> {
                     op.path
                 ));
             }
+            if let Some(min_len) = header_schema.get("minLength").and_then(|v| v.as_u64()) {
+                if min_len > 1 {
+                    return Err(format!(
+                        "{} {}: `Idempotency-Key` minLength={min_len} rejects valid 1-byte client keys",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+            }
+            if let Some(max_len) = header_schema.get("maxLength").and_then(|v| v.as_u64()) {
+                if max_len < 128 {
+                    return Err(format!(
+                        "{} {}: `Idempotency-Key` maxLength={max_len} rejects valid 128-byte client keys",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+            }
+            if let Some(pattern) = header_schema.get("pattern").and_then(|v| v.as_str()) {
+                if pattern != "^[A-Za-z0-9._:-]+$" {
+                    return Err(format!(
+                        "{} {}: `Idempotency-Key` pattern `{pattern}` diverged from client validation `^[A-Za-z0-9._:-]+$`",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+            }
+        }
+        if op.if_match {
+            let header_param = all_params
+                .iter()
+                .copied()
+                .find(|p| {
+                    p.get("in").and_then(|v| v.as_str()) == Some("header")
+                        && p.get("name").and_then(|v| v.as_str()) == Some("If-Match")
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{} {}: missing optional header parameter `If-Match`",
+                        op.method.to_uppercase(),
+                        op.path
+                    )
+                })?;
+            let header_schema = header_param.get("schema").ok_or_else(|| {
+                format!(
+                    "{} {}: header parameter `If-Match` missing schema",
+                    op.method.to_uppercase(),
+                    op.path
+                )
+            })?;
+            if !schema_accepts(
+                spec,
+                header_schema,
+                &serde_json::Value::String("\"v1\"".into()),
+            ) {
+                return Err(format!(
+                    "{} {}: header parameter `If-Match` schema rejects valid ETag",
+                    op.method.to_uppercase(),
+                    op.path
+                ));
+            }
         }
         for qp in op.query_params {
             let param = qp.name;
@@ -1388,4 +1465,26 @@ fn spec_contract_rejects_broken_config_apply_inline_body_and_missing_idempotency
     let err = check_client_operations(&no_idem)
         .expect_err("removing Idempotency-Key from POST /keys must fail contract gate");
     assert!(err.contains("Idempotency-Key"), "{err}");
+
+    let mut bad_pattern = spec().clone();
+    let apply_params = bad_pattern["paths"]["/api/v1/admin/config/apply"]["post"]["parameters"]
+        .as_array_mut()
+        .expect("config apply parameters");
+    let idem = apply_params
+        .iter_mut()
+        .find(|p| p["name"] == "Idempotency-Key")
+        .expect("Idempotency-Key parameter");
+    idem["schema"]["pattern"] = serde_json::json!("^[0-9]+$");
+    let err = check_client_operations(&bad_pattern)
+        .expect_err("tightening Idempotency-Key pattern must fail contract gate");
+    assert!(err.contains("pattern"), "{err}");
+
+    let mut no_if_match = spec().clone();
+    let del_params = no_if_match["paths"]["/api/v1/admin/keys/{id}"]["delete"]["parameters"]
+        .as_array_mut()
+        .expect("delete key parameters");
+    del_params.retain(|p| p["name"] != "If-Match");
+    let err = check_client_operations(&no_if_match)
+        .expect_err("removing If-Match from DELETE /keys/{id} must fail contract gate");
+    assert!(err.contains("If-Match"), "{err}");
 }

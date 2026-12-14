@@ -1207,14 +1207,40 @@ fn inherited_secret_fd(path: &Path) -> Result<Option<std::os::fd::RawFd>> {
 }
 
 #[cfg(unix)]
-fn is_discarding_secret_sink(file: &std::fs::File, meta: &std::fs::Metadata) -> bool {
+fn check_writable_secret_fd(
+    file: &std::fs::File,
+    meta: &std::fs::Metadata,
+    label: &str,
+) -> Result<()> {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
     use std::io::IsTerminal as _;
+    use std::os::fd::AsFd as _;
     use std::os::unix::fs::FileTypeExt as _;
     // Reject every non-TTY character device (/dev/null, /dev/zero, /dev/full, etc.) as well as
     // block devices and directories; valid secret sinks are regular files, pipes/FIFOs, sockets,
     // or interactive terminals.
     let ft = meta.file_type();
-    (ft.is_char_device() && !file.is_terminal()) || ft.is_block_device() || ft.is_dir()
+    anyhow::ensure!(
+        !((ft.is_char_device() && !file.is_terminal()) || ft.is_block_device() || ft.is_dir()),
+        "{label} points to a non-terminal device or directory (e.g. /dev/null, /dev/zero, or \
+         closed at startup); refusing to discard once-shown credential"
+    );
+    if ft.is_fifo() || ft.is_socket() {
+        let mut fds = [PollFd::new(file.as_fd(), PollFlags::POLLOUT)];
+        if let Ok(n) = poll(&mut fds, PollTimeout::ZERO) {
+            if n > 0
+                && fds[0].revents().is_some_and(|r| {
+                    r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+                })
+            {
+                anyhow::bail!(
+                    "{label} pipe or socket already has no reader; refusing to discard once-shown \
+                     credential"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1224,13 +1250,9 @@ fn duplicate_secret_fd(path: &Path) -> Result<std::fs::File> {
     let source = inherited_secret_fd(path)?.context("invalid inherited secret descriptor")?;
     let file = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
     duplicate_onto(source, &file)?;
-    anyhow::ensure!(
-        !file
-            .metadata()
-            .is_ok_and(|m| is_discarding_secret_sink(&file, &m)),
-        "inherited secret descriptor points to a non-terminal device or directory; refusing to \
-         discard once-shown credential"
-    );
+    if let Ok(meta) = file.metadata() {
+        check_writable_secret_fd(&file, &meta, "inherited secret descriptor")?;
+    }
     Ok(file)
 }
 
@@ -2040,14 +2062,9 @@ impl BoundedStdout {
             let file = std::fs::File::from(owned);
             let meta = file.metadata().ok();
             if stdout_holds_secret {
-                anyhow::ensure!(
-                    !meta
-                        .as_ref()
-                        .is_some_and(|m| is_discarding_secret_sink(&file, m)),
-                    "stdout points to a non-terminal device or directory (e.g. /dev/null, \
-                     /dev/zero, or closed at startup); refusing to discard once-shown credential \
-                     (pass --output-secret-to or redirect stdout to a real sink)"
-                );
+                if let Some(m) = meta.as_ref() {
+                    check_writable_secret_fd(&file, m, "stdout")?;
+                }
             }
             let non_regular = if meta.is_some_and(|m| m.is_file()) {
                 None

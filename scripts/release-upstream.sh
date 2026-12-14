@@ -260,6 +260,20 @@ bump_manifest_version "$nver"
 # Cargo/Rust environment before qualification so qualify-release.sh builds and tests the exact
 # post-bump manifest, lockfile, and binary version (and performs all isolated cargo test/clippy/
 # integration checks without running an unisolated second cargo test afterward).
+# Refuse ancestor `.cargo/config{,.toml}` files BEFORE running `cargo update --workspace` so an
+# inherited registry replacement cannot influence lockfile synchronization or fallback fetches.
+anc=$(dirname "$(cd "$ROOT" && pwd -P)")
+while :; do
+  for cfg in "$anc/.cargo/config" "$anc/.cargo/config.toml"; do
+    if [ -e "$cfg" ]; then
+      echo "refusing ancestor Cargo config outside release checkout: $cfg" >&2
+      exit 1
+    fi
+  done
+  parent=$(dirname "$anc")
+  [ "$parent" = "$anc" ] && break
+  anc=$parent
+done
 for v in $(env | awk -F= '$1 ~ /^(CARGO|CARGO_.*|RUSTC|RUSTC_.*|RUSTDOC|RUSTDOC_.*|RUSTFLAGS|RUSTDOCFLAGS|RUSTUP_TOOLCHAIN)$/ {print $1}'); do
   [ "$v" = CARGO_HOME ] || unset "$v"
 done

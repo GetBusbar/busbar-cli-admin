@@ -1680,26 +1680,42 @@ fn raw_json_fallback_normalizes_carriage_return_whitespace() {
 fn grantless_keys_create_fails_closed_on_pre_1_6_gateway_without_kinds() {
     use std::io::{Read as _, Write as _};
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
-    let requests = Arc::new(AtomicUsize::new(0));
-    let requests_bg = Arc::clone(&requests);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
     let worker = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        requests_bg.fetch_add(1, Ordering::SeqCst);
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
-        let mut buf = [0; 4096];
-        let n = stream.read(&mut buf).unwrap_or(0);
-        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-        // Pre-1.6.0 gateway does not implement GET /kinds -> returns 404.
-        let reply = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        stream.write_all(reply.as_bytes()).unwrap();
-        req
+        let mut seen = Vec::new();
+        while !stop_bg.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let mut buf = [0; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let reply = if req.starts_with("GET /api/v1/admin/kinds") {
+                        // Pre-1.6.0 gateway does not implement GET /kinds -> returns 404.
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                    seen.push(req);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("mock listener accept failed: {e}"),
+            }
+        }
+        seen
     });
 
     let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
@@ -1720,15 +1736,17 @@ fn grantless_keys_create_fails_closed_on_pre_1_6_gateway_without_kinds() {
     let err = cmd_keys_create(&client, &args, true, None)
         .expect_err("grantless keys create must fail closed when GET /kinds returns 404");
     assert!(err.to_string().contains("404"), "{err:#}");
-    let first_req = worker.join().unwrap();
-    assert!(
-        first_req.starts_with("GET /api/v1/admin/kinds?category=plane"),
-        "expected GET /kinds preflight before POST /keys, got: {first_req}"
-    );
+    stop.store(true, Ordering::SeqCst);
+    let seen = worker.join().unwrap();
     assert_eq!(
-        requests.load(Ordering::SeqCst),
+        seen.len(),
         1,
-        "must not dispatch POST /keys after GET /kinds fails"
+        "must not dispatch POST /keys after GET /kinds fails; observed requests: {seen:?}"
+    );
+    assert!(
+        seen[0].starts_with("GET /api/v1/admin/kinds?category=plane"),
+        "expected GET /kinds preflight before POST /keys, got: {}",
+        seen[0]
     );
 }
 
@@ -1801,39 +1819,56 @@ fn inherited_non_regular_sink_times_out_without_emitting_bytes_after_deadline() 
 
 #[cfg(unix)]
 #[test]
-fn nonblock_guard_prevents_blocking_write_and_restores_flags() {
+fn deadline_writer_never_mutates_shared_fd_nonblock_flag() {
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    use std::io::Read as _;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let fifo = tmp("raced-write.fifo");
+    let fifo = tmp("shared-flags.fifo");
     nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
-    let mut filler = std::fs::OpenOptions::new()
+    let mut reader = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(OFlag::O_NONBLOCK.bits())
         .open(&fifo)
         .unwrap();
-    let block = [b'a'; 4096];
-    while filler.write(&block).is_ok_and(|n| n > 0) {}
-    while filler.write(b"b").is_ok_and(|n| n > 0) {}
     let mut blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-    let fd = blocking_writer.as_raw_fd();
-    let before = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap());
+    let shared_dup = blocking_writer.try_clone().unwrap();
+    let shared_fd = shared_dup.as_raw_fd();
+    let before = OFlag::from_bits_retain(fcntl(shared_fd, FcntlArg::F_GETFL).unwrap());
     assert!(!before.contains(OFlag::O_NONBLOCK));
-    // Even if another writer fills the pipe between poll(POLLOUT) and write(2), NonBlockGuard
-    // makes write(2) return WouldBlock immediately rather than blocking past the deadline.
-    let err = {
-        let _guard = NonBlockGuard::enter(fd).unwrap();
-        let during = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap());
-        assert!(during.contains(OFlag::O_NONBLOCK));
-        blocking_writer.write(b"x").unwrap_err()
-    };
-    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
-    let after = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap());
+
+    let mut bounded = DeadlineWriter::new(
+        &mut blocking_writer,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+        "shared fifo",
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let private = bounded
+            .private_nonblock
+            .as_ref()
+            .expect("Linux /proc/self/fd reopen must acquire a private O_NONBLOCK handle");
+        let private_flags =
+            OFlag::from_bits_retain(fcntl(private.as_raw_fd(), FcntlArg::F_GETFL).unwrap());
+        assert!(private_flags.contains(OFlag::O_NONBLOCK));
+    }
+    let during = OFlag::from_bits_retain(fcntl(shared_fd, FcntlArg::F_GETFL).unwrap());
+    assert!(
+        !during.contains(OFlag::O_NONBLOCK),
+        "DeadlineWriter must never set O_NONBLOCK on the shared open file description"
+    );
+    bounded.write_all(b"hello-shared\n").unwrap();
+    drop(bounded);
+
+    let after = OFlag::from_bits_retain(fcntl(shared_fd, FcntlArg::F_GETFL).unwrap());
     assert!(
         !after.contains(OFlag::O_NONBLOCK),
-        "NonBlockGuard must restore the descriptor's original blocking flag"
+        "shared open file description must stay blocking after DeadlineWriter finishes"
     );
+    let mut out = [0u8; 32];
+    let n = reader.read(&mut out).unwrap();
+    assert_eq!(&out[..n], b"hello-shared\n");
 }
 
 #[cfg(unix)]

@@ -145,17 +145,21 @@ echo "admin_auth config grammar: $GRAMMAR ($("$BUSBAR_BIN" --version))"
 "$BUSBAR_BIN" > "$WORK/busbar.log" 2>&1 &
 BUSBAR_PID=$!
 
-# Wait for the admin listener (a clean `info` is the readiness signal) under a shared 60s wall-clock deadline.
+# Wait for the admin listener (`info --json` reporting ready, or absent readiness on 1.5.x)
+# under a shared 60s wall-clock deadline.
 ready=0
 ready_deadline=$(( $(date +%s) + 60 ))
 for _ in $(seq 1 60); do
   [ "$(date +%s)" -lt "$ready_deadline" ] || break
   kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited before readiness" >&2; exit 1; }
-  if "$ADM" info >/dev/null 2>"$WORK/ready.err"; then
+  if "$ADM" info --json >"$WORK/ready.json" 2>"$WORK/ready.err"; then
     kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited during readiness" >&2; exit 1; }
     [ "$(date +%s)" -le "$ready_deadline" ] || break
-    ready=1
-    break
+    if jq -e '(.readiness == null) or (.readiness.ready == true)' "$WORK/ready.json" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    printf 'gateway info reported readiness.ready=false\n' >"$WORK/ready.err"
   fi
   [ "$(date +%s)" -lt "$ready_deadline" ] || break
   sleep 0.5
@@ -299,11 +303,14 @@ TID=$("$ADM" keys create throwaway --json | jq -er '.id')
 "$ADM" keys delete "$TID" | grep -i "tombstone" >/dev/null || fail "keys delete did not confirm a tombstone"
 "$ADM" keys list --json | jq -e --arg id "$TID" 'all(.items[]; .id != $id)' >/dev/null \
   || fail "deleted key still appears in the list"
-if "$ADM" keys get "$TID" --json > "$WORK/deleted-get.json" 2>/dev/null; then
+if "$ADM" keys get "$TID" --json > "$WORK/deleted-get.json" 2>"$WORK/deleted-get.err"; then
   jq -e '.state == "tombstoned"' "$WORK/deleted-get.json" >/dev/null \
     || fail "deleted key remained readable without tombstoned state"
+else
+  grep -Eq '404' "$WORK/deleted-get.err" \
+    || fail "deleted key readback failed with non-404 error: $(cat "$WORK/deleted-get.err")"
 fi
-rm -f "$WORK/deleted-get.json"
+rm -f "$WORK/deleted-get.json" "$WORK/deleted-get.err"
 pass "keys delete (tombstoned, hidden from list)"
 
 # ── read-only inspects: must exit 0 against a real gateway ─────────────────────────────────────

@@ -1538,12 +1538,55 @@ impl<'a> SecretSink<'a> {
             Some(path) => result.with_context(|| {
                 #[cfg(unix)]
                 {
+                    use nix::fcntl::AtFlags;
+                    use nix::sys::stat::{fstat, fstatat, SFlag};
+                    use std::os::fd::AsRawFd as _;
                     use std::os::unix::fs::MetadataExt as _;
-                    let identity = self.directory.as_ref().and_then(|d| d.file.metadata().ok()).map(|m| format!("device {}, inode {}", m.dev(), m.ino())).unwrap_or_else(|| "identity unavailable".into());
-                    format!("credential output failed; private recovery file retained as {:?} in the directory opened for {} ({identity}; its current pathname may differ if moved; it may be incomplete)", path.file_name().unwrap_or_default(), self.path.display())
+                    let staging_verified = self
+                        .directory
+                        .as_ref()
+                        .zip(staging.as_ref())
+                        .and_then(|(dir, name)| {
+                            let written = fstat(self.file.as_raw_fd()).ok()?;
+                            let entry = fstatat(
+                                Some(dir.file.as_raw_fd()),
+                                name.as_path(),
+                                AtFlags::AT_SYMLINK_NOFOLLOW,
+                            )
+                            .ok()?;
+                            Some(
+                                (entry.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFREG.bits()
+                                    && (entry.st_dev, entry.st_ino)
+                                        == (written.st_dev, written.st_ino),
+                            )
+                        })
+                        .unwrap_or(false);
+                    if staging_verified {
+                        let identity = self
+                            .directory
+                            .as_ref()
+                            .and_then(|d| d.file.metadata().ok())
+                            .map(|m| format!("device {}, inode {}", m.dev(), m.ino()))
+                            .unwrap_or_else(|| "identity unavailable".into());
+                        format!(
+                            "credential output failed; private recovery file retained as {:?} in the directory opened for {} ({identity}; its current pathname may differ if moved; it may be incomplete)",
+                            path.file_name().unwrap_or_default(),
+                            self.path.display()
+                        )
+                    } else {
+                        format!(
+                            "credential output failed; no verified recovery file remains at the staging name for {} (inspect gateway state or replay with the same --idempotency-key if supplied)",
+                            self.path.display()
+                        )
+                    }
                 }
                 #[cfg(not(unix))]
-                { format!("credential output failed; private recovery file retained at {} (it may be incomplete)", path.display()) }
+                {
+                    format!(
+                        "credential output failed; private recovery file retained at {} (it may be incomplete)",
+                        path.display()
+                    )
+                }
             }),
             None => result,
         }

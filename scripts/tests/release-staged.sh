@@ -3,6 +3,7 @@
 # states, pre-commit failures roll back to a clean retryable checkout, and a clean main checkout
 # performs a portable version bump, signed tag, and atomic push.
 set -euo pipefail
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

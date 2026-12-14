@@ -1617,6 +1617,10 @@ fn secret_sink_refuses_publish_if_staging_entry_was_replaced() {
         "unexpected error: {rendered}"
     );
     assert!(
+        !rendered.contains("recovery file retained"),
+        "replaced staging pathname must never be reported as a retained recovery file: {rendered}"
+    );
+    assert!(
         !path.exists(),
         "decoy file must never be published to the destination path"
     );

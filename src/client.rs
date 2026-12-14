@@ -559,6 +559,12 @@ impl Client {
         if status == StatusCode::CONFLICT
             && (committed_conflict_op || self.idempotency_key.is_some() || self.if_match.is_some())
         {
+            let retry_after_secs: Option<u64> = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&secs| (1..=3600).contains(&secs));
             if let Some(body) = Self::read_small_conflict_body(resp, deadline) {
                 if self.if_match.is_some() {
                     if let Some(message) = Self::stale_if_match_conflict(&body) {
@@ -571,7 +577,7 @@ impl Client {
                     }
                 }
                 if self.idempotency_key.is_some() {
-                    if let Some(message) = Self::idempotency_conflict(&body) {
+                    if let Some(message) = Self::idempotency_conflict(&body, retry_after_secs) {
                         return Err(anyhow!(message));
                     }
                 }
@@ -680,7 +686,7 @@ impl Client {
 
     /// Classify fixed Busbar 1.6.0 `Idempotency-Key` 409 conflict codes from a bounded zeroized
     /// error body without ever echoing server-supplied text.
-    fn idempotency_conflict(body: &[u8]) -> Option<&'static str> {
+    fn idempotency_conflict(body: &[u8], retry_after_secs: Option<u64>) -> Option<String> {
         #[derive(Deserialize)]
         struct ErrorBody {
             code: Secret,
@@ -695,9 +701,15 @@ impl Client {
         let code = value.error.code.expose();
         let reason = value.error.reason.as_ref().map(Secret::expose);
         if reason == Some("idempotency_in_flight") || code == "action_in_flight" {
-            Some("request with this --idempotency-key is still in flight (409 Conflict); wait briefly and retry with the same --idempotency-key and identical request bytes, never a new key")
+            let wait = match retry_after_secs {
+                Some(secs) => format!("wait {secs}s"),
+                None => "wait briefly".to_string(),
+            };
+            Some(format!(
+                "request with this --idempotency-key is still in flight (409 Conflict); {wait} and retry with the same --idempotency-key and identical request bytes, never a new key"
+            ))
         } else if reason == Some("idempotency_mismatch") || code == "idempotency_mismatch" {
-            Some("this --idempotency-key was already used with different request bytes (409 Conflict); inspect gateway state or choose a new --idempotency-key if starting a different action")
+            Some("this --idempotency-key was already used with different request bytes (409 Conflict); inspect gateway state or choose a new --idempotency-key if starting a different action".to_string())
         } else {
             None
         }

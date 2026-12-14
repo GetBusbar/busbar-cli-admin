@@ -2,6 +2,7 @@
 # Retry an interrupted publication without invoking cargo or a remote service, verifying branch
 # preflight and cryptographic SSH tag signature + authorized signer enforcement on every path.
 set -euo pipefail
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -99,12 +100,12 @@ tag_obj=$(git -C "$WORK/client" rev-parse refs/tags/v0.2.4)
 [ "$(git -C "$WORK/client" cat-file -t refs/tags/v0.2.4)" = "tag" ]
 [ "$tag_obj" != "$release_commit" ]
 grep -q '^qualified ' "$WORK/calls"
-grep -qx "push --atomic origin ${release_commit}:refs/heads/main ${tag_obj}:refs/tags/v0.2.4" "$WORK/calls"
+grep -qx "push --atomic --no-follow-tags origin ${release_commit}:refs/heads/main ${tag_obj}:refs/tags/v0.2.4" "$WORK/calls"
 
 # 3. Retry with an already-signed authorized tag at release_commit verifies and pushes atomically.
 : > "$WORK/calls"
 (cd "$WORK/client" && bash scripts/release-upstream.sh v1.6.0 "$WORK/core")
-grep -qx "push --atomic origin ${release_commit}:refs/heads/main ${tag_obj}:refs/tags/v0.2.4" "$WORK/calls"
+grep -qx "push --atomic --no-follow-tags origin ${release_commit}:refs/heads/main ${tag_obj}:refs/tags/v0.2.4" "$WORK/calls"
 
 # 4. Existing tag pointing to a different revision is refused before push.
 git -C "$WORK/client" tag -d v0.2.4 >/dev/null

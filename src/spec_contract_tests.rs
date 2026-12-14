@@ -1178,6 +1178,13 @@ fn check_client_operations(spec: &serde_json::Value) -> Result<(), String> {
                     "GET /api/v1/admin/config (200): ETag response header schema rejects quoted string".to_string(),
                 );
             }
+            if let Some(pattern) = etag_header.get("pattern").and_then(|v| v.as_str()) {
+                if pattern != r#"^"dep_[0-9a-f]{32}\.[0-9]+"$"# {
+                    return Err(format!(
+                        "GET /api/v1/admin/config (200): ETag header pattern `{pattern}` diverged from expected deployment ETag pattern"
+                    ));
+                }
+            }
         }
         if let Some(resp_name) = op.resp_schema {
             let expected = format!("#/components/schemas/{resp_name}");

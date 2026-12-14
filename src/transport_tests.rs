@@ -1864,9 +1864,9 @@ fn if_match_and_interrupted_body_and_idempotency_conflict_semantics() {
         let responses = [
             // 1. Truncated 200 body on rotate_key with --idempotency-key -> must advise replay.
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52\r\nConnection: close\r\n\r\n{\"id\":\"vk_1\",\"token\":\"bbk_trun".to_string(),
-            // 2. 409 idempotency_in_flight -> wait & retry same key.
+            // 2. 409 idempotency_in_flight with Retry-After -> surface wait interval & retry same key.
             format!(
-                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nRetry-After: 5\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 in_flight.len(),
                 in_flight
             ),
@@ -1922,10 +1922,11 @@ fn if_match_and_interrupted_body_and_idempotency_conflict_semantics() {
     );
     assert!(!rendered.contains("bbk_trun"), "secret leaked: {rendered}");
 
-    // 2. 409 idempotency_in_flight advises waiting and retrying with same key, never echoes body.
+    // 2. 409 idempotency_in_flight surfaces Retry-After and advises retrying with same key, never echoes body.
     let err = client.rotate_key("vk_1").expect_err("409 in-flight fails");
     let rendered = format!("{err:#}");
     assert!(rendered.contains("still in flight"), "{rendered}");
+    assert!(rendered.contains("wait 5s"), "{rendered}");
     assert!(
         rendered.contains("retry with the same --idempotency-key"),
         "{rendered}"

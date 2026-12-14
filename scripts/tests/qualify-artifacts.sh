@@ -3,6 +3,7 @@
 # and qualification must establish the exact cryptographically authenticated paired core
 # release tag and clean build inputs first.
 set -euo pipefail
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

@@ -2061,7 +2061,17 @@ impl Write for DeadlineWriter<'_> {
                 Err(e) => return Err(std::io::Error::from(e)),
             }
             let revents = fds[0].revents().unwrap_or(PollFlags::empty());
-            if revents.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+            let darwin_char_dev_nval = {
+                use std::os::unix::fs::FileTypeExt as _;
+                revents == PollFlags::POLLNVAL
+                    && self
+                        .file
+                        .metadata()
+                        .ok()
+                        .is_some_and(|m| m.file_type().is_char_device())
+            };
+            if !darwin_char_dev_nval
+                && revents.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
                 && !revents.contains(PollFlags::POLLOUT)
             {
                 return Err(std::io::Error::new(

@@ -739,7 +739,11 @@ fn cmd_keys_list(c: &Client, json: bool) -> Result<()> {
         return print_json(&page);
     }
     if page.items.is_empty() {
-        human_println!("no virtual keys");
+        if page.next_cursor.is_some() {
+            human_println!("(no virtual keys on the first page; more keys available)");
+        } else {
+            human_println!("no virtual keys");
+        }
         return Ok(());
     }
     human_println!(
@@ -1330,7 +1334,7 @@ impl<'a> SecretSink<'a> {
         let lock_entry = EntryName::new(&lock_name)?;
         let (mut lock_file, lock) = directory.create(&lock_entry).map_err(|err| {
             let lock_path = directory.path.join(&lock_name);
-            if is_already_exists_err(&err) {
+            if secret_entry_exists(&err) {
                 err.context(format!(
                     "locking --output-secret-to {} via {}; another writer or stale lock may exist (stop all writers and prevent restarts before removing a stale lock; the recorded PID is only a clue)",
                     path.display(),
@@ -1749,7 +1753,11 @@ fn cmd_plugins_list(c: &Client, plugin_type: &str, json: bool) -> Result<()> {
         return print_json(&page);
     }
     if page.items.is_empty() {
-        human_println!("no {plugin_type} plugins");
+        if page.next_cursor.is_some() {
+            human_println!("(no {plugin_type} plugins on the first page; more {plugin_type} plugins available)");
+        } else {
+            human_println!("no {plugin_type} plugins");
+        }
         return Ok(());
     }
     print_plugin_rows(&page.items)?;
@@ -1884,7 +1892,11 @@ fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {
         return print_json(&page);
     }
     if page.items.is_empty() {
-        human_println!("no hooks registered");
+        if page.next_cursor.is_some() {
+            human_println!("(no hooks on the first page; more hooks available)");
+        } else {
+            human_println!("no hooks registered");
+        }
         return Ok(());
     }
     human_println!(
@@ -2034,20 +2046,6 @@ fn should_pretty_print_raw_json(input: &str) -> bool {
         }
     }
     true
-}
-
-/// Returns true when an error from `Directory::create` indicates the entry already exists
-/// (a competing writer or stale lock) rather than another OS error like `ENAMETOOLONG` or `EACCES`.
-fn is_already_exists_err(err: &anyhow::Error) -> bool {
-    #[cfg(unix)]
-    if err
-        .downcast_ref::<nix::errno::Errno>()
-        .is_some_and(|e| *e == nix::errno::Errno::EEXIST)
-    {
-        return true;
-    }
-    err.downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
 }
 
 /// Write a UTF-8 JSON slice while JSON-escaping DEL (`U+007F`), C1 controls (`U+0080..=U+009F`),

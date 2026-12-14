@@ -10,6 +10,9 @@ set -euo pipefail
 
 BUSBAR_BIN=${1:?path to the busbar gateway binary}
 ADM=${2:?path to the busbar-admin binary}
+# Ensure slashless names resolve against the working directory (matching `[ -x ]`) rather than PATH.
+[[ "$BUSBAR_BIN" == */* ]] || BUSBAR_BIN="./$BUSBAR_BIN"
+[[ "$ADM" == */* ]] || ADM="./$ADM"
 [ -x "$BUSBAR_BIN" ] || { echo "busbar binary not executable: $BUSBAR_BIN" >&2; exit 1; }
 [ -x "$ADM" ] || { echo "busbar-admin binary not executable: $ADM" >&2; exit 1; }
 
@@ -40,7 +43,7 @@ cleanup() {
   exit "$ec"
 }
 trap cleanup EXIT
-export BUSBAR_ADMIN_TOKEN="itest-$$-$RANDOM"
+export BUSBAR_ADMIN_TOKEN="itest-$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
 export MOCK_KEY="not-a-real-key"
 export BUSBAR_ENDPOINT="http://127.0.0.1:${ADMIN_PORT}"
 export BUSBAR_CONFIG="$WORK/config.yaml"

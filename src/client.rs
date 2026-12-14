@@ -717,7 +717,6 @@ impl Client {
     pub fn plane_grant_fields(&self) -> Result<Vec<String>> {
         const MAX_PLANE_GRANT_FIELDS: usize = 4096;
         const MAX_CURSOR_BYTES: usize = 4096;
-        let mut fields = Vec::new();
         let mut seen_fields = std::collections::BTreeSet::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::BTreeSet::new();
@@ -736,12 +735,12 @@ impl Client {
             let page: KindsPage = Self::decode(resp)?;
             for item in page.items {
                 if let Some(field) = item.grant_field {
-                    if is_plane_grant_field(&field) && seen_fields.insert(field.clone()) {
+                    if is_plane_grant_field(&field) && !seen_fields.contains(&field) {
                         anyhow::ensure!(
-                            fields.len() < MAX_PLANE_GRANT_FIELDS,
+                            seen_fields.len() < MAX_PLANE_GRANT_FIELDS,
                             "GET /kinds returned more than {MAX_PLANE_GRANT_FIELDS} plane grant fields"
                         );
-                        fields.push(field);
+                        seen_fields.insert(field);
                     }
                 }
             }
@@ -760,7 +759,7 @@ impl Client {
                 _ => break,
             }
         }
-        Ok(fields)
+        Ok(seen_fields.into_iter().collect())
     }
 
     /// `GET /api/v1/admin/config` — the effective running config as validated raw UTF-8 JSON.
@@ -933,13 +932,18 @@ pub struct TopologyInfo {
     pub providers: usize,
 }
 
-/// True iff `field` matches the Busbar 1.6.0 plane grant field grammar (`^allowed_[a-z][a-z0-9_]*$`).
+/// Maximum byte length of a plane grant field name (`allowed_<root term>`).
+const MAX_PLANE_GRANT_FIELD_BYTES: usize = 128;
+
+/// True iff `field` matches the bounded Busbar 1.6.0 plane grant field grammar
+/// (`^allowed_[a-z][a-z0-9_]*$`, at most 128 bytes).
 pub fn is_plane_grant_field(field: &str) -> bool {
-    field.strip_prefix("allowed_").is_some_and(|rest| {
-        let mut chars = rest.chars();
-        chars.next().is_some_and(|c| c.is_ascii_lowercase())
-            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-    })
+    field.len() <= MAX_PLANE_GRANT_FIELD_BYTES
+        && field.strip_prefix("allowed_").is_some_and(|rest| {
+            let mut chars = rest.chars();
+            chars.next().is_some_and(|c| c.is_ascii_lowercase())
+                && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        })
 }
 
 /// Plane grant map (`allowed_<root term>` -> `Option<Vec<String>>`) captured via `#[serde(flatten)]`

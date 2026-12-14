@@ -256,11 +256,23 @@ if git -C "$ROOT" rev-parse -q --verify "refs/tags/$next" >/dev/null; then
 fi
 nver=${next#v}
 bump_manifest_version "$nver"
-# Re-sync ONLY the workspace root package version in Cargo.lock offline before qualification so
-# qualify-release.sh builds and tests the exact post-bump manifest, lockfile, and binary version.
-cargo update --workspace --offline
+# Re-sync ONLY the workspace root package version in Cargo.lock offline inside an isolated
+# Cargo/Rust environment before qualification so qualify-release.sh builds and tests the exact
+# post-bump manifest, lockfile, and binary version (and performs all isolated cargo test/clippy/
+# integration checks without running an unisolated second cargo test afterward).
+for v in $(env | awk -F= '$1 ~ /^(CARGO|CARGO_.*|RUSTC|RUSTC_.*|RUSTDOC|RUSTDOC_.*|RUSTFLAGS|RUSTDOCFLAGS|RUSTUP_TOOLCHAIN)$/ {print $1}'); do
+  [ "$v" = CARGO_HOME ] || unset "$v"
+done
+orig_cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+isolated_cargo_home="$fresh_dir/cargo-home"
+mkdir -p "$isolated_cargo_home/registry" "$isolated_cargo_home/git"
+for sub in index cache; do
+  [ -d "$orig_cargo_home/registry/$sub" ] && ln -s "$orig_cargo_home/registry/$sub" "$isolated_cargo_home/registry/$sub"
+done
+[ -d "$orig_cargo_home/git/db" ] && ln -s "$orig_cargo_home/git/db" "$isolated_cargo_home/git/db"
+[ -e "$orig_cargo_home/bin" ] && ln -s "$orig_cargo_home/bin" "$isolated_cargo_home/bin"
+CARGO_HOME="$isolated_cargo_home" cargo update --workspace --offline
 bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
-cargo test --locked
 [ "$(git -C "$ROOT" rev-parse HEAD)" = "$candidate_commit" ] || {
   echo "HEAD moved during release qualification" >&2; exit 1;
 }

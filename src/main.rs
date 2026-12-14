@@ -2003,12 +2003,22 @@ impl BoundedStdout {
     fn prepare() -> Result<Self> {
         #[cfg(unix)]
         {
-            use std::os::fd::AsFd as _;
+            use nix::fcntl::{fcntl, FcntlArg, OFlag};
+            use std::os::fd::{AsFd as _, AsRawFd as _};
             let stdout = std::io::stdout();
             let owned = stdout
                 .as_fd()
                 .try_clone_to_owned()
                 .context("duplicating stdout descriptor")?;
+            let flags = OFlag::from_bits_retain(
+                fcntl(owned.as_raw_fd(), FcntlArg::F_GETFL)
+                    .context("checking stdout descriptor flags")?,
+            );
+            anyhow::ensure!(
+                (flags & OFlag::O_ACCMODE) == OFlag::O_WRONLY
+                    || (flags & OFlag::O_ACCMODE) == OFlag::O_RDWR,
+                "stdout descriptor is not writable"
+            );
             let file = std::fs::File::from(owned);
             let non_regular = if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
                 None

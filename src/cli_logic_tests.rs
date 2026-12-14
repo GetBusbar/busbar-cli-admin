@@ -1837,6 +1837,71 @@ fn key_view_preserves_and_renders_allow_caller_credential_without_plane_grants()
     );
 }
 
+#[test]
+fn admin_key_view_and_rotated_view_preserve_admin_and_passthrough_grants() {
+    let raw = r#"{"id":"vk_adm","name":"ops-admin","state":"active","enabled":true,"created_at":0,"admin":{"scope":"full","verbs":[],"verbs_all":true}}"#;
+    let view: KeyView = serde_json::from_str(raw).unwrap();
+    let reencoded: serde_json::Value = serde_json::to_value(&view).unwrap();
+    assert_eq!(reencoded["admin"]["scope"], "full");
+    assert_eq!(reencoded["admin"]["verbs_all"], true);
+    assert_eq!(key_grants_summary(&view).to_string(), "admin:full");
+
+    let mut rendered = Vec::new();
+    write_key_view(&view, false, &mut rendered).unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    assert!(
+        text.contains("admin:      full (all verbs)"),
+        "expected admin grant in keys get output, got:\n{text}"
+    );
+    assert!(
+        !text.contains("grants:     (none)"),
+        "admin key must not report grants: (none):\n{text}"
+    );
+
+    let rot_raw = r#"{"id":"vk_rot","name":"rot","state":"active","enabled":true,"created_at":0,"token":"bbk_x","expires_at":1,"allow_caller_credential":["*"],"admin":{"scope":"read-only","verbs":["get_info"],"verbs_all":false}}"#;
+    let rot: RotatedKeyView = serde_json::from_str(rot_raw).unwrap();
+    let rot_json: serde_json::Value = serde_json::to_value(&rot).unwrap();
+    assert_eq!(
+        rot_json["allow_caller_credential"],
+        serde_json::json!(["*"])
+    );
+    assert_eq!(rot_json["admin"]["scope"], "read-only");
+}
+
+#[test]
+fn idempotent_keys_create_refuses_discovery_dependent_shorthands() {
+    let client = Client::new("http://127.0.0.1:1", "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key("det-1")
+        .unwrap();
+    for (allow_all, no_pools, allowed_pools) in [
+        (true, false, vec![]),
+        (false, true, vec![]),
+        (false, false, vec!["p1".to_string()]),
+    ] {
+        let args = KeyCreateArgs {
+            name: "svc".into(),
+            group: None,
+            parent: None,
+            expires_in: None,
+            expires_at: None,
+            labels: Vec::new(),
+            grants: Vec::new(),
+            allowed_pools,
+            allow_all,
+            no_pools,
+            issue: Vec::new(),
+            issue_aws_credential: false,
+        };
+        let err = cmd_keys_create(&client, &args, true, None)
+            .expect_err("discovery-dependent shorthand with --idempotency-key must be refused");
+        assert!(
+            err.to_string().contains("discovery-dependent"),
+            "unexpected error: {err:#}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn inherited_non_regular_sink_times_out_without_emitting_bytes_after_deadline() {

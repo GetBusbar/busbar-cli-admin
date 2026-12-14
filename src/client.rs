@@ -1397,6 +1397,17 @@ pub struct KindsPage {
     pub next_cursor: Option<String>,
 }
 
+/// `KeyView.admin` (`CreatedKeyView.admin`, `RotatedKeyView.admin`): the grant that makes a key
+/// an admin credential (scope ceiling plus authorized verbs).
+#[derive(Debug, Deserialize, Serialize)]
+pub struct KeyAdminView {
+    pub scope: String,
+    #[serde(default)]
+    pub verbs: Vec<String>,
+    #[serde(default)]
+    pub verbs_all: bool,
+}
+
 /// A virtual-key metadata row (`GET /keys` item, `GET /keys/{id}`; the `key_meta()` shape).
 /// Plane grants ride as dynamic `allowed_<root term>` fields (`["*"]` = all, `[]`/absent = none).
 #[derive(Debug, Deserialize, Serialize)]
@@ -1417,6 +1428,9 @@ pub struct KeyView {
     /// Quoted optimistic-concurrency ETag for `keys delete --if-match` (Busbar 1.6.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// Admin credential grant (`{scope, verbs, verbs_all}`); `None` on data-plane keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<KeyAdminView>,
     /// Passthrough caller-credential grants (`["*"]` = all, `[]`/absent = none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_caller_credential: Option<Vec<String>>,
@@ -1504,6 +1518,12 @@ pub struct CreatedKeyView {
     /// 1.6.0 credentials issued beside the token when the mint named `issue`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issued: Vec<IssuedCredentialView>,
+    /// Admin credential grant (`{scope, verbs, verbs_all}`); `None` on data-plane keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<KeyAdminView>,
+    /// Passthrough caller-credential grants (`["*"]` = all, `[]`/absent = none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_caller_credential: Option<Vec<String>>,
     #[serde(flatten)]
     pub grants: PlaneGrants,
 }
@@ -1530,6 +1550,12 @@ pub struct RotatedKeyView {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub secret: Option<Secret>,
+    /// Admin credential grant (`{scope, verbs, verbs_all}`); `None` on data-plane keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<KeyAdminView>,
+    /// Passthrough caller-credential grants (`["*"]` = all, `[]`/absent = none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_caller_credential: Option<Vec<String>>,
     #[serde(flatten)]
     pub grants: PlaneGrants,
 }

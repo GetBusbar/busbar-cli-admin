@@ -174,7 +174,8 @@ pass() { echo "  ok: $1"; }
 fail() { echo "  FAIL: $1" >&2; exit 1; }
 
 # ── info ──────────────────────────────────────────────────────────────────────────────────────
-"$ADM" info | grep "^busbar " >/dev/null || fail "info did not report a busbar version"
+"$ADM" info > "$WORK/info.out" || fail "info exited nonzero"
+grep -q "^busbar " "$WORK/info.out" || fail "info did not report a busbar version"
 pass "info"
 
 # ── keys: create → get → list → rotate → revoke ────────────────────────────────────────────────
@@ -291,7 +292,8 @@ created_digest=$(jq -er '.digest' "$WORK/created-key.json")
 unset rotated_digest created_digest
 pass "keys rotate"
 
-"$ADM" keys revoke "$KID" | grep -i "revoked" >/dev/null || fail "keys revoke did not confirm"
+"$ADM" keys revoke "$KID" > "$WORK/revoke.out" || fail "keys revoke exited nonzero"
+grep -qi "revoked" "$WORK/revoke.out" || fail "keys revoke did not confirm"
 "$ADM" keys get "$KID" --json | jq -e '.state == "revoked"' >/dev/null \
   || fail "keys revoke: key is not revoked"
 pass "keys revoke (revoked state persisted)"
@@ -300,7 +302,8 @@ pass "keys revoke (revoked state persisted)"
 TID=$("$ADM" keys create throwaway --json | jq -er '.id')
 "$ADM" keys list --json | jq -e --arg id "$TID" 'any(.items[]; .id == $id)' >/dev/null \
   || fail "throwaway key did not appear in list before deletion"
-"$ADM" keys delete "$TID" | grep -i "tombstone" >/dev/null || fail "keys delete did not confirm a tombstone"
+"$ADM" keys delete "$TID" > "$WORK/delete.out" || fail "keys delete exited nonzero"
+grep -qi "tombstone" "$WORK/delete.out" || fail "keys delete did not confirm a tombstone"
 "$ADM" keys list --json | jq -e --arg id "$TID" 'all(.items[]; .id != $id)' >/dev/null \
   || fail "deleted key still appears in the list"
 if "$ADM" keys get "$TID" --json > "$WORK/deleted-get.json" 2>"$WORK/deleted-get.err"; then

@@ -14,7 +14,7 @@ fn key_ids_cannot_change_the_operation_path() {
         Client::key_path("vk_1", "/rotate").unwrap(),
         "/keys/vk_1/rotate"
     );
-    for id in ["", ".", ".."] {
+    for id in ["", ".", "..", ".\t.", ".\r.", ".\n.", "vk_a\tbc"] {
         assert!(Client::key_path(id, "").is_err());
     }
 }

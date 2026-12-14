@@ -1480,9 +1480,14 @@ impl<'a> SecretSink<'a> {
                     use nix::fcntl::AtFlags;
                     use nix::sys::stat::{fstat, fstatat, SFlag};
                     use std::os::fd::AsRawFd as _;
+                    use std::os::unix::fs::MetadataExt as _;
                     let fd = directory.file.as_raw_fd();
                     let written_stat = fstat(self.file.as_raw_fd())
                         .context("checking staged credential inode before publication")?;
+                    let written_meta = self
+                        .file
+                        .metadata()
+                        .context("reading written credential metadata")?;
                     let written_id = (written_stat.st_dev, written_stat.st_ino);
                     let staging_stat =
                         fstatat(Some(fd), staging.as_path(), AtFlags::AT_SYMLINK_NOFOLLOW)
@@ -1503,6 +1508,25 @@ impl<'a> SecretSink<'a> {
                             && (published_stat.st_dev, published_stat.st_ino) == written_id,
                         "published credential path no longer matches the written credential inode"
                     );
+                    let path_matches = std::fs::symlink_metadata(self.path).ok().is_some_and(|m| {
+                        m.file_type().is_file()
+                            && m.dev() == written_meta.dev()
+                            && m.ino() == written_meta.ino()
+                    });
+                    if !path_matches {
+                        let dir_id = directory
+                            .file
+                            .metadata()
+                            .ok()
+                            .map(|m| format!("device {}, inode {}", m.dev(), m.ino()))
+                            .unwrap_or_else(|| "identity unavailable".into());
+                        anyhow::bail!(
+                            "credential was published in the directory originally opened for {} ({dir_id}), but {} now resolves elsewhere; recover the credential from the moved directory rather than reopening {}",
+                            self.path.display(),
+                            self.path.display(),
+                            self.path.display()
+                        );
+                    }
                     let sync = (|| -> Result<()> {
                         let target = std::fs::OpenOptions::new().read(true).open("/dev/null")?;
                         let raw = RawSecretFd(nix::fcntl::openat(
@@ -2189,13 +2213,20 @@ fn should_pretty_print_raw_json(input: &str) -> bool {
 }
 
 /// Write a UTF-8 JSON slice while JSON-escaping DEL (`U+007F`), C1 controls (`U+0080..=U+009F`),
-/// and Unicode bidi override/isolate controls as `\uXXXX`. Valid RFC 8259 JSON never contains
-/// those characters outside string literals, so escaping them preserves exact JSON semantics while
-/// preventing raw terminal-control or bidi-spoofing output.
+/// and Unicode invisible/bidi format controls as `\uXXXX`, and normalizing raw `\r` whitespace to
+/// a space so a terminal carriage return can never overwrite prior output. Valid RFC 8259 JSON
+/// never contains those controls unescaped inside string literals (`\r` is only valid as whitespace
+/// between tokens), so this preserves exact JSON semantics.
 fn write_json_sanitized_str(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
     let mut last = 0;
     for (idx, ch) in s.char_indices() {
-        if is_unsafe_json_terminal_char(ch) {
+        if ch == '\r' {
+            if idx > last {
+                out.write_all(&s.as_bytes()[last..idx])?;
+            }
+            out.write_all(b" ")?;
+            last = idx + 1;
+        } else if is_unsafe_json_terminal_char(ch) {
             if idx > last {
                 out.write_all(&s.as_bytes()[last..idx])?;
             }

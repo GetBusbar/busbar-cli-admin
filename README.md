@@ -108,8 +108,9 @@ busbar-admin keys delete vk_0123456789abcdef    # revoke AND forget (tombstone)
 As of busbar 1.5.0, keys are **pure auth**: a minted key is a busbar-signed expiring
 token, and budgets/rate limits flow through the bound `--group` (a `groups:` bucket)
 rather than per-key `--budget-cents`/`--rpm`/`--tpm` flags. `keys create` prints the
-signed token (and any issued credential such as AWS SigV4) **once** — it is never
-retrievable again. Store it immediately.
+signed token (and any issued credential such as AWS SigV4) **once** — store it immediately
+(it can only be replayed within the gateway's process-local replay window if `--idempotency-key`
+was supplied and re-sent with identical request bytes).
 
 In busbar 1.6.0, plane access is least-privilege by default: omitting grant flags grants **no**
 plane items (absent or `[]` = none). Pass `--grant FIELD=ITEM` (repeatable, e.g.

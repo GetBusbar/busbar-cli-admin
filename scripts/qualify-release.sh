@@ -138,21 +138,25 @@ for tree in "$ROOT" "$CORE"; do
     anc=$parent
   done
 done
-for v in $(env | awk -F= '/^(CARGO_|RUSTC_|RUSTFLAGS)/ {print $1}'); do
+for v in $(env | awk -F= '$1 ~ /^(CARGO|CARGO_.*|RUSTC|RUSTC_.*|RUSTDOC|RUSTDOC_.*|RUSTFLAGS|RUSTDOCFLAGS|RUSTUP_TOOLCHAIN)$/ {print $1}'); do
   [ "$v" = CARGO_HOME ] || unset "$v"
 done
 orig_cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-isolated_cargo_home=$(mktemp -d)
-trap 'rm -rf "$isolated_cargo_home"' EXIT
+isolated_work=$(mktemp -d)
+trap 'rm -rf "$isolated_work"' EXIT
+isolated_cargo_home="$isolated_work/cargo-home"
+isolated_admin_target="$isolated_work/target-admin"
+isolated_core_target="$isolated_work/target-core"
 # Share only the read-only index/cache archives and git object db, never mutable unpacked
 # `registry/src` or `git/checkouts` trees, so Cargo always unpacks checksum-verified sources.
-mkdir -p "$isolated_cargo_home/registry" "$isolated_cargo_home/git"
+mkdir -p "$isolated_cargo_home/registry" "$isolated_cargo_home/git" "$isolated_admin_target" "$isolated_core_target"
 for sub in index cache; do
   [ -d "$orig_cargo_home/registry/$sub" ] && ln -s "$orig_cargo_home/registry/$sub" "$isolated_cargo_home/registry/$sub"
 done
 [ -d "$orig_cargo_home/git/db" ] && ln -s "$orig_cargo_home/git/db" "$isolated_cargo_home/git/db"
 [ -e "$orig_cargo_home/bin" ] && ln -s "$orig_cargo_home/bin" "$isolated_cargo_home/bin"
 export CARGO_HOME="$isolated_cargo_home"
+export CARGO_TARGET_DIR="$isolated_admin_target"
 
 # These tests read the refreshed JSON; compiling the hand-written client does not.
 BUSBAR_SPEC="$PWD/openapi.json" cargo test --locked spec_contract -- --nocapture
@@ -168,20 +172,20 @@ cargo clippy --locked --no-default-features --features fips --all-targets -- -D 
 cargo test --locked --no-default-features --features fips
 
 build_executable() {
-  local directory=$1 binary=$2
-  (cd "$directory" && cargo build --release --locked --bin "$binary" --message-format=json) |
+  local directory=$1 binary=$2 target_dir=$3
+  (cd "$directory" && CARGO_TARGET_DIR="$target_dir" cargo build --release --locked --bin "$binary" --message-format=json) |
     jq -ern --arg binary "$binary" '
-      reduce (inputs | select(.reason == "compiler-artifact" and .target.name == $binary)
+      reduce (inputs | select(.reason == "compiler-artifact" and .fresh == false and .target.name == $binary)
               | select(.target.kind | index("bin"))
               | .executable | select(type == "string" and length > 0)) as $path
         (null; if . == null then $path else error("multiple executables for " + $binary) end)
       // error("missing executable for " + $binary)'
 }
 
-admin=$(build_executable "$PWD" busbar-admin)
+admin=$(build_executable "$PWD" busbar-admin "$isolated_admin_target")
 if [ -f "$CORE/dist/default/Cargo.toml" ]; then
-  engine=$(build_executable "$CORE/dist/default" busbar)
+  engine=$(build_executable "$CORE/dist/default" busbar "$isolated_core_target")
 else
-  engine=$(build_executable "$CORE" busbar)
+  engine=$(build_executable "$CORE" busbar "$isolated_core_target")
 fi
 bash scripts/integration.sh "$engine" "$admin"

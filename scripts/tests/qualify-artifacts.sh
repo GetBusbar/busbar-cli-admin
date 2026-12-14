@@ -32,15 +32,24 @@ cat > "$WORK/bin/cargo" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s: %s\n' "$PWD" "$*" >> "$ARTIFACT_WORK/calls"
+# Inherited compiler/toolchain overrides must be stripped and CARGO_TARGET_DIR isolated outside checkouts.
+[ -z "${RUSTC:-}" ] || { echo "inherited RUSTC leaked into cargo: $RUSTC" >&2; exit 9; }
+[ -z "${RUSTUP_TOOLCHAIN:-}" ] || { echo "inherited RUSTUP_TOOLCHAIN leaked into cargo" >&2; exit 9; }
+[ -n "${CARGO_TARGET_DIR:-}" ] || { echo "missing isolated CARGO_TARGET_DIR" >&2; exit 9; }
+case "$CARGO_TARGET_DIR" in
+  "$ARTIFACT_WORK/client"*|"$ARTIFACT_WORK/core"*) echo "unisolated CARGO_TARGET_DIR: $CARGO_TARGET_DIR" >&2; exit 9 ;;
+esac
 [ "$1" = build ] || exit 0
 [ "$*" = "build --release --locked --bin $5 --message-format=json" ] || exit 3
-printf '{"reason":"compiler-artifact","target":{"name":"dependency","kind":["lib"]},"executable":null}\n'
+printf '{"reason":"compiler-artifact","fresh":false,"target":{"name":"dependency","kind":["lib"]},"executable":null}\n'
 scenario=valid
 [ "$5" != "$ARTIFACT_BINARY" ] || scenario=$ARTIFACT_CASE
 [ "$scenario" != missing ] || exit 0
-printf '{"reason":"compiler-artifact","target":{"name":"%s","kind":["bin"]},"executable":"%s/custom target/triple/release/%s"}\n' "$5" "$ARTIFACT_WORK" "$5"
+fresh=false
+[ "$scenario" != stale ] || fresh=true
+printf '{"reason":"compiler-artifact","fresh":%s,"target":{"name":"%s","kind":["bin"]},"executable":"%s/custom target/triple/release/%s"}\n' "$fresh" "$5" "$ARTIFACT_WORK" "$5"
 if [ "$scenario" = ambiguous ]; then
-  printf '{"reason":"compiler-artifact","target":{"name":"%s","kind":["bin"]},"executable":"/another/%s"}\n' "$5" "$5"
+  printf '{"reason":"compiler-artifact","fresh":false,"target":{"name":"%s","kind":["bin"]},"executable":"/another/%s"}\n' "$5" "$5"
 fi
 [ "$scenario" != failed ] || exit 41
 SH
@@ -214,10 +223,10 @@ for layout in root dist; do
   fi
   for binary in busbar-admin busbar; do
   export ARTIFACT_BINARY=$binary
-  for scenario in valid missing ambiguous failed; do
+  for scenario in valid missing stale ambiguous failed; do
     export ARTIFACT_CASE=$scenario
     : > "$WORK/calls"
-    if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
+    if (cd "$WORK/client" && RUSTC=/rogue/rustc RUSTUP_TOOLCHAIN=rogue bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
       [ "$scenario" = valid ] || { echo "$scenario accepted" >&2; exit 1; }
       grep -qx integration "$WORK/calls"
       grep -Fq -- 'clippy --locked --no-default-features --features fips --all-targets -- -D warnings' "$WORK/calls"

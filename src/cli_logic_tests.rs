@@ -620,7 +620,7 @@ fn old_grants_summary(pools: &Option<Vec<String>>) -> String {
     match pools {
         None => "(none)".into(),
         Some(p) if p.is_empty() => "(none)".into(),
-        Some(p) => old_truncate(&p.join(","), 12),
+        Some(p) => p.join(","),
     }
 }
 
@@ -2178,9 +2178,37 @@ fn explicit_grant_keys_create_skips_kinds_without_idempotency_key() {
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                         .unwrap();
+                    let mut req_bytes = Vec::new();
                     let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req_bytes.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&req_bytes[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if req_bytes.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req_bytes).into_owned();
                     let body = r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_x","expires_at":7,"allowed_pools":["p1"]}"#;
                     let reply = if req.starts_with("POST /api/v1/admin/keys") {
                         format!(
@@ -2245,8 +2273,8 @@ fn write_rotated_warns_when_rotated_key_is_not_active_or_enabled() {
     write_rotated(&revoked, false, None, &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(
-        text.contains("warning: key remains revoked (enabled: false)"),
-        "expected unusable-key warning for revoked key, got:\n{text}"
+        text.contains("warning: key is permanently revoked (enabled: false)"),
+        "expected permanent-revocation warning for revoked key, got:\n{text}"
     );
 
     let disabled: RotatedKeyView = serde_json::from_str(
@@ -2300,4 +2328,28 @@ fn key_view_and_hook_view_preserve_expires_at_aud_and_attachments() {
     let reencoded: serde_json::Value = serde_json::to_value(&hook).unwrap();
     assert_eq!(reencoded["attachments"][0]["target"], "pools.default");
     assert_eq!(reencoded["attachments"][0]["position"], 2);
+
+    // Long plane grant + passthrough must not be truncated so caller:* stays visible.
+    let combo: KeyView = serde_json::from_str(
+        r#"{"id":"vk_c","name":"combo","state":"active","enabled":true,"created_at":0,"allowed_models":["very-long-model-name"],"allow_caller_credential":["*"]}"#,
+    )
+    .unwrap();
+    let summary = key_grants_summary(&combo).to_string();
+    assert!(
+        summary.contains("caller:*"),
+        "long plane grant must not hide passthrough caller:* grant: {summary}"
+    );
+
+    // Plugin inventory renderer must surface ABI validation failures (`valid: false`, `error`).
+    let bad_plugin: client::PluginView = serde_json::from_str(
+        r#"{"name":"bad-plug","type":"provider","loader":"dylib","active":false,"valid":false,"error":"abi mismatch","file":"bad.so"}"#,
+    )
+    .unwrap();
+    let mut pout = Vec::new();
+    write_plugin_rows(&[bad_plugin], &mut pout).unwrap();
+    let ptext = String::from_utf8(pout).unwrap();
+    assert!(
+        ptext.contains("false") && ptext.contains("abi mismatch"),
+        "plugin rows must surface valid=false and error: {ptext}"
+    );
 }

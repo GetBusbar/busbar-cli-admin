@@ -77,6 +77,7 @@ case "$1" in
       *) exit 1 ;;
     esac ;;
   tag) echo v0.2.3 ;;
+  ls-remote) exit 0 ;;
   *) exit 2 ;;
 esac
 SH

@@ -1780,10 +1780,8 @@ impl Drop for SecretSink<'_> {
     }
 }
 
-#[cfg(unix)]
 const INHERITED_SINK_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-#[cfg(unix)]
 const STDERR_DIAGNOSTIC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Attempt to open an independent `O_NONBLOCK` open file description for a pipe or FIFO `file` via
@@ -2220,19 +2218,68 @@ impl BoundedStdout {
         }
         #[cfg(windows)]
         if self.non_disk {
-            let mut buf = Zeroizing::new(Vec::new());
-            let result = f(&mut *buf)?;
-            let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
-            std::thread::spawn(move || {
-                let mut lock = std::io::stdout().lock();
-                let res = lock.write_all(&buf).and_then(|()| lock.flush());
-                let _ = tx.send(res);
-            });
-            match rx.recv_timeout(INHERITED_SINK_WRITE_TIMEOUT) {
-                Ok(Ok(())) => return Ok(result),
-                Ok(Err(e)) => return Err(e.into()),
-                Err(_) => anyhow::bail!("timed out writing stdout"),
+            struct WindowsBoundedStdout {
+                deadline: std::time::Instant,
             }
+            impl Write for WindowsBoundedStdout {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    if buf.is_empty() {
+                        return Ok(0);
+                    }
+                    let Some(rem) = self
+                        .deadline
+                        .checked_duration_since(std::time::Instant::now())
+                    else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out writing stdout",
+                        ));
+                    };
+                    let owned = Zeroizing::new(buf.to_vec());
+                    let len = owned.len();
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+                    std::thread::spawn(move || {
+                        let mut lock = std::io::stdout().lock();
+                        let res = lock.write_all(&owned);
+                        let _ = tx.send(res);
+                    });
+                    match rx.recv_timeout(rem) {
+                        Ok(Ok(())) => Ok(len),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out writing stdout",
+                        )),
+                    }
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    let Some(rem) = self
+                        .deadline
+                        .checked_duration_since(std::time::Instant::now())
+                    else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out flushing stdout",
+                        ));
+                    };
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+                    std::thread::spawn(move || {
+                        let mut lock = std::io::stdout().lock();
+                        let _ = tx.send(lock.flush());
+                    });
+                    match rx.recv_timeout(rem) {
+                        Ok(res) => res,
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out flushing stdout",
+                        )),
+                    }
+                }
+            }
+            let mut bounded = WindowsBoundedStdout {
+                deadline: std::time::Instant::now() + INHERITED_SINK_WRITE_TIMEOUT,
+            };
+            return f(&mut bounded);
         }
         let mut lock = std::io::stdout().lock();
         f(&mut lock)
@@ -2255,10 +2302,17 @@ fn write_stderr_bytes_bounded(data: Zeroizing<Vec<u8>>) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        std::io::stderr()
-            .lock()
-            .write_all(&data)
-            .context("writing stderr diagnostic")
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+        std::thread::spawn(move || {
+            let mut lock = std::io::stderr().lock();
+            let res = lock.write_all(&data).and_then(|()| lock.flush());
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(STDERR_DIAGNOSTIC_TIMEOUT) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e).context("writing stderr diagnostic"),
+            Err(_) => anyhow::bail!("timed out writing stderr diagnostic"),
+        }
     }
 }
 

@@ -245,13 +245,22 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
 fi
 
 latest=
-read -r latest < <(git -C "$ROOT" tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$') || true
+read -r latest < <(
+  {
+    git -C "$ROOT" tag -l 'v*'
+    git -C "$ROOT" ls-remote --tags --refs origin 'refs/tags/v*' | awk '{ sub(/^refs\/tags\//, "", $2); print $2 }'
+  } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -Vu | tail -n 1
+) || true
 [[ "$latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || {
   echo "cannot derive a patch release from tag $latest" >&2; exit 1;
 }
 next="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1))"
 if git -C "$ROOT" rev-parse -q --verify "refs/tags/$next" >/dev/null; then
   echo "derived next release tag $next already exists locally" >&2
+  exit 1
+fi
+if [ -n "$(git -C "$ROOT" ls-remote --tags origin "refs/tags/$next")" ]; then
+  echo "derived next release tag $next already exists on origin" >&2
   exit 1
 fi
 nver=${next#v}

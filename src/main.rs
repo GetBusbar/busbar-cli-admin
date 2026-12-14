@@ -841,22 +841,22 @@ fn cmd_keys_list(c: &Client, json: bool) -> Result<()> {
         return Ok(());
     }
     human_println!(
-        "{:<22} {:<20} {:<16} {:<10} {:<12} ENABLED",
+        "{:<22} {:<20} {:<16} {:<10} {:<8} GRANTS",
         "ID",
         "NAME",
         "GROUP",
         "STATE",
-        "GRANTS"
+        "ENABLED"
     );
     for k in &page.items {
         human_println!(
-            "{:<22} {:<20} {:<16} {:<10} {:<12} {}",
+            "{:<22} {:<20} {:<16} {:<10} {:<8} {}",
             k.id,
             truncate(&k.name, 20),
             truncate(k.group.as_deref().unwrap_or("-"), 16),
             if k.state.is_empty() { "-" } else { &k.state },
-            key_grants_summary(k),
             k.enabled,
+            key_grants_summary(k),
         );
     }
     if page.next_cursor.is_some() {
@@ -889,7 +889,8 @@ fn parse_labels<'a>(
 
 /// The GRANTS cell in `keys list`: `(none)` when plane grants, passthrough
 /// `allow_caller_credential`, and `admin` grants are all empty/absent, `*` for wildcard-only,
-/// or the semicolon-joined grants cut to 12 characters.
+/// or the full semicolon-joined grants (never truncated so elevated admin or passthrough grants
+/// cannot be hidden behind long plane lists).
 struct GrantsSummary<'a>(
     &'a PlaneGrants,
     Option<&'a [String]>,
@@ -898,7 +899,6 @@ struct GrantsSummary<'a>(
 
 impl std::fmt::Display for GrantsSummary<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const MAX: usize = 12;
         let mut parts: Vec<String> = Vec::new();
         if let Some(admin) = self.2 {
             parts.push(format!("admin:{}", admin.scope));
@@ -919,11 +919,7 @@ impl std::fmt::Display for GrantsSummary<'_> {
             && non_empty[0].0 == "allowed_pools"
         {
             let summary = non_empty[0].1.join(",");
-            return if summary.chars().nth(MAX).is_none() {
-                f.pad(Cell::whole(summary.chars()).as_str())
-            } else {
-                f.pad(Cell::cut(summary.chars(), MAX).as_str())
-            };
+            return f.pad(&summary);
         }
         for (field, items) in non_empty {
             let short = field.strip_prefix("allowed_").unwrap_or(field);
@@ -936,11 +932,7 @@ impl std::fmt::Display for GrantsSummary<'_> {
             return f.pad("(none)");
         }
         let summary = parts.join(";");
-        if summary.chars().nth(MAX).is_none() {
-            f.pad(Cell::whole(summary.chars()).as_str())
-        } else {
-            f.pad(Cell::cut(summary.chars(), MAX).as_str())
-        }
+        f.pad(&summary)
     }
 }
 
@@ -2122,6 +2114,30 @@ impl Write for DeadlineWriter<'_> {
 struct BoundedStdout {
     #[cfg(unix)]
     non_regular: Option<std::fs::File>,
+    #[cfg(windows)]
+    non_disk: bool,
+}
+
+#[cfg(windows)]
+fn windows_stdout_file_type(handle: *mut std::ffi::c_void) -> (u32, bool) {
+    const FILE_TYPE_CHAR: u32 = 0x0002;
+    #[allow(unsafe_code)]
+    extern "system" {
+        fn GetFileType(h_file: *mut std::ffi::c_void) -> u32;
+        fn GetConsoleMode(h_console_handle: *mut std::ffi::c_void, lp_mode: *mut u32) -> i32;
+    }
+    #[allow(unsafe_code)]
+    let ftype = unsafe { GetFileType(handle) };
+    let is_console = if ftype == FILE_TYPE_CHAR {
+        let mut mode: u32 = 0;
+        #[allow(unsafe_code)]
+        unsafe {
+            GetConsoleMode(handle, &mut mode) != 0
+        }
+    } else {
+        false
+    };
+    (ftype, is_console)
 }
 
 impl BoundedStdout {
@@ -2134,18 +2150,25 @@ impl BoundedStdout {
         }
         #[cfg(windows)]
         {
+            const FILE_TYPE_UNKNOWN: u32 = 0x0000;
+            const FILE_TYPE_DISK: u32 = 0x0001;
+            const FILE_TYPE_CHAR: u32 = 0x0002;
+            use std::os::windows::io::AsRawHandle as _;
+            let handle = std::io::stdout().as_raw_handle();
+            let attached = !handle.is_null() && handle != (-1isize as *mut std::ffi::c_void);
             if stdout_holds_secret {
-                use std::os::windows::io::AsRawHandle as _;
-                let handle = std::io::stdout().as_raw_handle();
-                // Detached Windows processes have a null or INVALID_HANDLE_VALUE (-1) stdout
-                // handle, which causes Rust's Stdout to silently discard writes and destroy a
-                // once-shown credential.
                 anyhow::ensure!(
-                    !handle.is_null() && handle != (-1isize as *mut std::ffi::c_void),
+                    attached,
                     "stdout has no attached handle: refusing to discard once-shown credential (pass --output-secret-to <PATH>)"
                 );
+                let (ftype, is_console) = windows_stdout_file_type(handle);
+                anyhow::ensure!(
+                    ftype != FILE_TYPE_UNKNOWN && (ftype != FILE_TYPE_CHAR || is_console),
+                    "stdout is a non-console character device (e.g. NUL): refusing to discard once-shown credential (pass --output-secret-to <PATH>)"
+                );
             }
-            Ok(Self {})
+            let non_disk = attached && windows_stdout_file_type(handle).0 != FILE_TYPE_DISK;
+            Ok(Self { non_disk })
         }
         #[cfg(all(not(unix), not(windows)))]
         {
@@ -2194,6 +2217,22 @@ impl BoundedStdout {
                 "stdout",
             );
             return f(&mut bounded);
+        }
+        #[cfg(windows)]
+        if self.non_disk {
+            let mut buf = Zeroizing::new(Vec::new());
+            let result = f(&mut *buf)?;
+            let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+            std::thread::spawn(move || {
+                let mut lock = std::io::stdout().lock();
+                let res = lock.write_all(&buf).and_then(|()| lock.flush());
+                let _ = tx.send(res);
+            });
+            match rx.recv_timeout(INHERITED_SINK_WRITE_TIMEOUT) {
+                Ok(Ok(())) => return Ok(result),
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => anyhow::bail!("timed out writing stdout"),
+            }
         }
         let mut lock = std::io::stdout().lock();
         f(&mut lock)
@@ -2540,7 +2579,15 @@ fn write_rotated(
         out,
         format_args!("rotated key {} ({})", rotated.id, rotated.name),
     )?;
-    if !rotated.state.is_empty() && (rotated.state != "active" || !rotated.enabled) {
+    if rotated.state == "revoked" {
+        write_terminal_line(
+            out,
+            format_args!(
+                "warning: key is permanently revoked (enabled: {}) — the new credential cannot be used",
+                rotated.enabled
+            ),
+        )?;
+    } else if !rotated.state.is_empty() && (rotated.state != "active" || !rotated.enabled) {
         write_terminal_line(
             out,
             format_args!(
@@ -2643,25 +2690,35 @@ fn write_plugin_rows(items: &[PluginView], out: &mut dyn Write) -> Result<()> {
     write_terminal_line(
         out,
         format_args!(
-            "{:<20} {:<7} {:<12} {:<8} {:<10} {:<10} FILE",
-            "NAME", "TYPE", "LOADER", "ACTIVE", "VERSION", "TRUST"
+            "{:<20} {:<7} {:<12} {:<8} {:<7} {:<10} {:<10} FILE",
+            "NAME", "TYPE", "LOADER", "ACTIVE", "VALID", "VERSION", "TRUST"
         ),
     )?;
     for p in items {
+        let valid_cell = match p.valid {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "-",
+        };
+        let file_cell = match p.error.as_deref().filter(|e| !e.is_empty()) {
+            Some(err) => format!("{} (error: {err})", p.file.as_deref().unwrap_or("-")),
+            None => p.file.as_deref().unwrap_or("-").to_string(),
+        };
         write_terminal_line(
             out,
             format_args!(
-                "{:<20} {:<7} {:<12} {:<8} {:<10} {:<10} {}",
+                "{:<20} {:<7} {:<12} {:<8} {:<7} {:<10} {:<10} {}",
                 truncate(&p.name, 20),
                 p.plugin_type,
                 p.loader,
                 opt(p.active),
+                valid_cell,
                 p.version.as_deref().unwrap_or("-"),
                 p.trust
                     .as_ref()
                     .map(client::PluginTrust::verdict)
                     .unwrap_or("-"),
-                p.file.as_deref().unwrap_or("-"),
+                file_cell,
             ),
         )?;
     }

@@ -331,9 +331,16 @@ impl Client {
         }
         if let Some(ca) = tls.ca_cert {
             let pem = read_local(ca, MAX_PEM_BYTES, "--ca-cert")?;
-            let cert = reqwest::Certificate::from_pem(&pem)
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
                 .with_context(|| format!("parsing --ca-cert {} as PEM", ca.display()))?;
-            builder = builder.add_root_certificate(cert);
+            anyhow::ensure!(
+                !certs.is_empty(),
+                "--ca-cert {} contains no PEM certificates",
+                ca.display()
+            );
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
         }
         match (tls.client_cert, tls.client_key) {
             (Some(cert), Some(key)) => {

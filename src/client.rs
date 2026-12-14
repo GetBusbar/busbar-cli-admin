@@ -1425,6 +1425,12 @@ pub struct KeyView {
     pub enabled: bool,
     #[serde(default)]
     pub created_at: u64,
+    /// Unix seconds the key expires (`None` = never).
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    /// Optional protected-resource audience bound to every token of this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
     /// Quoted optimistic-concurrency ETag for `keys delete --if-match` (Busbar 1.6.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
@@ -1508,6 +1514,9 @@ pub struct CreatedKeyView {
     /// Unix-seconds expiry of the signed token.
     #[serde(default)]
     pub expires_at: u64,
+    /// Optional protected-resource audience bound to every token of this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
     /// Whether this mint auto-provisioned its bound group leaf.
     #[serde(default)]
     pub group_provisioned: bool,
@@ -1548,6 +1557,9 @@ pub struct RotatedKeyView {
     pub token: Option<Secret>,
     #[serde(default)]
     pub expires_at: Option<u64>,
+    /// Optional protected-resource audience bound to every token of this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
     #[serde(default)]
     pub secret: Option<Secret>,
     /// Admin credential grant (`{scope, verbs, verbs_all}`); `None` on data-plane keys.
@@ -1787,6 +1799,18 @@ pub struct HookView {
     /// The `groups:` caller scope as configured; empty means every caller.
     #[serde(default)]
     pub groups: Vec<String>,
+    /// Effective attach points (`target`, optional plane `instance`, zero-based `position`).
+    #[serde(default)]
+    pub attachments: Vec<HookAttachmentView>,
+}
+
+/// One place a hook is attached (`contract::HookAttachment`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HookAttachmentView {
+    pub target: String,
+    #[serde(default)]
+    pub instance: Option<String>,
+    pub position: u32,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -2273,3 +2273,31 @@ fn write_rotated_warns_when_rotated_key_is_not_active_or_enabled() {
         "active enabled key must not emit unusable warning:\n{text}"
     );
 }
+
+#[test]
+fn key_view_and_hook_view_preserve_expires_at_aud_and_attachments() {
+    let raw = r#"{"id":"vk_exp","name":"exp","state":"active","enabled":true,"created_at":0,"expires_at":1800000000,"aud":"https://api.example"}"#;
+    let view: KeyView = serde_json::from_str(raw).unwrap();
+    assert_eq!(view.expires_at, Some(1_800_000_000));
+    assert_eq!(view.aud.as_deref(), Some("https://api.example"));
+    let mut rendered = Vec::new();
+    write_key_view(&view, false, &mut rendered).unwrap();
+    let text = String::from_utf8(rendered).unwrap();
+    assert!(
+        text.contains("expires_at: 1800000000 (unix seconds)"),
+        "expected expires_at in keys get output, got:\n{text}"
+    );
+    assert!(
+        text.contains("aud:        https://api.example"),
+        "expected aud in keys get output, got:\n{text}"
+    );
+
+    let hook_raw = r#"{"name":"h1","kind":"gate","transport":{"kind":"plugin","target":"p"},"attachments":[{"target":"pools.default","instance":null,"position":2}]}"#;
+    let hook: client::HookView = serde_json::from_str(hook_raw).unwrap();
+    assert_eq!(hook.attachments.len(), 1);
+    assert_eq!(hook.attachments[0].target, "pools.default");
+    assert_eq!(hook.attachments[0].position, 2);
+    let reencoded: serde_json::Value = serde_json::to_value(&hook).unwrap();
+    assert_eq!(reencoded["attachments"][0]["target"], "pools.default");
+    assert_eq!(reencoded["attachments"][0]["position"], 2);
+}

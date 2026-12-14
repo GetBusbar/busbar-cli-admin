@@ -2132,7 +2132,22 @@ impl BoundedStdout {
             let stdout = std::io::stdout();
             Self::prepare_fd(stdout.as_fd(), stdout_holds_secret)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if stdout_holds_secret {
+                use std::os::windows::io::AsRawHandle as _;
+                let handle = std::io::stdout().as_raw_handle();
+                // Detached Windows processes have a null or INVALID_HANDLE_VALUE (-1) stdout
+                // handle, which causes Rust's Stdout to silently discard writes and destroy a
+                // once-shown credential.
+                anyhow::ensure!(
+                    !handle.is_null() && handle != (-1isize as *mut std::ffi::c_void),
+                    "stdout has no attached handle: refusing to discard once-shown credential (pass --output-secret-to <PATH>)"
+                );
+            }
+            Ok(Self {})
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = stdout_holds_secret;
             Ok(Self {})
@@ -2394,6 +2409,12 @@ fn write_key_view(k: &KeyView, json: bool, out: &mut dyn Write) -> Result<()> {
         ),
     )?;
     write_terminal_line(out, format_args!("  enabled:    {}", k.enabled))?;
+    if let Some(exp) = k.expires_at {
+        write_terminal_line(out, format_args!("  expires_at: {exp} (unix seconds)"))?;
+    }
+    if let Some(aud) = k.aud.as_deref().filter(|s| !s.is_empty()) {
+        write_terminal_line(out, format_args!("  aud:        {aud}"))?;
+    }
     write_terminal_line(
         out,
         format_args!("  group:      {}", k.group.as_deref().unwrap_or("(none)")),

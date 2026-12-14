@@ -1658,24 +1658,29 @@ const INHERITED_SINK_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::f
 #[cfg(unix)]
 const STDERR_DIAGNOSTIC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Attempt to open an independent `O_NONBLOCK` open file description for `file` via
+/// Attempt to open an independent `O_NONBLOCK` open file description for a pipe or FIFO `file` via
 /// `/proc/self/fd/<fd>` on Linux.
 ///
-/// Unlike `fcntl(F_SETFL, O_NONBLOCK)` on a duplicated descriptor, opening `/proc/self/fd/<fd>`
-/// allocates a fresh kernel open file description whose `O_NONBLOCK` flag is private to this
-/// handle and never leaks `EAGAIN` or flag-restoration races to sibling processes sharing the
-/// inherited descriptor. Returns `None` on non-Linux Unix or when the descriptor cannot be
-/// reopened independently (for example sockets or restricted `/proc`).
+/// Only pipes and FIFOs (`is_fifo()`) are reopened: reopening character devices such as a `/dev/ptmx`
+/// PTY master allocates a fresh PTY on the same inode instead of targeting the caller's sink.
+/// Unlike `fcntl(F_SETFL, O_NONBLOCK)` on a duplicated descriptor, reopening a pipe/FIFO via
+/// `/proc/self/fd/<fd>` allocates a fresh kernel open file description whose `O_NONBLOCK` flag is
+/// private to this handle and never leaks `EAGAIN` or flag-restoration races to sibling processes
+/// sharing the inherited descriptor. Returns `None` on non-Linux Unix, non-FIFO descriptors, or
+/// when `/proc` cannot be reopened independently.
 #[cfg(unix)]
 fn open_private_nonblocking_handle(file: &std::fs::File) -> Option<std::fs::File> {
     #[cfg(target_os = "linux")]
     {
         use nix::fcntl::{fcntl, FcntlArg, OFlag};
         use std::os::fd::AsRawFd as _;
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 
         let raw_fd = file.as_raw_fd();
         let orig_meta = file.metadata().ok()?;
+        if !orig_meta.file_type().is_fifo() {
+            return None;
+        }
         let orig_flags = OFlag::from_bits_retain(fcntl(raw_fd, FcntlArg::F_GETFL).ok()?);
         let flags = (orig_flags & OFlag::O_APPEND) | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
         let reopened = std::fs::OpenOptions::new()
@@ -1684,7 +1689,10 @@ fn open_private_nonblocking_handle(file: &std::fs::File) -> Option<std::fs::File
             .open(format!("/proc/self/fd/{raw_fd}"))
             .ok()?;
         let new_meta = reopened.metadata().ok()?;
-        if new_meta.dev() != orig_meta.dev() || new_meta.ino() != orig_meta.ino() {
+        if !new_meta.file_type().is_fifo()
+            || new_meta.dev() != orig_meta.dev()
+            || new_meta.ino() != orig_meta.ino()
+        {
             return None;
         }
         Some(reopened)
@@ -1788,9 +1796,18 @@ fn write_once_interruptible(
                         break Err(timeout_err());
                     }
                     match nix::unistd::write(fd, data) {
-                        Ok(n) => break Ok(n),
+                        Ok(n) => {
+                            if cancelled.load(Ordering::SeqCst)
+                                || std::time::Instant::now() >= deadline
+                            {
+                                break Err(timeout_err());
+                            }
+                            break Ok(n);
+                        }
                         Err(nix::errno::Errno::EINTR) => {
-                            if cancelled.load(Ordering::SeqCst) {
+                            if cancelled.load(Ordering::SeqCst)
+                                || std::time::Instant::now() >= deadline
+                            {
                                 break Err(timeout_err());
                             }
                         }

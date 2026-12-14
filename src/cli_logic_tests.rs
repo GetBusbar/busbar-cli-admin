@@ -1734,13 +1734,12 @@ fn grantless_keys_create_fails_closed_on_pre_1_6_gateway_without_kinds() {
 
 #[cfg(unix)]
 #[test]
-fn inherited_non_regular_sink_times_out_when_pipe_buffer_is_full() {
+fn inherited_non_regular_sink_times_out_without_emitting_bytes_after_deadline() {
     use nix::fcntl::OFlag;
+    use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let fifo = tmp("stalled-sink.fifo");
     nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
-    // Open O_RDWR | O_NONBLOCK to fill the pipe buffer without blocking, then verify
-    // write_inherited_with_deadline times out cleanly once the buffer is full.
     let mut filler = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1748,16 +1747,30 @@ fn inherited_non_regular_sink_times_out_when_pipe_buffer_is_full() {
         .open(&fifo)
         .unwrap();
     let block = [b'a'; 4096];
-    while filler.write(&block).is_ok_and(|n| n > 0) {}
-    while filler.write(b"b").is_ok_and(|n| n > 0) {}
-    let blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let mut filled = 0usize;
+    while let Ok(n) = filler.write(&block) {
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    while let Ok(n) = filler.write(b"b") {
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    let mut blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
     let start = std::time::Instant::now();
-    let err = write_inherited_with_deadline(
-        &blocking_writer,
-        Zeroizing::new(b"{\"token\":\"canary\"}\n".to_vec()),
-        std::time::Duration::from_millis(80),
-    )
-    .expect_err("full pipe with stalled reader must time out instead of blocking forever");
+    let mut bounded = DeadlineWriter::new(
+        &mut blocking_writer,
+        start + std::time::Duration::from_millis(80),
+        "credential to inherited descriptor",
+    );
+    let err = bounded
+        .write_all(b"{\"token\":\"canary\"}\n")
+        .expect_err("full pipe with stalled reader must time out instead of blocking forever");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err:#}");
     assert!(
         err.to_string().contains("timed out writing credential"),
         "unexpected error: {err:#}"
@@ -1766,13 +1779,31 @@ fn inherited_non_regular_sink_times_out_when_pipe_buffer_is_full() {
         start.elapsed() < std::time::Duration::from_secs(2),
         "timeout must return promptly"
     );
+    // Drain the pipe after timeout: no background writer exists, so zero canary bytes may arrive.
+    let mut drained = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = filler.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        drained.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(
+        drained.len(),
+        filled,
+        "no bytes may be emitted after timeout"
+    );
+    assert!(
+        !drained.windows(6).any(|w| w == b"canary"),
+        "credential bytes must never arrive after timeout"
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn bounded_writer_enforces_deadline_even_when_kernel_write_blocks() {
-    use nix::fcntl::OFlag;
-    use std::io::Read as _;
+fn nonblock_guard_prevents_blocking_write_and_restores_flags() {
+    use nix::fcntl::{fcntl, FcntlArg, OFlag};
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let fifo = tmp("raced-write.fifo");
     nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
@@ -1786,26 +1817,23 @@ fn bounded_writer_enforces_deadline_even_when_kernel_write_blocks() {
     while filler.write(&block).is_ok_and(|n| n > 0) {}
     while filler.write(b"b").is_ok_and(|n| n > 0) {}
     let mut blocking_writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-    let start = std::time::Instant::now();
-    let deadline = start + std::time::Duration::from_millis(80);
-    // Enter a blocking kernel write(2) directly on the full pipe to model a concurrent writer
-    // consuming pipe capacity between poll(POLLOUT) and write(2).
-    let err = run_with_deadline(deadline, "credential to inherited descriptor", move || {
-        blocking_writer.write_all(b"x")?;
-        Ok(())
-    })
-    .expect_err("blocking write(2) must still respect the hard wall-clock deadline");
+    let fd = blocking_writer.as_raw_fd();
+    let before = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap());
+    assert!(!before.contains(OFlag::O_NONBLOCK));
+    // Even if another writer fills the pipe between poll(POLLOUT) and write(2), NonBlockGuard
+    // makes write(2) return WouldBlock immediately rather than blocking past the deadline.
+    let err = {
+        let _guard = NonBlockGuard::enter(fd).unwrap();
+        let during = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap());
+        assert!(during.contains(OFlag::O_NONBLOCK));
+        blocking_writer.write(b"x").unwrap_err()
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    let after = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap());
     assert!(
-        err.to_string().contains("timed out writing credential"),
-        "unexpected error: {err:#}"
+        !after.contains(OFlag::O_NONBLOCK),
+        "NonBlockGuard must restore the descriptor's original blocking flag"
     );
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(2),
-        "hard deadline must return promptly"
-    );
-    // Drain the FIFO so the helper thread unblocks and exits before the test returns.
-    let mut sink = [0u8; 4096];
-    while filler.read(&mut sink).is_ok_and(|n| n > 0) {}
 }
 
 #[cfg(unix)]
@@ -1828,13 +1856,13 @@ fn stderr_diagnostic_write_times_out_on_stalled_pipe() {
     let start = std::time::Instant::now();
     let err = write_bytes_to_fd_bounded(
         &stalled_stderr,
-        Zeroizing::new(b"error: credential sink timed out\n".to_vec()),
+        b"error: credential sink timed out\n",
         std::time::Duration::from_millis(80),
         "stderr",
     )
     .expect_err("diagnostic write to a stalled /dev/fd/2 pipe must time out");
     assert!(
-        err.to_string().contains("timed out writing stderr"),
+        format!("{err:#}").contains("timed out writing stderr"),
         "unexpected error: {err:#}"
     );
     assert!(

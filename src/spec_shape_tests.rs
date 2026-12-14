@@ -63,12 +63,16 @@ fn create_key_req_omits_none_fields_and_never_sends_legacy_budget() {
     };
     let v: serde_json::Value = serde_json::to_value(&req).unwrap();
     let obj = v.as_object().unwrap();
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort();
     assert_eq!(
-        obj.keys().collect::<Vec<_>>(),
-        vec!["name"],
-        "an all-defaults CreateKeyReq must serialize to exactly {{name}} — any extra key is \
+        keys,
+        vec!["issue", "name"],
+        "an all-defaults CreateKeyReq must serialize to exactly {{name, issue: []}} — `issue` \
+         guarantees pre-1.6.0 gateways fail closed via deny_unknown_fields, and any other key is \
          either a leaked None or a reintroduced legacy field the server will 400 on"
     );
+    assert_eq!(obj["issue"], serde_json::json!([]));
     for banned in [
         "budget",
         "budget_period",

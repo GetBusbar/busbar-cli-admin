@@ -263,6 +263,14 @@ bump_manifest_version "$nver"
 for v in $(env | awk -F= '$1 ~ /^(CARGO|CARGO_.*|RUSTC|RUSTC_.*|RUSTDOC|RUSTDOC_.*|RUSTFLAGS|RUSTDOCFLAGS|RUSTUP_TOOLCHAIN)$/ {print $1}'); do
   [ "$v" = CARGO_HOME ] || unset "$v"
 done
+[ -f "$ROOT/rust-toolchain.toml" ] || {
+  echo "missing pinned rust-toolchain.toml in $ROOT" >&2; exit 1;
+}
+pinned_toolchain=$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"[^"]+"/ { print $2; exit }' "$ROOT/rust-toolchain.toml")
+[ -n "$pinned_toolchain" ] || {
+  echo "cannot parse pinned toolchain channel from $ROOT/rust-toolchain.toml" >&2; exit 1;
+}
+export RUSTUP_TOOLCHAIN="$pinned_toolchain"
 orig_cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 isolated_cargo_home="$fresh_dir/cargo-home"
 mkdir -p "$isolated_cargo_home/registry" "$isolated_cargo_home/git"

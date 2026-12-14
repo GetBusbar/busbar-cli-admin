@@ -11,6 +11,9 @@ export STAGED_WORK="$WORK" REAL_GIT
 REAL_GIT=$(command -v git)
 mkdir -p "$WORK/bin" "$WORK/client/scripts" "$WORK/client/release" "$WORK/core"
 cp "$ROOT/scripts/release-upstream.sh" "$WORK/client/scripts/"
+cp "$ROOT/rust-toolchain.toml" "$WORK/client/rust-toolchain.toml"
+export EXPECTED_TOOLCHAIN
+EXPECTED_TOOLCHAIN=$(awk -F'"' '/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"[^"]+"/ { print $2; exit }' "$ROOT/rust-toolchain.toml")
 
 ssh-keygen -q -t ed25519 -N "" -f "$WORK/k1"
 printf 'busbar-release namespaces="git" %s\n' "$(cat "$WORK/k1.pub")" > "$WORK/client/release/allowed_signers"
@@ -39,7 +42,7 @@ SH
 cat > "$WORK/bin/cargo" <<'SH'
 #!/usr/bin/env bash
 [ -z "${RUSTC:-}" ] || { echo "inherited RUSTC leaked into release-upstream cargo: $RUSTC" >&2; exit 19; }
-[ -z "${RUSTUP_TOOLCHAIN:-}" ] || { echo "inherited RUSTUP_TOOLCHAIN leaked into release-upstream cargo" >&2; exit 19; }
+[ "${RUSTUP_TOOLCHAIN:-}" = "$EXPECTED_TOOLCHAIN" ] || { echo "RUSTUP_TOOLCHAIN mismatch in release-upstream cargo: got '${RUSTUP_TOOLCHAIN:-}', want '$EXPECTED_TOOLCHAIN'" >&2; exit 19; }
 if [ "${STAGED_FAIL_CARGO:-0}" = 1 ]; then
   echo "simulated cargo failure" >&2
   exit 18

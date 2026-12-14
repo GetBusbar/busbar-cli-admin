@@ -620,7 +620,7 @@ fn old_grants_summary(pools: &Option<Vec<String>>) -> String {
     match pools {
         None => "(none)".into(),
         Some(p) if p.is_empty() => "(none)".into(),
-        Some(p) => old_truncate(&p.join(","), 12),
+        Some(p) => p.join(","),
     }
 }
 
@@ -2342,7 +2342,7 @@ fn key_view_and_hook_view_preserve_expires_at_aud_and_attachments() {
 
     // Plugin inventory renderer must surface ABI validation failures (`valid: false`, `error`).
     let bad_plugin: client::PluginView = serde_json::from_str(
-        r#"{"name":"bad-plug","plugin_type":"provider","loader":"dylib","active":false,"valid":false,"error":"abi mismatch","file":"bad.so"}"#,
+        r#"{"name":"bad-plug","type":"provider","loader":"dylib","active":false,"valid":false,"error":"abi mismatch","file":"bad.so"}"#,
     )
     .unwrap();
     let mut pout = Vec::new();

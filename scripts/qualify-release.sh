@@ -105,6 +105,12 @@ paired="$CORE/crates/busbar-core-admin/src/v1/json/openapi.json"
 # These tests read the refreshed JSON; compiling the hand-written client does not.
 BUSBAR_SPEC="$PWD/openapi.json" cargo test --locked spec_contract -- --nocapture
 BUSBAR_SPEC="$paired" cargo test --locked spec_contract -- --nocapture
+# Refuse any divergence between the committed/downloaded openapi.json and the cryptographically
+# authenticated paired core spec so a tampered or weakened release asset can never be committed.
+cmp -s "$ROOT/openapi.json" "$paired" || {
+  echo "openapi.json differs from the authenticated paired core OpenAPI document ($paired)" >&2
+  exit 1
+}
 cargo test --locked
 cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings
 cargo test --locked --no-default-features --features fips

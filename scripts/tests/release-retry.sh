@@ -44,8 +44,8 @@ if [ "$sub" = push ]; then
 fi
 if [ "$sub" = ls-remote ]; then
   printf 'ls-remote %s\n' "${args[*]:$((i + 1))}" >> "$RETRY_WORK/calls"
-  if [ "${RETRY_REMOTE_TAG_PUBLISHED:-0}" = "1" ]; then
-    printf '0000000000000000000000000000000000000000\trefs/tags/v0.2.4\n'
+  if [ -n "${RETRY_REMOTE_TAG_OID:-}" ]; then
+    printf '%s\trefs/tags/v0.2.4\n' "$RETRY_REMOTE_TAG_OID"
   fi
   exit 0
 fi
@@ -195,20 +195,45 @@ fi
 if grep -q '^push' "$WORK/calls"; then echo 'unauthorized new tag pushed' >&2; exit 1; fi
 
 # 11. Maintenance commit landed after an interrupted push (release commit is no longer HEAD):
-# must refuse rather than silently claiming idempotent no-op when origin lacks refs/tags/v0.2.4,
-# and succeed as idempotent no-op only once refs/tags/v0.2.4 is confirmed published on origin.
+# must refuse when origin lacks refs/tags/v0.2.4, when origin's tag OID does not match the
+# verified signed local tag (e.g. forged/lightweight/stale tag), or when v0.2.4 was cut for a
+# different openapi.json/.busbar-core than HEAD; succeed as idempotent no-op ONLY when the
+# verified signed tag at release_commit matches origin's exact tag OID and HEAD's spec/pin.
 git -C "$WORK/client" config user.signingkey "$WORK/k1"
 printf 'maintenance\n' > "$WORK/client/README.md"
 git -C "$WORK/client" add README.md
 git -C "$WORK/client" commit -qm "docs: maintenance note"
+
+# 11a. Missing local/remote tag -> refused.
 : > "$WORK/calls"
-if (cd "$WORK/client" && RETRY_REMOTE_TAG_PUBLISHED=0 bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unpublished-head.log" 2>&1; then
-  echo 'release silently returned idempotent no-op while v0.2.4 was unpublished on origin' >&2; exit 1
+if (cd "$WORK/client" && RETRY_REMOTE_TAG_OID="" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unpublished-head.log" 2>&1; then
+  echo 'release silently returned idempotent no-op while v0.2.4 was missing' >&2; exit 1
 fi
-grep -q 'not published on origin' "$WORK/unpublished-head.log"
+grep -q 'local release tag v0.2.4 is missing' "$WORK/unpublished-head.log"
 if grep -q '^push' "$WORK/calls"; then echo 'unpublished non-HEAD pushed' >&2; exit 1; fi
 
+# 11b. Local tag signed at prev_commit (different openapi.json/.busbar-core: 1.5.0 vs 1.6.0)
+# and matching origin OID -> refused so a newer spec on main is never silently skipped.
+git -C "$WORK/client" -c gpg.format=ssh -c user.signingkey="$WORK/k1" tag -s -m "release: v0.2.4" v0.2.4 "$prev_commit"
+old_tag_obj=$(git -C "$WORK/client" rev-parse refs/tags/v0.2.4)
 : > "$WORK/calls"
-(cd "$WORK/client" && RETRY_REMOTE_TAG_PUBLISHED=1 bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/published-head.log" 2>&1
+if (cd "$WORK/client" && RETRY_REMOTE_TAG_OID="$old_tag_obj" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/stale-spec-head.log" 2>&1; then
+  echo 'release silently skipped a newer spec when v0.2.4 pointed to an older spec commit' >&2; exit 1
+fi
+grep -q 'cut for a different openapi.json/.busbar-core' "$WORK/stale-spec-head.log"
+git -C "$WORK/client" tag -d v0.2.4 >/dev/null
+
+# 11c. Valid signed tag at release_commit, but origin advertises a mismatched (all-zero) OID -> refused.
+git -C "$WORK/client" -c gpg.format=ssh -c user.signingkey="$WORK/k1" tag -s -m "release: v0.2.4" v0.2.4 "$release_commit"
+valid_tag_obj=$(git -C "$WORK/client" rev-parse refs/tags/v0.2.4)
+: > "$WORK/calls"
+if (cd "$WORK/client" && RETRY_REMOTE_TAG_OID="0000000000000000000000000000000000000000" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/mismatched-oid.log" 2>&1; then
+  echo 'release accepted an unverified all-zero remote tag OID' >&2; exit 1
+fi
+grep -q 'not published on origin' "$WORK/mismatched-oid.log"
+
+# 11d. Valid signed tag at release_commit AND origin advertises that exact tag OID -> idempotent no-op.
+: > "$WORK/calls"
+(cd "$WORK/client" && RETRY_REMOTE_TAG_OID="$valid_tag_obj" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/published-head.log" 2>&1
 grep -q 'idempotent no-op' "$WORK/published-head.log"
 if grep -q '^push' "$WORK/calls"; then echo 'already-published no-op pushed' >&2; exit 1; fi

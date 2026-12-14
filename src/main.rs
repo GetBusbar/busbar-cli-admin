@@ -10,8 +10,28 @@ macro_rules! human_println {
     ($($arg:tt)*) => { write_terminal_line(&mut std::io::stdout().lock(), format_args!($($arg)*))? };
 }
 
-/// Write `args` and a newline to `out`, escaping control characters as each formatter fragment
-/// arrives. This avoids copying a complete line and lets stdout flush at the trailing newline.
+/// Unicode bidirectional override/isolate controls that can spoof rendered names/IDs on a terminal.
+fn is_unsafe_bidi_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Control and bidi characters escaped in human terminal output and error messages.
+fn is_unsafe_terminal_char(c: char) -> bool {
+    c.is_control() || is_unsafe_bidi_char(c)
+}
+
+/// Characters escaped as `\uXXXX` inside JSON output (`--json` and `config show`): DEL, C1
+/// controls (`U+0080..=U+009F`), and bidi controls. C0 controls are already JSON-escaped by
+/// RFC 8259 / `serde_json`.
+fn is_unsafe_json_terminal_char(c: char) -> bool {
+    matches!(c, '\u{007f}'..='\u{009f}') || is_unsafe_bidi_char(c)
+}
+
+/// Write `args` and a newline to `out`, escaping control and bidi characters as each formatter
+/// fragment arrives. This avoids copying a complete line and lets stdout flush at the trailing newline.
 fn write_terminal_line(out: &mut dyn Write, args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
     struct Escaper<'a> {
         out: &'a mut dyn Write,
@@ -27,10 +47,10 @@ fn write_terminal_line(out: &mut dyn Write, args: std::fmt::Arguments<'_>) -> st
     }
     impl std::fmt::Write for Escaper<'_> {
         fn write_str(&mut self, mut s: &str) -> std::fmt::Result {
-            while let Some((i, c)) = s.char_indices().find(|(_, c)| c.is_control()) {
+            while let Some((i, c)) = s.char_indices().find(|(_, c)| is_unsafe_terminal_char(c)) {
                 self.put(&s.as_bytes()[..i])?;
                 for e in c.escape_default() {
-                    // `escape_default` of a control character yields ASCII only.
+                    // `escape_default` of a control or bidi character yields ASCII only.
                     self.put(&[e as u8])?;
                 }
                 s = &s[i + c.len_utf8()..];
@@ -213,7 +233,7 @@ impl Drop for GlobalOpts {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Gateway version, uptime, topology, and build modules (GET /info).
+    /// Gateway version, readiness, config generation, node identity, and build modules (GET /info).
     Info,
 
     /// Manage governance virtual keys.
@@ -430,6 +450,14 @@ fn run() -> Result<()> {
         writeln!(&mut std::io::stderr().lock(), "{ARGV_TOKEN_WARNING}")?;
     }
     let secret_to = g.output_secret_to.as_deref();
+    if secret_to.is_some()
+        && !matches!(
+            cli.command,
+            Command::Keys(KeysCmd::Create(_) | KeysCmd::Rotate { .. })
+        )
+    {
+        anyhow::bail!("--output-secret-to is only valid with `keys create` and `keys rotate`");
+    }
 
     let tls = Tls {
         insecure: g.insecure,
@@ -477,14 +505,97 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
 }
 
 /// Pretty JSON plus a newline, streamed through a fixed zeroizing buffer rather than rendered to
-/// one whole `String` first: a large view (`config show`) no longer holds a full second copy of
-/// itself, and the buffer is wiped on drop as the old `Zeroizing<String>` was. Same bytes.
+/// one whole `String` first: a large view no longer holds a full second copy of itself, the buffer
+/// is wiped on drop, and DEL/C1/bidi controls are JSON-escaped as `\uXXXX` consistently with
+/// `config show` while preserving identical JSON semantics.
 fn write_json<T: serde::Serialize>(v: &T, out: &mut dyn Write) -> Result<()> {
-    let mut buffered = ZeroizingBufWriter::new(out);
-    serde_json::to_writer_pretty(&mut buffered, v).map_err(std::io::Error::from)?;
-    buffered.write_all(b"\n")?;
-    buffered.flush()?;
+    let mut sanitized = JsonSanitizingWriter::new(ZeroizingBufWriter::new(out));
+    serde_json::to_writer_pretty(&mut sanitized, v).map_err(std::io::Error::from)?;
+    sanitized.write_all(b"\n")?;
+    sanitized.flush()?;
     Ok(())
+}
+
+/// Streaming `Write` adapter that JSON-escapes DEL, C1, and bidi controls (`\uXXXX`) across
+/// arbitrary UTF-8 chunk boundaries while keeping any partial-char scratch bytes zeroized on drop.
+struct JsonSanitizingWriter<'a> {
+    inner: ZeroizingBufWriter<'a>,
+    pending: [u8; 4],
+    pending_len: usize,
+}
+
+impl<'a> JsonSanitizingWriter<'a> {
+    fn new(inner: ZeroizingBufWriter<'a>) -> Self {
+        Self {
+            inner,
+            pending: [0; 4],
+            pending_len: 0,
+        }
+    }
+}
+
+impl Write for JsonSanitizingWriter<'_> {
+    fn write(&mut self, mut data: &[u8]) -> std::io::Result<usize> {
+        let total = data.len();
+        if self.pending_len > 0 {
+            while !data.is_empty() && self.pending_len < self.pending.len() {
+                self.pending[self.pending_len] = data[0];
+                self.pending_len += 1;
+                data = &data[1..];
+                match std::str::from_utf8(&self.pending[..self.pending_len]) {
+                    Ok(s) => {
+                        write_json_sanitized_str(s, &mut self.inner)?;
+                        self.pending.zeroize();
+                        self.pending_len = 0;
+                        break;
+                    }
+                    Err(err) if err.error_len().is_none() => {}
+                    Err(_) => {
+                        self.inner.write_all(&self.pending[..self.pending_len])?;
+                        self.pending.zeroize();
+                        self.pending_len = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        if !data.is_empty() {
+            match std::str::from_utf8(data) {
+                Ok(s) => write_json_sanitized_str(s, &mut self.inner)?,
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        let prefix = std::str::from_utf8(&data[..valid])
+                            .expect("valid_up_to guarantees valid UTF-8");
+                        write_json_sanitized_str(prefix, &mut self.inner)?;
+                    }
+                    let rest = &data[valid..];
+                    if err.error_len().is_none() && rest.len() <= self.pending.len() {
+                        self.pending[..rest.len()].copy_from_slice(rest);
+                        self.pending_len = rest.len();
+                    } else {
+                        self.inner.write_all(rest)?;
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.pending_len > 0 {
+            self.inner.write_all(&self.pending[..self.pending_len])?;
+            self.pending.zeroize();
+            self.pending_len = 0;
+        }
+        self.inner.flush()
+    }
+}
+
+impl Drop for JsonSanitizingWriter<'_> {
+    fn drop(&mut self) {
+        self.pending.zeroize();
+    }
 }
 
 /// A `BufWriter` whose buffer is zeroized on drop (rendered views can carry a credential).
@@ -698,7 +809,7 @@ impl std::fmt::Display for GrantsSummary<'_> {
         if non_empty.is_empty() {
             return f.pad("(none)");
         }
-        let summary = if non_empty.len() == 1 {
+        let summary = if non_empty.len() == 1 && non_empty[0].0 == "allowed_pools" {
             non_empty[0].1.join(",")
         } else {
             non_empty
@@ -1942,17 +2053,6 @@ fn is_already_exists_err(err: &anyhow::Error) -> bool {
 /// those characters outside string literals, so escaping them preserves exact JSON semantics while
 /// preventing raw terminal-control or bidi-spoofing output.
 fn write_json_sanitized_str(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
-    fn is_unsafe_json_terminal_char(c: char) -> bool {
-        matches!(
-            c,
-            '\u{007f}'..='\u{009f}'
-                | '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-        )
-    }
     let mut last = 0;
     for (idx, ch) in s.char_indices() {
         if is_unsafe_json_terminal_char(ch) {

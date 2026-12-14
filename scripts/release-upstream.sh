@@ -173,18 +173,34 @@ if git -C "$ROOT" diff --quiet HEAD -- openapi.json .busbar-core; then
     exit 0
   fi
   # Spec and core pin match HEAD, but HEAD is not the release commit (for example, a later
-  # maintenance commit landed on main). Confirm the release tag for $current is already published
-  # on origin before treating this as an idempotent no-op, so an interrupted push followed by
-  # another commit cannot silently exit 0 while unpublished.
-  if ! remote_tag=$(git -C "$ROOT" ls-remote --tags origin "refs/tags/$current"); then
+  # maintenance commit landed on main). Only treat this as an idempotent no-op when refs/tags/$current
+  # exists locally, passes full SSH signature verification against release/allowed_signers, matches
+  # the exact tag object ID published on origin, is an ancestor of HEAD, AND carries the exact same
+  # openapi.json and .busbar-core as HEAD.
+  published_commit=$(git -C "$ROOT" rev-parse -q --verify "refs/tags/$current^{commit}" 2>/dev/null) || {
+    echo "spec and .busbar-core match $CORE_TAG, but local release tag $current is missing and HEAD is not the release commit" >&2
+    exit 1
+  }
+  verify_release_tag "$current" "$published_commit" || exit 1
+  local_tag_obj=$(git -C "$ROOT" rev-parse "refs/tags/$current")
+  if ! remote_tag_line=$(git -C "$ROOT" ls-remote --tags origin "refs/tags/$current"); then
     echo "failed to verify whether release tag $current is published on origin" >&2
     exit 1
   fi
-  if [ -z "$remote_tag" ]; then
-    echo "spec and .busbar-core match $CORE_TAG, but release tag $current is not published on origin and HEAD is not the release commit" >&2
+  remote_tag_obj=$(printf '%s\n' "$remote_tag_line" | awk -v ref="refs/tags/$current" '$2 == ref { print $1; exit }')
+  if [ -z "$remote_tag_obj" ] || [ "$remote_tag_obj" != "$local_tag_obj" ]; then
+    echo "spec and .busbar-core match $CORE_TAG, but verified release tag $current ($local_tag_obj) is not published on origin (got: ${remote_tag_obj:-missing})" >&2
     exit 1
   fi
-  echo "::notice::spec, core pin, and published tag $current already current -> idempotent no-op"
+  git -C "$ROOT" merge-base --is-ancestor "$published_commit" HEAD || {
+    echo "verified release tag $current ($published_commit) is not an ancestor of HEAD" >&2
+    exit 1
+  }
+  git -C "$ROOT" diff --quiet "$published_commit" HEAD -- openapi.json .busbar-core || {
+    echo "release tag $current ($published_commit) was cut for a different openapi.json/.busbar-core than HEAD; bump Cargo.toml or cut a new release" >&2
+    exit 1
+  }
+  echo "::notice::spec, core pin, and verified published tag $current already current -> idempotent no-op"
   exit 0
 fi
 

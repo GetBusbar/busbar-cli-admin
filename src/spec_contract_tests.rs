@@ -574,6 +574,8 @@ fn info_shapes_match_the_spec() {
 }
 
 pub(super) fn assert_create_key_request_matches(spec: &serde_json::Value) {
+    // Test `expires_in` and `expires_at` in separate payloads because OpenAPI declares them
+    // mutually exclusive.
     assert_request_matches(
         spec,
         "CreateKeyReq",
@@ -585,6 +587,22 @@ pub(super) fn assert_create_key_request_matches(spec: &serde_json::Value) {
             group: Some("g"),
             parent: Some("p"),
             expires_in: Some("7d"),
+            expires_at: None,
+            labels: [("k", "v")].into_iter().collect(),
+            issue: vec!["sigv4"],
+        },
+    );
+    assert_request_matches(
+        spec,
+        "CreateKeyReq",
+        &CreateKeyReq {
+            name: "svc",
+            grants: [("allowed_pools".to_string(), vec!["pool-a".to_string()])]
+                .into_iter()
+                .collect(),
+            group: Some("g"),
+            parent: Some("p"),
+            expires_in: None,
             expires_at: Some(0),
             labels: [("k", "v")].into_iter().collect(),
             issue: vec!["sigv4"],

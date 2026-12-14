@@ -241,15 +241,18 @@ fi
 cat > "$WORK/bin/curl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-# Drain stdin (--config -) and verify bounded timeouts are set.
+# Drain stdin (--config -) and verify bounded timeouts and --noproxy are set.
 cat >/dev/null
 has_timeout=0
+has_noproxy=0
 url=""
 for arg in "$@"; do
   [ "$arg" != "--max-time" ] || has_timeout=1
+  [ "$arg" != "--noproxy" ] || has_noproxy=1
   url="$arg"
 done
 [ "$has_timeout" -eq 1 ] || { echo "curl invoked without --max-time" >&2; exit 98; }
+[ "$has_noproxy" -eq 1 ] || { echo "curl invoked without --noproxy" >&2; exit 98; }
 case "$CALLER_CASE" in
   discover-curl-error)
     exit 22 ;;

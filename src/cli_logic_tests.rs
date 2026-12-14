@@ -943,17 +943,23 @@ fn sink_directory_refuses_names_that_leave_the_directory() {
 
 #[test]
 fn resolve_issued_kinds_maps_legacy_aws_flag_to_sigv4() {
-    assert_eq!(resolve_issued_kinds(&[], false), Vec::<&str>::new());
-    assert_eq!(resolve_issued_kinds(&[], true), vec!["sigv4"]);
     assert_eq!(
-        resolve_issued_kinds(&["sigv4".into()], true),
+        resolve_issued_kinds(&[], false).unwrap(),
+        Vec::<&str>::new()
+    );
+    assert_eq!(resolve_issued_kinds(&[], true).unwrap(), vec!["sigv4"]);
+    assert_eq!(
+        resolve_issued_kinds(&["sigv4".into()], true).unwrap(),
         vec!["sigv4"],
         "combining --issue sigv4 and --issue-aws-credential must not duplicate sigv4"
     );
     assert_eq!(
-        resolve_issued_kinds(&["custom".into()], false),
+        resolve_issued_kinds(&["custom".into()], false).unwrap(),
         vec!["custom"]
     );
+    let err = resolve_issued_kinds(&["custom".into()], true)
+        .expect_err("minting two distinct issued credential kinds must be rejected locally");
+    assert!(err.to_string().contains("at most one"), "{err}");
 }
 
 #[test]
@@ -1270,7 +1276,7 @@ fn write_json_and_terminal_line_escape_c1_del_and_bidi_controls() {
     // Typed --json output must escape DEL, C1 (e.g. 8-bit OSC U+009D), and bidi overrides while
     // remaining valid JSON that decodes back to the exact original string.
     let payload = serde_json::json!({
-        "name": "svc\u{007f}del\u{009d}osc\u{202e}rlo\u{2066}iso"
+        "name": "svc\u{007f}del\u{009d}osc\u{202e}rlo\u{2066}iso\u{200b}zw\u{feff}bom\u{e0020}tag"
     });
     let mut json_out = Vec::new();
     write_json(&payload, &mut json_out).unwrap();
@@ -1279,10 +1285,16 @@ fn write_json_and_terminal_line_escape_c1_del_and_bidi_controls() {
     assert!(!json_str.contains('\u{009d}'));
     assert!(!json_str.contains('\u{202e}'));
     assert!(!json_str.contains('\u{2066}'));
+    assert!(!json_str.contains('\u{200b}'));
+    assert!(!json_str.contains('\u{feff}'));
+    assert!(!json_str.contains('\u{e0020}'));
     assert!(json_str.contains("\\u007f"));
     assert!(json_str.contains("\\u009d"));
     assert!(json_str.contains("\\u202e"));
     assert!(json_str.contains("\\u2066"));
+    assert!(json_str.contains("\\u200b"));
+    assert!(json_str.contains("\\ufeff"));
+    assert!(json_str.contains("\\udb40\\udc20"));
     let decoded: serde_json::Value = serde_json::from_str(&json_str).unwrap();
     assert_eq!(decoded, payload);
 

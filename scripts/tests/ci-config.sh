@@ -54,18 +54,10 @@ ruby -rpsych -e '
     return "workflow.rules lacks never-guard (if + when: never) for non-release tags" unless tag_never_idx
     return "workflow.rules lacks never-guard (if + when: never) for non-protected branch pushes" unless branch_never_idx
     return "workflow.rules lacks acceptance rule for train/* merge-train branches" unless train_accept_idx
-    rules.each_with_index do |r, idx|
-      next unless r.is_a?(Hash) && r["when"] != "never"
-      cond = r["if"].to_s.strip
-      if cond.empty? && (idx < tag_never_idx || idx < branch_never_idx)
-        return "unconditional acceptance rule at index #{idx} precedes never-guards"
-      end
-      if cond.include?("CI_COMMIT_TAG") && idx < tag_never_idx
-        return "tag acceptance rule at index #{idx} precedes non-release tag never-guard at index #{tag_never_idx}"
-      end
-      if cond.include?("CI_COMMIT_BRANCH") && idx < branch_never_idx
-        return "branch acceptance rule at index #{idx} precedes branch-push never-guard at index #{branch_never_idx}"
-      end
+    # Both never-guards must occupy the first two slots (indices 0 and 1) so no rule of any kind
+    # (unconditional, CI_PIPELINE_SOURCE, tag, or branch) can take first-match precedence over them.
+    unless [tag_never_idx, branch_never_idx].sort == [0, 1]
+      return "workflow.rules never-guards must be the first two rules (got tag=#{tag_never_idx}, branch=#{branch_never_idx})"
     end
     nil
   end
@@ -75,8 +67,9 @@ ruby -rpsych -e '
     abort "FAIL: #{err}"
   end
 
-  # Negative controls: moving the unconditional $CI_COMMIT_TAG acceptance rule or inserting an
-  # unconditional `when: always` rule before the never-guards must both be rejected.
+  # Negative controls: moving the unconditional $CI_COMMIT_TAG acceptance rule, inserting an
+  # early `when: always` rule, or inserting an early `CI_PIPELINE_SOURCE == "push"` rule before
+  # the never-guards must all be rejected.
   reordered = Psych.safe_load(File.read(ARGV[0]))
   rlist = reordered["workflow"]["rules"]
   tag_accept = rlist.delete_at(rlist.index { |r| r["if"] == "$CI_COMMIT_TAG" })
@@ -86,6 +79,10 @@ ruby -rpsych -e '
   uncond = Psych.safe_load(File.read(ARGV[0]))
   uncond["workflow"]["rules"].unshift({ "when" => "always" })
   abort "FAIL: workflow rule-order guard failed to reject early unconditional acceptance rule" unless check_workflow.call(uncond)
+
+  early_push = Psych.safe_load(File.read(ARGV[0]))
+  early_push["workflow"]["rules"].unshift({ "if" => "$CI_PIPELINE_SOURCE == \"push\"" })
+  abort "FAIL: workflow rule-order guard failed to reject early push-source acceptance rule" unless check_workflow.call(early_push)
 ' "$CI" || fail=1
 
 # FIPS positive gate: CI must compile and test the real FIPS-only feature set.

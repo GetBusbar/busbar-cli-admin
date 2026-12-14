@@ -55,15 +55,17 @@ verify_ssh_signed_tag() {
   ' || {
     echo "$tag failed SSH tag format or header verification (unsigned, non-SSH, or replayed tag)" >&2; return 1;
   }
-  git -C "$repo" \
+  local verify_err
+  if ! verify_err=$(git -C "$repo" \
     -c gpg.program=false \
     -c gpg.openpgp.program=false \
     -c gpg.x509.program=false \
     -c "gpg.ssh.program=$SSH_KEYGEN" \
     -c "gpg.ssh.allowedSignersFile=$signers" \
-    verify-tag "refs/tags/$tag" >/dev/null 2>&1 || {
-    echo "$tag failed signature verification against authorized signers ($signers)" >&2; return 1;
-  }
+    verify-tag "refs/tags/$tag" 2>&1); then
+    echo "$tag failed signature verification against authorized signers ($signers): $verify_err" >&2
+    return 1
+  fi
 }
 
 # Verify the paired core checkout is clean, at the exact requested release tag commit, and

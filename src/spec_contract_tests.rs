@@ -851,13 +851,19 @@ fn config_shapes_match_the_spec() {
     );
 }
 
+struct QueryParam {
+    name: &'static str,
+    always_sent: bool,
+    samples: &'static [&'static str],
+}
+
 struct ClientOperation {
     method: &'static str,
     path: &'static str,
     req_schema: Option<&'static str>,
     resp_status: &'static str,
     resp_schema: Option<&'static str>,
-    query_params: &'static [(&'static str, &'static [&'static str])],
+    query_params: &'static [QueryParam],
 }
 
 const CLIENT_OPERATIONS: &[ClientOperation] = &[
@@ -931,9 +937,10 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         req_schema: None,
         resp_status: "200",
         resp_schema: Some("Page_PluginView"),
-        query_params: &[(
-            "type",
-            &[
+        query_params: &[QueryParam {
+            name: "type",
+            always_sent: true,
+            samples: &[
                 "store",
                 "auth",
                 "hooks",
@@ -942,7 +949,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
                 "plane",
                 "transport",
             ],
-        )],
+        }],
     },
     ClientOperation {
         method: "post",
@@ -974,7 +981,18 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         req_schema: None,
         resp_status: "200",
         resp_schema: Some("KindsPage"),
-        query_params: &[("category", &["plane"]), ("cursor", &["cursor-1"])],
+        query_params: &[
+            QueryParam {
+                name: "category",
+                always_sent: true,
+                samples: &["plane"],
+            },
+            QueryParam {
+                name: "cursor",
+                always_sent: false,
+                samples: &["cursor-1"],
+            },
+        ],
     },
     ClientOperation {
         method: "get",
@@ -1046,15 +1064,65 @@ fn check_client_operations(spec: &serde_json::Value) -> Result<(), String> {
                 ));
             }
         }
-        for &(param, samples) in op.query_params {
-            let param_obj = method_obj
-                .get("parameters")
-                .and_then(|p| p.as_array())
-                .and_then(|arr| {
-                    arr.iter().find(|p| {
-                        p.get("in").and_then(|v| v.as_str()) == Some("query")
-                            && p.get("name").and_then(|v| v.as_str()) == Some(param)
-                    })
+        let all_params: Vec<&serde_json::Value> = item
+            .get("parameters")
+            .and_then(|p| p.as_array())
+            .into_iter()
+            .flatten()
+            .chain(
+                method_obj
+                    .get("parameters")
+                    .and_then(|p| p.as_array())
+                    .into_iter()
+                    .flatten(),
+            )
+            .map(|p| {
+                p.get("$ref")
+                    .and_then(|v| v.as_str())
+                    .and_then(|r| r.strip_prefix('#'))
+                    .and_then(|ptr| spec.pointer(ptr))
+                    .unwrap_or(p)
+            })
+            .collect();
+        for p in &all_params {
+            if p.get("required").and_then(|v| v.as_bool()) != Some(true) {
+                continue;
+            }
+            let loc = p.get("in").and_then(|v| v.as_str()).unwrap_or("");
+            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match loc {
+                "path" => {}
+                "query" => {
+                    if !op
+                        .query_params
+                        .iter()
+                        .any(|q| q.name == name && q.always_sent)
+                    {
+                        return Err(format!(
+                            "{} {}: spec requires query parameter `{name}` that this client does not always send",
+                            op.method.to_uppercase(),
+                            op.path
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "{} {}: spec requires {other} parameter `{name}` that this client does not send",
+                        op.method.to_uppercase(),
+                        op.path
+                    ));
+                }
+            }
+        }
+        for qp in op.query_params {
+            let param = qp.name;
+            let samples = qp.samples;
+            let param_obj = all_params
+                .iter()
+                .copied()
+                .find(|p| {
+                    p.get("in").and_then(|v| v.as_str()) == Some("query")
+                        && p.get("name").and_then(|v| v.as_str()) == Some(param)
                 })
                 .ok_or_else(|| {
                     format!(
@@ -1131,4 +1199,35 @@ fn spec_contract_rejects_incompatible_kinds_category_enum() {
     let err = check_client_operations(&mutated)
         .expect_err("removing `plane` from GET /kinds category enum must fail contract gate");
     assert!(err.contains("plane"), "unexpected error: {err}");
+}
+
+#[test]
+fn spec_contract_rejects_new_required_query_parameter() {
+    let mut mutated = spec().clone();
+    mutated["paths"]["/api/v1/admin/kinds"]["get"]["parameters"]
+        .as_array_mut()
+        .expect("kinds parameters")
+        .push(serde_json::json!({
+            "in": "query",
+            "name": "tenant",
+            "required": true,
+            "schema": { "type": "string" }
+        }));
+    let err = check_client_operations(&mutated)
+        .expect_err("adding a new required query parameter must fail contract gate");
+    assert!(err.contains("tenant"), "unexpected error: {err}");
+
+    // Marking an optional-on-page-1 query parameter (`cursor`) required must also fail.
+    let mut req_cursor = spec().clone();
+    let params = req_cursor["paths"]["/api/v1/admin/kinds"]["get"]["parameters"]
+        .as_array_mut()
+        .expect("kinds parameters");
+    let cursor = params
+        .iter_mut()
+        .find(|p| p["name"] == "cursor")
+        .expect("cursor parameter");
+    cursor["required"] = serde_json::json!(true);
+    let err = check_client_operations(&req_cursor)
+        .expect_err("requiring optional query parameter `cursor` must fail contract gate");
+    assert!(err.contains("cursor"), "unexpected error: {err}");
 }

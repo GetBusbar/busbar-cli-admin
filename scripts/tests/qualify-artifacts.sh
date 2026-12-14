@@ -178,6 +178,7 @@ git -C "$WORK/core" diff --quiet
 if (cd "$WORK/client" && bash scripts/qualify-release.sh "$WORK/core" v1.6.0) > "$WORK/output" 2>&1; then
   echo "qualify-release validated a git-replace substituted paired core tree" >&2; exit 1
 fi
+grep -Eq 'staged changes|unstaged tracked changes|untracked build inputs' "$WORK/output"
 [ ! -s "$WORK/calls" ]
 git -C "$WORK/core" replace -d "$real_core_commit"
 rm -f "$WORK/core/backdoor.txt"

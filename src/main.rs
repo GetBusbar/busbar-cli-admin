@@ -10,24 +10,32 @@ macro_rules! human_println {
     ($($arg:tt)*) => { write_terminal_line(&mut std::io::stdout().lock(), format_args!($($arg)*))? };
 }
 
-/// Unicode bidirectional override/isolate controls that can spoof rendered names/IDs on a terminal.
-fn is_unsafe_bidi_char(c: char) -> bool {
+/// Unicode bidi override/isolate and invisible zero-width/tag format characters that can spoof
+/// rendered names or IDs on a terminal.
+fn is_unsafe_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
     )
 }
 
-/// Control and bidi characters escaped in human terminal output and error messages.
+/// Control and invisible/bidi format characters escaped in human terminal output and error messages.
 fn is_unsafe_terminal_char(c: char) -> bool {
-    c.is_control() || is_unsafe_bidi_char(c)
+    c.is_control() || is_unsafe_format_char(c)
 }
 
 /// Characters escaped as `\uXXXX` inside JSON output (`--json` and `config show`): DEL, C1
-/// controls (`U+0080..=U+009F`), and bidi controls. C0 controls are already JSON-escaped by
-/// RFC 8259 / `serde_json`.
+/// controls (`U+0080..=U+009F`), and invisible/bidi format controls. C0 controls are already
+/// JSON-escaped by RFC 8259 / `serde_json`.
 fn is_unsafe_json_terminal_char(c: char) -> bool {
-    matches!(c, '\u{007f}'..='\u{009f}') || is_unsafe_bidi_char(c)
+    matches!(c, '\u{007f}'..='\u{009f}') || is_unsafe_format_char(c)
 }
 
 /// Write `args` and a newline to `out`, escaping control and bidi characters as each formatter
@@ -314,7 +322,7 @@ struct KeyCreateArgs {
     /// Mint a key with explicit empty allow-lists (`[]`) on declared plane grant fields (NO access).
     #[arg(long, conflicts_with_all = ["allowed_pools", "allow_all", "grants"])]
     no_pools: bool,
-    /// Also issue a plugin-declared credential kind beside the token (repeatable; e.g. `sigv4`).
+    /// Also issue one plugin-declared credential kind beside the token (e.g. `sigv4`; at most one per mint).
     #[arg(long = "issue", value_name = "KIND")]
     issue: Vec<String>,
     /// Also issue an AWS SigV4 credential (AccessKeyId + secret, shown once).
@@ -459,6 +467,12 @@ fn run() -> Result<()> {
         anyhow::bail!("--output-secret-to is only valid with `keys create` and `keys rotate`");
     }
 
+    if g.insecure && !suppress_token_warning {
+        writeln!(
+            &mut std::io::stderr().lock(),
+            "warning: --insecure disables TLS certificate and hostname verification (dev only)"
+        )?;
+    }
     let tls = Tls {
         insecure: g.insecure,
         ca_cert: g.ca_cert.as_deref(),
@@ -839,13 +853,24 @@ fn grants_summary(grants: &PlaneGrants) -> GrantsSummary<'_> {
 
 /// Map `--issue <KIND>` and the legacy `--issue-aws-credential` flag onto the 1.6.0
 /// `CreateKeyReq.issue` list (`issue_aws_credential` was removed in Busbar 1.6.0 and is
-/// rejected under `deny_unknown_fields`).
-fn resolve_issued_kinds(issue: &[String], issue_aws_credential: bool) -> Vec<&str> {
-    let mut kinds: Vec<&str> = issue.iter().map(String::as_str).collect();
+/// rejected under `deny_unknown_fields`). The frozen 1.6.0 contract issues at most one kind per mint.
+fn resolve_issued_kinds(issue: &[String], issue_aws_credential: bool) -> Result<Vec<&str>> {
+    let mut kinds: Vec<&str> = Vec::new();
+    for kind in issue {
+        let s = kind.as_str();
+        if !kinds.contains(&s) {
+            kinds.push(s);
+        }
+    }
     if issue_aws_credential && !kinds.contains(&"sigv4") {
         kinds.push("sigv4");
     }
-    kinds
+    anyhow::ensure!(
+        kinds.len() <= 1,
+        "a key mint issues at most one credential kind (got: {})",
+        kinds.join(", ")
+    );
+    Ok(kinds)
 }
 
 fn build_create_key_req<'a>(
@@ -867,7 +892,7 @@ fn build_create_key_req<'a>(
         expires_in: a.expires_in.as_deref(),
         expires_at: a.expires_at,
         labels: parse_labels(&a.labels, warnings)?,
-        issue: resolve_issued_kinds(&a.issue, a.issue_aws_credential),
+        issue: resolve_issued_kinds(&a.issue, a.issue_aws_credential)?,
     })
 }
 
@@ -2059,7 +2084,16 @@ fn write_json_sanitized_str(s: &str, out: &mut dyn Write) -> std::io::Result<()>
             if idx > last {
                 out.write_all(&s.as_bytes()[last..idx])?;
             }
-            write!(out, "\\u{:04x}", ch as u32)?;
+            let code = ch as u32;
+            if code <= 0xffff {
+                write!(out, "\\u{code:04x}")?;
+            } else {
+                // RFC 8259 encodes supplementary plane characters (> U+FFFF) as a UTF-16 surrogate pair.
+                let mut units = [0u16; 2];
+                for u in ch.encode_utf16(&mut units) {
+                    write!(out, "\\u{u:04x}")?;
+                }
+            }
             last = idx + ch.len_utf8();
         }
     }

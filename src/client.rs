@@ -323,13 +323,24 @@ impl Client {
             .user_agent(concat!("busbar-admin/", env!("CARGO_PKG_VERSION")));
 
         if tls.insecure {
+            anyhow::ensure!(
+                tls.ca_cert.is_none(),
+                "--insecure cannot be combined with --ca-cert"
+            );
             builder = builder.danger_accept_invalid_certs(true);
         }
         if let Some(ca) = tls.ca_cert {
             let pem = read_local(ca, MAX_PEM_BYTES, "--ca-cert")?;
-            let cert = reqwest::Certificate::from_pem(&pem)
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
                 .with_context(|| format!("parsing --ca-cert {} as PEM", ca.display()))?;
-            builder = builder.add_root_certificate(cert);
+            anyhow::ensure!(
+                !certs.is_empty(),
+                "--ca-cert {} contains no PEM certificates",
+                ca.display()
+            );
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
         }
         match (tls.client_cert, tls.client_key) {
             (Some(cert), Some(key)) => {
@@ -735,7 +746,11 @@ impl Client {
             let page: KindsPage = Self::decode(resp)?;
             for item in page.items {
                 if let Some(field) = item.grant_field {
-                    if is_plane_grant_field(&field) && !seen_fields.contains(&field) {
+                    anyhow::ensure!(
+                        is_plane_grant_field(&field),
+                        "GET /kinds returned invalid or oversized plane grant_field (must match ^allowed_[a-z][a-z0-9_]*$ and be <= {MAX_PLANE_GRANT_FIELD_BYTES} bytes)"
+                    );
+                    if !seen_fields.contains(&field) {
                         anyhow::ensure!(
                             seen_fields.len() < MAX_PLANE_GRANT_FIELDS,
                             "GET /kinds returned more than {MAX_PLANE_GRANT_FIELDS} plane grant fields"

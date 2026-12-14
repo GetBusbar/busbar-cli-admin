@@ -1038,15 +1038,15 @@ fn cmd_keys_create(
     // depend on live `GET /kinds?category=plane` output and therefore cannot guarantee byte-exact
     // replay under `--idempotency-key`; refuse that combination before dispatch so every idempotent
     // `keys create` is 100% deterministic and never blocked by `/kinds` outages or plane drift.
+    // Explicit `--grant FIELD=ITEM` flags are validated directly by `POST /keys`, so neither
+    // grantless nor explicit-`--grant` mints require the separate `get_kinds` permission.
     let uses_discovery_shorthand = a.allow_all || a.no_pools || !a.allowed_pools.is_empty();
     if c.has_idempotency_key() && uses_discovery_shorthand {
         anyhow::bail!(
             "--idempotency-key cannot be combined with discovery-dependent flags (--allow-all, --no-pools, --allowed-pool) because GET /kinds outages or catalog changes can block or alter replay; omit grant flags for no access or pass explicit --grant <FIELD>=<ITEM> flags for deterministic replay"
         );
     }
-    let needs_kinds =
-        uses_discovery_shorthand || (!a.grants.is_empty() && !c.has_idempotency_key());
-    let declared_grant_fields = if needs_kinds {
+    let declared_grant_fields = if uses_discovery_shorthand {
         Some(c.plane_grant_fields()?)
     } else {
         None
@@ -2118,41 +2118,46 @@ impl BoundedStdout {
     fn prepare(stdout_holds_secret: bool) -> Result<Self> {
         #[cfg(unix)]
         {
-            use nix::fcntl::{fcntl, FcntlArg, OFlag};
-            use std::os::fd::{AsFd as _, AsRawFd as _};
+            use std::os::fd::AsFd as _;
             let stdout = std::io::stdout();
-            let owned = stdout
-                .as_fd()
-                .try_clone_to_owned()
-                .context("duplicating stdout descriptor")?;
-            let flags = OFlag::from_bits_retain(
-                fcntl(owned.as_raw_fd(), FcntlArg::F_GETFL)
-                    .context("checking stdout descriptor flags")?,
-            );
-            anyhow::ensure!(
-                (flags & OFlag::O_ACCMODE) == OFlag::O_WRONLY
-                    || (flags & OFlag::O_ACCMODE) == OFlag::O_RDWR,
-                "stdout descriptor is not writable"
-            );
-            let file = std::fs::File::from(owned);
-            let meta = file.metadata().ok();
-            if stdout_holds_secret {
-                if let Some(m) = meta.as_ref() {
-                    check_writable_secret_fd(&file, m, "stdout")?;
-                }
-            }
-            let non_regular = if meta.is_some_and(|m| m.is_file()) {
-                None
-            } else {
-                Some(file)
-            };
-            Ok(Self { non_regular })
+            Self::prepare_fd(stdout.as_fd(), stdout_holds_secret)
         }
         #[cfg(not(unix))]
         {
             let _ = stdout_holds_secret;
             Ok(Self {})
         }
+    }
+
+    #[cfg(unix)]
+    fn prepare_fd(fd: std::os::fd::BorrowedFd<'_>, stdout_holds_secret: bool) -> Result<Self> {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        use std::os::fd::AsRawFd as _;
+        let owned = fd
+            .try_clone_to_owned()
+            .context("duplicating stdout descriptor")?;
+        let flags = OFlag::from_bits_retain(
+            fcntl(owned.as_raw_fd(), FcntlArg::F_GETFL)
+                .context("checking stdout descriptor flags")?,
+        );
+        anyhow::ensure!(
+            (flags & OFlag::O_ACCMODE) == OFlag::O_WRONLY
+                || (flags & OFlag::O_ACCMODE) == OFlag::O_RDWR,
+            "stdout descriptor is not writable"
+        );
+        let file = std::fs::File::from(owned);
+        let meta = file.metadata().ok();
+        if stdout_holds_secret {
+            if let Some(m) = meta.as_ref() {
+                check_writable_secret_fd(&file, m, "stdout")?;
+            }
+        }
+        let non_regular = if meta.is_some_and(|m| m.is_file()) {
+            None
+        } else {
+            Some(file)
+        };
+        Ok(Self { non_regular })
     }
 
     fn with_writer<R>(mut self, f: impl FnOnce(&mut dyn Write) -> Result<R>) -> Result<R> {
@@ -2504,6 +2509,15 @@ fn write_rotated(
         out,
         format_args!("rotated key {} ({})", rotated.id, rotated.name),
     )?;
+    if !rotated.state.is_empty() && (rotated.state != "active" || !rotated.enabled) {
+        write_terminal_line(
+            out,
+            format_args!(
+                "warning: key remains {} (enabled: {}) — the new credential cannot be used until the key is active and enabled",
+                rotated.state, rotated.enabled
+            ),
+        )?;
+    }
     writeln!(out)?;
     writeln!(
         out,
@@ -2530,7 +2544,7 @@ fn write_rotated(
 }
 
 fn cmd_keys_revoke(c: &Client, id: &str, json: bool) -> Result<()> {
-    let summary_out = BoundedStdout::prepare(true)?;
+    let summary_out = BoundedStdout::prepare(false)?;
     let v = c.revoke_key(id)?;
     summary_out
         .with_writer(|out| {
@@ -2552,7 +2566,7 @@ fn cmd_keys_revoke(c: &Client, id: &str, json: bool) -> Result<()> {
 }
 
 fn cmd_keys_delete(c: &Client, id: &str, json: bool) -> Result<()> {
-    let summary_out = BoundedStdout::prepare(true)?;
+    let summary_out = BoundedStdout::prepare(false)?;
     c.delete_key(id)?;
     summary_out
         .with_writer(|out| {
@@ -2583,37 +2597,42 @@ fn cmd_plugins_list(c: &Client, plugin_type: &str, json: bool) -> Result<()> {
         }
         return Ok(());
     }
-    print_plugin_rows(&page.items)?;
+    let mut out = std::io::stdout().lock();
+    write_plugin_rows(&page.items, &mut out)?;
     if page.next_cursor.is_some() {
-        human_println!("(more {plugin_type} plugins available — showing the first page)");
+        write_terminal_line(
+            &mut out,
+            format_args!("(more {plugin_type} plugins available — showing the first page)"),
+        )?;
     }
     Ok(())
 }
 
-fn print_plugin_rows(items: &[PluginView]) -> Result<()> {
-    human_println!(
-        "{:<20} {:<7} {:<12} {:<8} {:<10} {:<10} FILE",
-        "NAME",
-        "TYPE",
-        "LOADER",
-        "ACTIVE",
-        "VERSION",
-        "TRUST"
-    );
+fn write_plugin_rows(items: &[PluginView], out: &mut dyn Write) -> Result<()> {
+    write_terminal_line(
+        out,
+        format_args!(
+            "{:<20} {:<7} {:<12} {:<8} {:<10} {:<10} FILE",
+            "NAME", "TYPE", "LOADER", "ACTIVE", "VERSION", "TRUST"
+        ),
+    )?;
     for p in items {
-        human_println!(
-            "{:<20} {:<7} {:<12} {:<8} {:<10} {:<10} {}",
-            truncate(&p.name, 20),
-            p.plugin_type,
-            p.loader,
-            opt(p.active),
-            p.version.as_deref().unwrap_or("-"),
-            p.trust
-                .as_ref()
-                .map(client::PluginTrust::verdict)
-                .unwrap_or("-"),
-            p.file.as_deref().unwrap_or("-"),
-        );
+        write_terminal_line(
+            out,
+            format_args!(
+                "{:<20} {:<7} {:<12} {:<8} {:<10} {:<10} {}",
+                truncate(&p.name, 20),
+                p.plugin_type,
+                p.loader,
+                opt(p.active),
+                p.version.as_deref().unwrap_or("-"),
+                p.trust
+                    .as_ref()
+                    .map(client::PluginTrust::verdict)
+                    .unwrap_or("-"),
+                p.file.as_deref().unwrap_or("-"),
+            ),
+        )?;
     }
     Ok(())
 }
@@ -2630,26 +2649,32 @@ fn cmd_plugins_install(
     file: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let installed = c.install_plugin(plugin_body(tarball, file)?)?;
-    let output = (|| -> Result<()> {
-        if json {
-            return print_json(&installed);
-        }
-        human_println!(
-            "installed {} (plugin {} v{}, trust: {})",
-            installed.file,
-            installed.name,
-            installed.version.as_deref().unwrap_or("?"),
-            installed.trust,
-        );
-        if !installed.note.is_empty() {
-            human_println!("note: {}", installed.note);
-        }
-        Ok(())
-    })();
-    output.context(
-        "the gateway acknowledged plugin installation, but summary output failed; inspect gateway state before retrying",
-    )
+    let body = plugin_body(tarball, file)?;
+    let summary_out = BoundedStdout::prepare(false)?;
+    let installed = c.install_plugin(body)?;
+    summary_out
+        .with_writer(|out| {
+            if json {
+                return write_json(&installed, out);
+            }
+            write_terminal_line(
+                out,
+                format_args!(
+                    "installed {} (plugin {} v{}, trust: {})",
+                    installed.file,
+                    installed.name,
+                    installed.version.as_deref().unwrap_or("?"),
+                    installed.trust,
+                ),
+            )?;
+            if !installed.note.is_empty() {
+                write_terminal_line(out, format_args!("note: {}", installed.note))?;
+            }
+            Ok(())
+        })
+        .context(
+            "the gateway acknowledged plugin installation, but summary output failed; inspect gateway state before retrying",
+        )
 }
 
 fn cmd_plugins_inspect(
@@ -2689,24 +2714,29 @@ fn cmd_plugins_inspect(
 }
 
 fn cmd_plugins_reload(c: &Client, json: bool) -> Result<()> {
+    let summary_out = BoundedStdout::prepare(false)?;
     let v = c.reload_plugins()?;
-    let output = (|| -> Result<()> {
-        if json {
-            return print_json(&v);
-        }
-        if v.plugins.is_empty() {
-            human_println!("no dynamic-library plugins in the plugins directory");
-        } else {
-            print_plugin_rows(&v.plugins)?;
-        }
-        if !v.note.is_empty() {
-            human_println!("note: {}", v.note);
-        }
-        Ok(())
-    })();
-    output.context(
-        "the gateway acknowledged plugin reload, but summary output failed; inspect gateway state before retrying",
-    )
+    summary_out
+        .with_writer(|out| {
+            if json {
+                return write_json(&v, out);
+            }
+            if v.plugins.is_empty() {
+                write_terminal_line(
+                    out,
+                    format_args!("no dynamic-library plugins in the plugins directory"),
+                )?;
+            } else {
+                write_plugin_rows(&v.plugins, out)?;
+            }
+            if !v.note.is_empty() {
+                write_terminal_line(out, format_args!("note: {}", v.note))?;
+            }
+            Ok(())
+        })
+        .context(
+            "the gateway acknowledged plugin reload, but summary output failed; inspect gateway state before retrying",
+        )
 }
 
 fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {
@@ -3043,7 +3073,7 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
         .with_context(|| format!("parsing {} as UTF-8 JSON", file.display()))?;
     serde_json::from_str::<serde::de::IgnoredAny>(text)
         .with_context(|| format!("parsing {} as JSON", file.display()))?;
-    let summary_out = BoundedStdout::prepare(true)?;
+    let summary_out = BoundedStdout::prepare(false)?;
     let resp = c.config_apply(std::mem::take(&mut *encoded))?;
     if json {
         summary_out

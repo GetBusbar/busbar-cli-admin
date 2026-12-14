@@ -2132,3 +2132,144 @@ fn stderr_diagnostic_write_times_out_on_stalled_pipe() {
         "stderr timeout must return promptly"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn non_secret_bounded_stdout_allows_dev_null_while_secret_mode_rejects_it() {
+    use std::os::fd::AsFd as _;
+    let dev_null = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    let non_secret = BoundedStdout::prepare_fd(dev_null.as_fd(), false)
+        .expect("non-secret mutation summary must accept /dev/null stdout");
+    non_secret
+        .with_writer(|out| {
+            writeln!(out, "ok")?;
+            Ok(())
+        })
+        .unwrap();
+    let err = BoundedStdout::prepare_fd(dev_null.as_fd(), true)
+        .err()
+        .expect("secret-bearing stdout must still reject /dev/null");
+    assert!(
+        format!("{err:#}").contains("once-shown credential"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn explicit_grant_keys_create_skips_kinds_without_idempotency_key() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        while !stop_worker.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                        .unwrap();
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let body = r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_x","expires_at":7,"allowed_pools":["p1"]}"#;
+                    let reply = if req.starts_with("POST /api/v1/admin/keys") {
+                        format!(
+                            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                    seen.push(req);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("mock listener accept failed: {e}"),
+            }
+        }
+        seen
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let args = KeyCreateArgs {
+        name: "svc".into(),
+        group: None,
+        parent: None,
+        expires_in: None,
+        expires_at: None,
+        labels: Vec::new(),
+        grants: vec!["allowed_pools=p1".into()],
+        allowed_pools: Vec::new(),
+        allow_all: false,
+        no_pools: false,
+        issue: Vec::new(),
+        issue_aws_credential: false,
+    };
+    let secret_path = tmp("explicit-grant-secret.json");
+    cmd_keys_create(&client, &args, true, Some(&secret_path)).unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let seen = worker.join().unwrap();
+    assert_eq!(
+        seen.len(),
+        1,
+        "explicit --grant must go directly to POST /keys without GET /kinds: {seen:?}"
+    );
+    assert!(seen[0].starts_with("POST /api/v1/admin/keys"));
+    assert!(
+        seen[0].contains("\"allowed_pools\":[\"p1\"]"),
+        "POST /keys must include explicit grant: {}",
+        seen[0]
+    );
+}
+
+#[test]
+fn write_rotated_warns_when_rotated_key_is_not_active_or_enabled() {
+    let revoked: RotatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_r","name":"rev","state":"revoked","enabled":false,"created_at":0,"token":"bbk_x","expires_at":7}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_rotated(&revoked, false, None, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("warning: key remains revoked (enabled: false)"),
+        "expected unusable-key warning for revoked key, got:\n{text}"
+    );
+
+    let disabled: RotatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_d","name":"dis","state":"active","enabled":false,"created_at":0,"token":"bbk_x","expires_at":7}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_rotated(&disabled, false, None, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("warning: key remains active (enabled: false)"),
+        "expected unusable-key warning for disabled key, got:\n{text}"
+    );
+
+    let active: RotatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_a","name":"act","state":"active","enabled":true,"created_at":0,"token":"bbk_x","expires_at":7}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_rotated(&active, false, None, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        !text.contains("warning: key remains"),
+        "active enabled key must not emit unusable warning:\n{text}"
+    );
+}

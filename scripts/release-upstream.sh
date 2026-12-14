@@ -271,7 +271,9 @@ for sub in index cache; do
 done
 [ -d "$orig_cargo_home/git/db" ] && ln -s "$orig_cargo_home/git/db" "$isolated_cargo_home/git/db"
 [ -e "$orig_cargo_home/bin" ] && ln -s "$orig_cargo_home/bin" "$isolated_cargo_home/bin"
-CARGO_HOME="$isolated_cargo_home" cargo update --workspace --offline
+if ! CARGO_HOME="$isolated_cargo_home" cargo update --workspace --offline; then
+  CARGO_HOME="$isolated_cargo_home" cargo update --workspace
+fi
 bash scripts/qualify-release.sh "$CORE" "$CORE_TAG"
 [ "$(git -C "$ROOT" rev-parse HEAD)" = "$candidate_commit" ] || {
   echo "HEAD moved during release qualification" >&2; exit 1;

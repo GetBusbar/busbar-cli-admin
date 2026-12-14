@@ -141,6 +141,27 @@ done
 for v in $(env | awk -F= '$1 ~ /^(CARGO|CARGO_.*|RUSTC|RUSTC_.*|RUSTDOC|RUSTDOC_.*|RUSTFLAGS|RUSTDOCFLAGS|RUSTUP_TOOLCHAIN)$/ {print $1}'); do
   [ "$v" = CARGO_HOME ] || unset "$v"
 done
+read_toolchain_channel() {
+  local toml=$1
+  awk -F'"' '/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"[^"]+"/ { print $2; exit }' "$toml"
+}
+[ -f "$ROOT/rust-toolchain.toml" ] || {
+  echo "missing pinned rust-toolchain.toml in $ROOT" >&2; exit 1;
+}
+admin_toolchain=$(read_toolchain_channel "$ROOT/rust-toolchain.toml")
+[ -n "$admin_toolchain" ] || {
+  echo "cannot parse pinned toolchain channel from $ROOT/rust-toolchain.toml" >&2; exit 1;
+}
+core_toolchain="$admin_toolchain"
+if [ -f "$CORE/rust-toolchain.toml" ]; then
+  core_toolchain=$(read_toolchain_channel "$CORE/rust-toolchain.toml")
+  [ -n "$core_toolchain" ] || {
+    echo "cannot parse pinned toolchain channel from $CORE/rust-toolchain.toml" >&2; exit 1;
+  }
+fi
+# Explicitly export RUSTUP_TOOLCHAIN from the checked-in rust-toolchain.toml so any host-level
+# `rustup override` directory binding cannot supersede the pinned compiler channel.
+export RUSTUP_TOOLCHAIN="$admin_toolchain"
 isolated_work=$(mktemp -d)
 trap 'rm -rf "$isolated_work"' EXIT
 isolated_cargo_home="$isolated_work/cargo-home"
@@ -167,8 +188,8 @@ cargo clippy --locked --no-default-features --features fips --all-targets -- -D 
 cargo test --locked --no-default-features --features fips
 
 build_executable() {
-  local directory=$1 binary=$2 target_dir=$3
-  (cd "$directory" && CARGO_TARGET_DIR="$target_dir" cargo build --release --locked --bin "$binary" --message-format=json) |
+  local directory=$1 binary=$2 target_dir=$3 toolchain=$4
+  (cd "$directory" && RUSTUP_TOOLCHAIN="$toolchain" CARGO_TARGET_DIR="$target_dir" cargo build --release --locked --bin "$binary" --message-format=json) |
     jq -ern --arg binary "$binary" '
       reduce (inputs | select(.reason == "compiler-artifact" and .fresh == false and .target.name == $binary)
               | select(.target.kind | index("bin"))
@@ -177,10 +198,10 @@ build_executable() {
       // error("missing executable for " + $binary)'
 }
 
-admin=$(build_executable "$PWD" busbar-admin "$isolated_admin_target")
+admin=$(build_executable "$PWD" busbar-admin "$isolated_admin_target" "$admin_toolchain")
 if [ -f "$CORE/dist/default/Cargo.toml" ]; then
-  engine=$(build_executable "$CORE/dist/default" busbar "$isolated_core_target")
+  engine=$(build_executable "$CORE/dist/default" busbar "$isolated_core_target" "$core_toolchain")
 else
-  engine=$(build_executable "$CORE" busbar "$isolated_core_target")
+  engine=$(build_executable "$CORE" busbar "$isolated_core_target" "$core_toolchain")
 fi
 bash scripts/integration.sh "$engine" "$admin"

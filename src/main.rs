@@ -221,7 +221,7 @@ struct GlobalOpts {
     idempotency_key: Option<String>,
 
     /// Caller-supplied `If-Match` ETag header for optimistic concurrency on `config apply` and
-    /// `keys delete`. Fails with 412 Precondition Failed if the target changed since that ETag.
+    /// `keys delete`. Fails with 409 `version_conflict` if the target changed since that ETag.
     #[arg(long, global = true, value_name = "ETAG")]
     if_match: Option<String>,
 
@@ -384,6 +384,8 @@ enum HooksCmd {
 enum ConfigCmd {
     /// Show the durable config generation and digest (or legacy config_version + persistence on 1.5.x).
     Version,
+    /// Print the current config ETag (from GET /config) verbatim for `config apply --if-match`.
+    Etag,
     /// Show the effective running config (GET /config).
     Show,
     /// Apply a full config from a JSON file (POST /config/apply).
@@ -527,6 +529,7 @@ fn run() -> Result<()> {
         },
         Command::Config(cfg) => match cfg {
             ConfigCmd::Version => cmd_config_version(&c, json),
+            ConfigCmd::Etag => cmd_config_etag(&c, json),
             ConfigCmd::Show => cmd_config_show(&c),
             ConfigCmd::Apply { file } => cmd_config_apply(&c, file, json),
         },
@@ -1474,15 +1477,32 @@ impl<'a> SecretSink<'a> {
                 let directory = self.directory.as_ref().expect("regular sink directory");
                 #[cfg(unix)]
                 {
+                    use nix::fcntl::AtFlags;
+                    use nix::sys::stat::{fstat, fstatat, SFlag};
                     use std::os::fd::AsRawFd as _;
                     let fd = directory.file.as_raw_fd();
-                    nix::fcntl::renameat(
-                        Some(fd),
-                        staging.as_path(),
-                        Some(fd),
-                        self.target.as_ref().expect("output entry").as_path(),
-                    )
-                    .context("publishing --output-secret-to")?;
+                    let written_stat = fstat(self.file.as_raw_fd())
+                        .context("checking staged credential inode before publication")?;
+                    let written_id = (written_stat.st_dev, written_stat.st_ino);
+                    let staging_stat =
+                        fstatat(Some(fd), staging.as_path(), AtFlags::AT_SYMLINK_NOFOLLOW)
+                            .context("verifying staged credential entry before publication")?;
+                    anyhow::ensure!(
+                        (staging_stat.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFREG.bits()
+                            && (staging_stat.st_dev, staging_stat.st_ino) == written_id,
+                        "staged credential file was replaced before publication; refusing to publish"
+                    );
+                    let target_name = self.target.as_ref().expect("output entry").as_path();
+                    nix::fcntl::renameat(Some(fd), staging.as_path(), Some(fd), target_name)
+                        .context("publishing --output-secret-to")?;
+                    let published_stat =
+                        fstatat(Some(fd), target_name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                            .context("verifying published credential inode")?;
+                    anyhow::ensure!(
+                        (published_stat.st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFREG.bits()
+                            && (published_stat.st_dev, published_stat.st_ino) == written_id,
+                        "published credential path no longer matches the written credential inode"
+                    );
                     let sync = (|| -> Result<()> {
                         let target = std::fs::OpenOptions::new().read(true).open("/dev/null")?;
                         let raw = RawSecretFd(nix::fcntl::openat(
@@ -1717,6 +1737,9 @@ fn write_key_view(k: &KeyView, json: bool, out: &mut dyn Write) -> Result<()> {
         }
     }
     write_terminal_line(out, format_args!("  created_at: {}", k.created_at))?;
+    if let Some(etag) = &k.etag {
+        write_terminal_line(out, format_args!("  etag:       {etag}"))?;
+    }
     if !k.labels.is_empty() {
         write_terminal_line(out, format_args!("  labels:     {}", KeyLabels(&k.labels)))?;
     }
@@ -2257,6 +2280,15 @@ fn write_pretty_raw_json(input: &str, out: &mut dyn Write) -> Result<()> {
         }
     }
     out.write_all(b"\n")?;
+    Ok(())
+}
+
+fn cmd_config_etag(c: &Client, json: bool) -> Result<()> {
+    let etag = c.config_etag()?;
+    if json {
+        return print_json(&serde_json::json!({ "etag": etag }));
+    }
+    human_println!("{etag}");
     Ok(())
 }
 

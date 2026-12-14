@@ -1860,6 +1860,7 @@ fn if_match_and_interrupted_body_and_idempotency_conflict_semantics() {
         let mut seen = Vec::new();
         let in_flight = r#"{"code":"BUSBAR-0001","error":{"code":"conflict","reason":"idempotency_in_flight","message":"secret-canary-do-not-echo","request_id":"req_1","retryable":true,"details":{}}}"#;
         let mismatch = r#"{"code":"BUSBAR-0002","error":{"code":"conflict","reason":"idempotency_mismatch","message":"secret-canary-do-not-echo","request_id":"req_2","retryable":false,"details":{}}}"#;
+        let stale = r#"{"code":"BUSBAR-0003","error":{"code":"version_conflict","reason":"stale_if_match","message":"secret-canary-do-not-echo","request_id":"req_3","retryable":false,"details":{}}}"#;
         let responses = [
             // 1. Truncated 200 body on rotate_key with --idempotency-key -> must advise replay.
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52\r\nConnection: close\r\n\r\n{\"id\":\"vk_1\",\"token\":\"bbk_trun".to_string(),
@@ -1875,10 +1876,22 @@ fn if_match_and_interrupted_body_and_idempotency_conflict_semantics() {
                 mismatch.len(),
                 mismatch
             ),
-            // 4. DELETE with --if-match receiving 412 Precondition Failed.
-            "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
-            // 5. DELETE receiving 428 Precondition Required.
+            // 4. DELETE with stale --if-match receives Busbar 1.6.0's 409 version_conflict (NOT uncertain).
+            format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                stale.len(),
+                stale
+            ),
+            // 5. POST /config/apply with stale --if-match receives 409 version_conflict.
+            format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                stale.len(),
+                stale
+            ),
+            // 6. DELETE receiving 428 Precondition Required.
             "HTTP/1.1 428 Precondition Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            // 7. GET /config returning ETag header verbatim.
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"dep_0123456789abcdef0123456789abcdef.7\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
         ];
         for reply in responses {
             let (mut stream, _) = listener.accept().unwrap();
@@ -1929,16 +1942,37 @@ fn if_match_and_interrupted_body_and_idempotency_conflict_semantics() {
     );
     assert!(!rendered.contains("secret-canary"), "{rendered}");
 
-    // 4. DELETE sends If-Match and reports 412 Precondition Failed clearly.
-    let err = client.delete_key("vk_1").expect_err("412 must fail");
+    // 4. DELETE with stale --if-match reports definite 409 version_conflict (never uncertain).
+    let err = client
+        .delete_key("vk_1")
+        .expect_err("409 version_conflict must fail");
     let rendered = format!("{err:#}");
-    assert!(rendered.contains("precondition failed"), "{rendered}");
+    assert!(rendered.contains("version conflict"), "{rendered}");
+    assert!(rendered.contains("nothing changed"), "{rendered}");
     assert!(rendered.contains("--if-match"), "{rendered}");
+    assert!(
+        !rendered.contains("uncertain"),
+        "stale 409 must not be reported as uncertain: {rendered}"
+    );
+    assert!(!rendered.contains("secret-canary"), "{rendered}");
 
-    // 5. 428 Precondition Required reports --if-match requirement.
+    // 5. POST /config/apply with stale --if-match reports definite 409 version_conflict.
+    let err = client
+        .config_apply(br#"{"config":{}}"#.to_vec())
+        .expect_err("409 version_conflict on config apply must fail");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("version conflict"), "{rendered}");
+    assert!(rendered.contains("nothing changed"), "{rendered}");
+    assert!(!rendered.contains("secret-canary"), "{rendered}");
+
+    // 6. 428 Precondition Required reports --if-match requirement.
     let err = client.delete_key("vk_1").expect_err("428 must fail");
     let rendered = format!("{err:#}");
     assert!(rendered.contains("requires an --if-match"), "{rendered}");
+
+    // 7. GET /config ETag is returned verbatim.
+    let etag = client.config_etag().unwrap();
+    assert_eq!(etag, "\"dep_0123456789abcdef0123456789abcdef.7\"");
 
     let seen = worker.join().unwrap();
     assert!(
@@ -1946,4 +1980,31 @@ fn if_match_and_interrupted_body_and_idempotency_conflict_semantics() {
         "DELETE /keys/vk_1 must send If-Match header: {}",
         seen[3]
     );
+    assert!(
+        seen[4].contains("if-match: \"gen-7\""),
+        "POST /config/apply must send If-Match header: {}",
+        seen[4]
+    );
+    assert!(
+        !seen[6].contains("if-match:"),
+        "read-only GET /config must not send If-Match: {}",
+        seen[6]
+    );
+}
+
+#[test]
+fn read_bounded_enforces_end_to_end_deadline_across_slow_chunks() {
+    struct SlowReader(usize);
+    impl std::io::Read for SlowReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(15));
+            self.0 += 1;
+            buf[0] = b'x';
+            Ok(1)
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(40);
+    let err = read_bounded(SlowReader(0), 1024, 16, Some(deadline))
+        .expect_err("slow chunked body exceeding end-to-end deadline must time out");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
 }

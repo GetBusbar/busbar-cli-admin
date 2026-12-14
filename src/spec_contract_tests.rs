@@ -18,17 +18,12 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
         "plugins_loaded",
         "not rendered in concise info view",
     ),
-    // Key views (KeyView / CreatedKeyView / RotatedKeyView): audit/ETag/lifecycle metadata is
+    // Key views (KeyView / CreatedKeyView / RotatedKeyView): audit/lifecycle metadata is
     // intentionally omitted from the compact CLI key tables and views.
     (
         "KeyView",
         "expires_at",
         "expiry is shown on mint/rotate; table focuses on state/group/pools",
-    ),
-    (
-        "KeyView",
-        "etag",
-        "optimistic concurrency token not rendered",
     ),
     ("KeyView", "minted_by", "audit provenance not rendered"),
     ("KeyView", "minted_via", "audit provenance not rendered"),
@@ -526,6 +521,7 @@ fn sample_key_view() -> KeyView {
         state: "active".into(),
         enabled: true,
         created_at: 0,
+        etag: Some("\"k-1\"".into()),
         grants,
     }
 }
@@ -1169,6 +1165,20 @@ fn check_client_operations(spec: &serde_json::Value) -> Result<(), String> {
                     op.resp_status
                 )
             })?;
+        if op.path == "/api/v1/admin/config" && op.method == "get" {
+            let etag_header = resp.pointer("/headers/ETag/schema").ok_or_else(|| {
+                "GET /api/v1/admin/config (200): missing ETag response header".to_string()
+            })?;
+            if !schema_accepts(
+                spec,
+                etag_header,
+                &serde_json::Value::String("\"dep_0123456789abcdef0123456789abcdef.1\"".into()),
+            ) {
+                return Err(
+                    "GET /api/v1/admin/config (200): ETag response header schema rejects quoted string".to_string(),
+                );
+            }
+        }
         if let Some(resp_name) = op.resp_schema {
             let expected = format!("#/components/schemas/{resp_name}");
             let actual = resp

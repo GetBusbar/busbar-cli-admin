@@ -149,9 +149,11 @@ BUSBAR_PID=$!
 ready=0
 ready_deadline=$(( $(date +%s) + 60 ))
 for _ in $(seq 1 60); do
+  [ "$(date +%s)" -lt "$ready_deadline" ] || break
   kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited before readiness" >&2; exit 1; }
   if "$ADM" info >/dev/null 2>"$WORK/ready.err"; then
     kill -0 "$BUSBAR_PID" 2>/dev/null || { echo "busbar exited during readiness" >&2; exit 1; }
+    [ "$(date +%s)" -le "$ready_deadline" ] || break
     ready=1
     break
   fi
@@ -292,9 +294,16 @@ pass "keys revoke (revoked state persisted)"
 
 # ── keys delete (tombstone) ────────────────────────────────────────────────────────────────────
 TID=$("$ADM" keys create throwaway --json | jq -er '.id')
+"$ADM" keys list --json | jq -e --arg id "$TID" 'any(.items[]; .id == $id)' >/dev/null \
+  || fail "throwaway key did not appear in list before deletion"
 "$ADM" keys delete "$TID" | grep -i "tombstone" >/dev/null || fail "keys delete did not confirm a tombstone"
 "$ADM" keys list --json | jq -e --arg id "$TID" 'all(.items[]; .id != $id)' >/dev/null \
   || fail "deleted key still appears in the list"
+if "$ADM" keys get "$TID" --json > "$WORK/deleted-get.json" 2>/dev/null; then
+  jq -e '.state == "tombstoned"' "$WORK/deleted-get.json" >/dev/null \
+    || fail "deleted key remained readable without tombstoned state"
+fi
+rm -f "$WORK/deleted-get.json"
 pass "keys delete (tombstoned, hidden from list)"
 
 # ── read-only inspects: must exit 0 against a real gateway ─────────────────────────────────────

@@ -57,7 +57,9 @@ case "$1 ${2:-}" in
     ;;
   'keys create')
     case "$3" in
-      throwaway) echo '{"id":"key2"}' ;;
+      throwaway)
+        touch "$CALLER_STATE.throwaway"
+        echo '{"id":"key2"}' ;;
       audit-only)
         if [ "$CALLER_CASE" = no-pools-null ]; then echo '{"id":"audit","allowed_models":null,"allowed_tools":[]}';
         elif [ "$CALLER_CASE" = mint-lost-grants ] || [ "$CALLER_CASE" = discover-missing-p2 ]; then echo '{"id":"audit","allowed_models":[]}';
@@ -66,7 +68,9 @@ case "$1 ${2:-}" in
         printf '{"id":"key'\''1","token":"fixture-original-credential"}\n' ;;
     esac ;;
   'keys get')
-    if [ "${3:-}" = audit ]; then
+    if [ "${3:-}" = key2 ]; then
+      if [ -f "$CALLER_STATE.deleted" ]; then exit 1; else echo '{"id":"key2","state":"active"}'; fi
+    elif [ "${3:-}" = audit ]; then
       # Drop only one of two explicit grant fields to prove partial loss is caught.
       if [ "$CALLER_CASE" = get-lost-grants ] || [ "$CALLER_CASE" = mint-lost-grants ] || [ "$CALLER_CASE" = discover-missing-p2 ]; then echo '{"id":"audit","state":"active","allowed_models":[]}';
       else echo '{"id":"audit","state":"active","allowed_models":[],"allowed_tools":[]}'; fi
@@ -77,7 +81,7 @@ case "$1 ${2:-}" in
     if [ "$CALLER_CASE" = list-lost-grants ] || [ "$CALLER_CASE" = mint-lost-grants ] || [ "$CALLER_CASE" = discover-missing-p2 ]; then
       audit_item='{"id":"audit","allowed_models":[]}'
     fi
-    if [ "$CALLER_CASE" = delete-still-listed ]; then
+    if [ "$CALLER_CASE" = delete-still-listed ] || { [ -f "$CALLER_STATE.throwaway" ] && [ ! -f "$CALLER_STATE.deleted" ]; }; then
       printf '{"items":[{"id":"key'\''1"},%s,{"id":"key2"}]}\n' "$audit_item"
     else
       printf '{"items":[{"id":"key'\''1"},%s]}\n' "$audit_item"
@@ -89,7 +93,9 @@ case "$1 ${2:-}" in
   'keys revoke')
     [ "$CALLER_CASE" = revoke-no-effect ] || touch "$CALLER_STATE.revoked"
     echo 'revoked'; emit_padding ;;
-  'keys delete') echo 'tombstone'; emit_padding ;;
+  'keys delete')
+    [ "$CALLER_CASE" = delete-still-listed ] || touch "$CALLER_STATE.deleted"
+    echo 'tombstone'; emit_padding ;;
   'hooks list'|'plugins list') echo '{}' ;;
   'config version')
     # Distinct durable generation (10 -> 11) vs process-local version (1 -> 2).

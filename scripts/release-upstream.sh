@@ -22,14 +22,18 @@ current_branch=$(git -C "$ROOT" symbolic-ref --quiet --short HEAD || true)
 [ "$current_branch" = "main" ] || {
   echo "release-upstream.sh must run from main (got: ${current_branch:-detached})" >&2; exit 1;
 }
-# A release commit must never clobber or include pre-existing dirty edits.
-git -C "$ROOT" diff --cached --quiet || {
+# A release commit must never clobber or include pre-existing dirty edits or hidden index flags.
+hidden_index=$(git -C "$ROOT" -c core.fsmonitor=false -c core.ignoreStat=false ls-files -v | grep -v '^H ' || true)
+[ -z "$hidden_index" ] || {
+  echo "hidden index flags (assume-unchanged or skip-worktree) must be cleared before releasing" >&2; exit 1;
+}
+git -C "$ROOT" -c core.fsmonitor=false -c core.ignoreStat=false diff --cached --quiet || {
   echo "staged changes must be unstaged before releasing" >&2; exit 1;
 }
-git -C "$ROOT" diff --quiet || {
+git -C "$ROOT" -c core.fsmonitor=false -c core.ignoreStat=false diff --quiet || {
   echo "tracked changes must be committed or otherwise preserved before releasing" >&2; exit 1;
 }
-untracked_inputs=$(git -C "$ROOT" ls-files --others --exclude=/target/)
+untracked_inputs=$(git -C "$ROOT" -c core.fsmonitor=false -c core.untrackedCache=false ls-files --others --exclude=/target/)
 [ -z "$untracked_inputs" ] || {
   echo "untracked inputs outside /target/ must be preserved outside the release checkout before releasing" >&2; exit 1;
 }

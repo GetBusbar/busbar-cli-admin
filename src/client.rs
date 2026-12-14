@@ -206,8 +206,20 @@ pub(crate) fn plugin_upload_body(
 
 /// Header the admin plane authenticates on (the API also accepts `Authorization: Bearer <token>`).
 const X_ADMIN_TOKEN: &str = "x-admin-token";
+/// Header carrying a caller-supplied replay key for mutating admin operations (Busbar 1.6.0).
+const IDEMPOTENCY_KEY: &str = "idempotency-key";
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
 const ADMIN_PREFIX: &str = "/api/v1/admin";
 const MAX_PEM_BYTES: u64 = 1024 * 1024;
+
+/// Validate an `Idempotency-Key` value against the Busbar 1.6.0 OpenAPI contract
+/// (`1..=128` ASCII bytes matching `^[A-Za-z0-9._:-]+$`).
+pub fn is_valid_idempotency_key(key: &str) -> bool {
+    (1..=MAX_IDEMPOTENCY_KEY_BYTES).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
 
 /// TLS / transport knobs, mirroring the Terraform provider (`insecure`, `ca_cert_pem`,
 /// `client_cert_pem` + `client_key_pem`) for parity — here the cert inputs are file paths.
@@ -223,6 +235,7 @@ pub struct Tls<'a> {
 pub struct Client {
     http: HttpClient,
     endpoint: String,
+    idempotency_key: Option<HeaderValue>,
 }
 
 /// TCP + TLS connect deadline so dead or blackholed gateways fail predictably without starving
@@ -230,6 +243,9 @@ pub struct Client {
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default total request timeout for ordinary metadata, key, and status calls.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cumulative timeout budget across all pages of `GET /kinds?category=plane` grant discovery so
+/// slow paginated responses cannot stall `keys create` indefinitely before minting.
+const MAX_GRANT_DISCOVERY_BUDGET: Duration = Duration::from_secs(60);
 /// Extended transfer timeout for large JSON uploads (plugin tarballs up to 128 MiB / ~171 MiB
 /// base64 and config applies up to 32 MiB) so legitimate installs over slower links do not abort
 /// mid-transfer as uncertain mutations.
@@ -374,7 +390,33 @@ impl Client {
         }
 
         let http = builder.build().context("building the HTTP client")?;
-        Ok(Self { http, endpoint })
+        Ok(Self {
+            http,
+            endpoint,
+            idempotency_key: None,
+        })
+    }
+
+    /// Attach a caller-supplied `Idempotency-Key` header to mutating requests so uncertain
+    /// mutations (including `keys create` and `keys rotate`) can be safely replayed with identical
+    /// request bytes to recover the original response within the gateway's replay window.
+    pub fn with_idempotency_key(mut self, key: &str) -> Result<Self> {
+        anyhow::ensure!(
+            is_valid_idempotency_key(key),
+            "--idempotency-key must be 1..={MAX_IDEMPOTENCY_KEY_BYTES} ASCII characters matching ^[A-Za-z0-9._:-]+$"
+        );
+        let value = HeaderValue::from_str(key)
+            .context("--idempotency-key contains characters invalid for an HTTP header")?;
+        self.idempotency_key = Some(value);
+        Ok(self)
+    }
+
+    fn uncertain_mutation_context(&self) -> &'static str {
+        if self.idempotency_key.is_some() {
+            "mutation outcome is uncertain; retry with the same --idempotency-key and identical arguments to replay the original response within the gateway's replay window, or inspect gateway state first"
+        } else {
+            "mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly"
+        }
     }
 
     fn url(&self, rel: &str) -> String {
@@ -386,7 +428,12 @@ impl Client {
     }
 
     /// Execute a prepared request, mapping transport + HTTP errors onto helpful messages.
-    fn execute(&self, req: RequestBuilder, mutation: bool, rel: &str) -> Result<Response> {
+    fn execute(&self, mut req: RequestBuilder, mutation: bool, rel: &str) -> Result<Response> {
+        if mutation {
+            if let Some(key) = &self.idempotency_key {
+                req = req.header(IDEMPOTENCY_KEY, key.clone());
+            }
+        }
         // Building cannot dispatch a request, so it must never imply an uncertain mutation.
         let request = req.build().map_err(|e| self.transport_error(e))?;
         let method = request.method().clone();
@@ -394,7 +441,7 @@ impl Client {
             let uncertain = mutation && !e.is_connect() && !e.is_builder();
             let error = self.transport_error(e);
             if uncertain {
-                error.context("mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly")
+                error.context(self.uncertain_mutation_context())
             } else {
                 error
             }
@@ -404,7 +451,7 @@ impl Client {
             // A 5xx (often a proxy's 502/504) can follow a mutation the gateway already
             // committed; only a 4xx is a definite refusal.
             if mutation && status.is_server_error() {
-                error.context("mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly")
+                error.context(self.uncertain_mutation_context())
             } else {
                 error
             }
@@ -442,7 +489,10 @@ impl Client {
             if let Some(message) = Self::committed_mutation(resp, method, rel) {
                 return Err(anyhow!(message));
             }
-            return Err(anyhow!("gateway returned {status}; response body withheld because it may contain credentials; mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly"));
+            return Err(anyhow!(
+                "gateway returned {status}; response body withheld because it may contain credentials; {}",
+                self.uncertain_mutation_context()
+            ));
         }
         let msg = match status {
             StatusCode::UNAUTHORIZED => format!("admin token rejected ({status})"),
@@ -728,6 +778,7 @@ impl Client {
     pub fn plane_grant_fields(&self) -> Result<Vec<String>> {
         const MAX_PLANE_GRANT_FIELDS: usize = 4096;
         const MAX_CURSOR_BYTES: usize = 4096;
+        let deadline = std::time::Instant::now() + MAX_GRANT_DISCOVERY_BUDGET;
         let mut seen_fields = std::collections::BTreeSet::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::BTreeSet::new();
@@ -735,9 +786,19 @@ impl Client {
         loop {
             anyhow::ensure!(pages < 100, "GET /kinds pagination exceeded 100 pages");
             pages += 1;
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "GET /kinds pagination exceeded {}s cumulative timeout",
+                        MAX_GRANT_DISCOVERY_BUDGET.as_secs()
+                    )
+                })?;
             let mut req = self
                 .http
                 .get(self.url("/kinds"))
+                .timeout(remaining.min(DEFAULT_REQUEST_TIMEOUT))
                 .query(&[("category", "plane")]);
             if let Some(ref c) = cursor {
                 req = req.query(&[("cursor", c.as_str())]);

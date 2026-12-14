@@ -1747,3 +1747,83 @@ fn plane_grant_fields_stops_on_repeated_cursor() {
         "client should stop on the first repeated cursor (2 requests, not 100)"
     );
 }
+
+#[test]
+fn idempotency_key_validation_and_mutation_header_semantics() {
+    use std::io::{Read as _, Write as _};
+
+    // Invalid keys must be refused locally before any network traffic.
+    let too_long = "a".repeat(129);
+    for bad in ["", "has space", "bad/slash", "bad\r\nheader", &too_long] {
+        let base = Client::new("http://127.0.0.1:1", "token", Tls::default()).unwrap();
+        let err = base
+            .with_idempotency_key(bad)
+            .err()
+            .expect("invalid idempotency key must be rejected");
+        assert!(err.to_string().contains("--idempotency-key"), "{err}");
+    }
+
+    // Valid key must ride on mutating requests (POST /keys/{id}/rotate) and NOT on read-only
+    // requests (GET /info, GET /kinds?category=plane), and an uncertain 5xx must advise replay
+    // with the same --idempotency-key.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let responses = [
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 36\r\nConnection: close\r\n\r\n{\"items\":[],\"next_cursor\":null}     ",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52\r\nConnection: close\r\n\r\n{\"id\":\"vk_1\",\"name\":\"svc\",\"token\":\"bbk_rotated_123\"}",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ];
+        for reply in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            seen.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+        seen
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key("op-2026_01:key.1")
+        .unwrap();
+
+    // 1. Read-only GET /kinds must NOT carry Idempotency-Key.
+    assert!(client.plane_grant_fields().unwrap().is_empty());
+
+    // 2. Mutating POST /keys/{id}/rotate MUST carry Idempotency-Key.
+    let rotated = client.rotate_key("vk_1").unwrap();
+    assert_eq!(rotated.token.as_ref().unwrap().expose(), "bbk_rotated_123");
+
+    // 3. Uncertain 5xx on a mutation with --idempotency-key must guide safe replay.
+    let err = client
+        .rotate_key("vk_1")
+        .expect_err("503 on rotate must fail");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("retry with the same --idempotency-key"),
+        "expected safe replay guidance, got: {rendered}"
+    );
+
+    let seen = worker.join().unwrap();
+    assert!(
+        !seen[0].contains("idempotency-key:"),
+        "read-only GET /kinds must not send Idempotency-Key: {}",
+        seen[0]
+    );
+    assert!(
+        seen[1].contains("idempotency-key: op-2026_01:key.1"),
+        "mutating POST /rotate must send Idempotency-Key: {}",
+        seen[1]
+    );
+    assert!(
+        seen[2].contains("idempotency-key: op-2026_01:key.1"),
+        "retried mutating POST /rotate must send Idempotency-Key: {}",
+        seen[2]
+    );
+}

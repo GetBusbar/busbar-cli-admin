@@ -87,21 +87,36 @@ core_head=$(git -C "$CORE" rev-parse -q --verify HEAD 2>/dev/null) || {
   echo "paired core HEAD ($core_head) does not match $CORE_TAG ($core_tag_commit)" >&2; exit 1;
 }
 verify_ssh_signed_tag "$CORE" "$CORE_TAG" "$core_head" "$ALLOWED_SIGNERS" || exit 1
-git -C "$CORE" diff --cached --quiet || {
+core_hidden_index=$(git -C "$CORE" -c core.fsmonitor=false -c core.ignoreStat=false ls-files -v | grep -v '^H ' || true)
+[ -z "$core_hidden_index" ] || {
+  echo "paired core checkout has hidden index flags (assume-unchanged or skip-worktree)" >&2; exit 1;
+}
+git -C "$CORE" -c core.fsmonitor=false -c core.ignoreStat=false diff --ignore-submodules=none --cached --quiet || {
   echo "paired core checkout has staged changes" >&2; exit 1;
 }
-git -C "$CORE" diff --quiet || {
+git -C "$CORE" -c core.fsmonitor=false -c core.ignoreStat=false diff --ignore-submodules=none --quiet || {
   echo "paired core checkout has unstaged tracked changes" >&2; exit 1;
 }
-core_untracked=$(git -C "$CORE" ls-files --others --exclude=/target/ --exclude=/dist/default/target/)
+core_untracked=$(git -C "$CORE" -c core.fsmonitor=false -c core.untrackedCache=false ls-files --others --exclude=/target/ --exclude=/dist/default/target/)
 [ -z "$core_untracked" ] || {
   echo "paired core checkout has untracked build inputs outside target/" >&2; exit 1;
 }
 
-paired="$CORE/crates/busbar-core-admin/src/v1/json/openapi.json"
-[ -f "$paired" ] || paired="$CORE/crates/busbar/src/admin/v1/json/openapi.json"
-[ -f "$paired" ] || paired="$CORE/dist/default/openapi.json"
-[ -f "$paired" ] || { echo "paired core OpenAPI document is absent" >&2; exit 1; }
+paired_rel=""
+for candidate in \
+  "crates/busbar-core-admin/src/v1/json/openapi.json" \
+  "crates/busbar/src/admin/v1/json/openapi.json" \
+  "dist/default/openapi.json"; do
+  if [ -f "$CORE/$candidate" ]; then
+    paired_rel=$candidate
+    break
+  fi
+done
+[ -n "$paired_rel" ] || { echo "paired core OpenAPI document is absent" >&2; exit 1; }
+paired="$CORE/$paired_rel"
+git -C "$CORE" show "$core_head:$paired_rel" | cmp -s - "$paired" || {
+  echo "paired core OpenAPI file differs from signed commit $core_head:$paired_rel" >&2; exit 1;
+}
 [ "$(jq -er .info.version "$paired")" = "$pin" ] || {
   echo "paired core spec does not match .busbar-core" >&2; exit 1;
 }

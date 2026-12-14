@@ -1465,30 +1465,32 @@ impl<'a> SecretSink<'a> {
             // Stream through the fixed-capacity zeroizing buffer (never reallocating) with
             // consistent DEL/C1/bidi escaping, and bound non-regular inherited Unix descriptors
             // with a synchronous deadline writer.
-            #[cfg(unix)]
-            let mut deadline_writer;
-            #[cfg(unix)]
-            let out: &mut dyn Write = if staging.is_none()
-                && !self.file.metadata().map(|m| m.is_file()).unwrap_or(false)
             {
-                deadline_writer = DeadlineWriter::new(
-                    &mut self.file,
-                    std::time::Instant::now() + INHERITED_SINK_WRITE_TIMEOUT,
-                    "credential to inherited descriptor",
-                );
-                &mut deadline_writer
-            } else {
-                &mut self.file
-            };
-            #[cfg(not(unix))]
-            let out: &mut dyn Write = &mut self.file;
-            let mut sanitized = JsonSanitizingWriter::new(ZeroizingBufWriter::new(out));
-            serde_json::to_writer_pretty(&mut sanitized, view)
-                .context("writing credential JSON")?;
-            sanitized
-                .write_all(b"\n")
-                .context("writing credential newline")?;
-            sanitized.flush().context("flushing credential output")?;
+                #[cfg(unix)]
+                let mut deadline_writer;
+                #[cfg(unix)]
+                let out: &mut dyn Write = if staging.is_none()
+                    && !self.file.metadata().map(|m| m.is_file()).unwrap_or(false)
+                {
+                    deadline_writer = DeadlineWriter::new(
+                        &mut self.file,
+                        std::time::Instant::now() + INHERITED_SINK_WRITE_TIMEOUT,
+                        "credential to inherited descriptor",
+                    );
+                    &mut deadline_writer
+                } else {
+                    &mut self.file
+                };
+                #[cfg(not(unix))]
+                let out: &mut dyn Write = &mut self.file;
+                let mut sanitized = JsonSanitizingWriter::new(ZeroizingBufWriter::new(out));
+                serde_json::to_writer_pretty(&mut sanitized, view)
+                    .context("writing credential JSON")?;
+                sanitized
+                    .write_all(b"\n")
+                    .context("writing credential newline")?;
+                sanitized.flush().context("flushing credential output")?;
+            }
             if let Some(staging) = &staging {
                 self.file.sync_all().context("syncing credential output")?;
                 let directory = self.directory.as_ref().expect("regular sink directory");

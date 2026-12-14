@@ -153,7 +153,7 @@ publish_release() {
     fi
   fi
   release_tag_object=$(git -C "$ROOT" rev-parse "refs/tags/$release")
-  git -C "$ROOT" push --atomic origin \
+  git -C "$ROOT" -c push.followTags=false push --atomic --no-follow-tags origin \
     "$release_commit:refs/heads/main" \
     "$release_tag_object:refs/tags/$release"
 }

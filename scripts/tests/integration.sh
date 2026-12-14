@@ -43,7 +43,7 @@ emit_padding() {
   awk 'BEGIN { for (i = 0; i < 8192; i++) printf "fixture detail"; print "" }'
 }
 case "$1 ${2:-}" in
-  'info ')
+  'info '|'info --json')
     # Synchronize the simulated old listener with the newly launched child exiting.
     if [ "$CALLER_CASE" = exited ]; then
       while [ ! -f "$CALLER_STATE.pid" ]; do sleep 0.01; done
@@ -51,9 +51,13 @@ case "$1 ${2:-}" in
     elif [ "$CALLER_CASE" = stubborn ]; then
       while [ ! -f "$CALLER_STATE.ready" ]; do sleep 0.01; done
     fi
-    echo 'busbar 1.6.0'
-    # A pipe buffer's worth of trailing output reliably exposes early-closing grep.
-    emit_padding
+    if [ "${2:-}" = "--json" ]; then
+      echo '{"version":"1.6.0","readiness":{"ready":true}}'
+    else
+      echo 'busbar 1.6.0'
+      # A pipe buffer's worth of trailing output reliably exposes early-closing grep.
+      emit_padding
+    fi
     ;;
   'keys create')
     case "$3" in
@@ -69,7 +73,12 @@ case "$1 ${2:-}" in
     esac ;;
   'keys get')
     if [ "${3:-}" = key2 ]; then
-      if [ -f "$CALLER_STATE.deleted" ]; then exit 1; else echo '{"id":"key2","state":"active"}'; fi
+      if [ -f "$CALLER_STATE.deleted" ]; then
+        echo 'error: gateway returned 404 Not Found; response body withheld because it may contain credentials' >&2
+        exit 1
+      else
+        echo '{"id":"key2","state":"active"}'
+      fi
     elif [ "${3:-}" = audit ]; then
       # Drop only one of two explicit grant fields to prove partial loss is caught.
       if [ "$CALLER_CASE" = get-lost-grants ] || [ "$CALLER_CASE" = mint-lost-grants ] || [ "$CALLER_CASE" = discover-missing-p2 ]; then echo '{"id":"audit","state":"active","allowed_models":[]}';

@@ -14,11 +14,11 @@ version number.
 From source (published later on crates.io / as a GitHub release + Homebrew tap):
 
 ```sh
-cargo install --path .
+cargo install --locked --path .
 # FIPS mode (AWS-LC FIPS cryptographic module; mutually exclusive with default non-fips):
-# cargo install --path . --no-default-features --features fips
+# cargo install --locked --path . --no-default-features --features fips
 # or, once published:
-# cargo install busbar-admin
+# cargo install --locked busbar-admin
 ```
 
 The default build uses software AWS-LC (`non-fips`) with hybrid post-quantum TLS key exchange

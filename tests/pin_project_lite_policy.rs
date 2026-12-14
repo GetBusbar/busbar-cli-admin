@@ -1,19 +1,25 @@
 //! Dependency policy (Aikido 66266449): no lockfile of this repository may resolve
 //! `pin-project-lite` below 0.2.19.
 
-fn parse(version: &str) -> (u64, u64, u64) {
-    let mut it = version
-        .split(['.', '-', '+'])
-        .map(|p| p.parse::<u64>().unwrap_or(0));
+fn parse(version: &str) -> (u64, u64, u64, bool) {
+    let without_build = version.split('+').next().unwrap_or("");
+    let (core, is_release) = match without_build.split_once('-') {
+        Some((c, _pre)) => (c, false),
+        None => (without_build, true),
+    };
+    let mut it = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
     (
         it.next().unwrap_or(0),
         it.next().unwrap_or(0),
         it.next().unwrap_or(0),
+        is_release,
     )
 }
 
 #[test]
 fn lockfiles_resolve_pin_project_lite_at_0_2_19_or_newer() {
+    assert!(parse("0.2.19-rc.1") < (0, 2, 19, true));
+    assert!(parse("0.2.19") >= (0, 2, 19, true));
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock");
     let text = std::fs::read_to_string(path).expect("Cargo.lock must exist");
     let mut checked = 0;
@@ -29,8 +35,8 @@ fn lockfiles_resolve_pin_project_lite_at_0_2_19_or_newer() {
             .trim_start_matches("version = ")
             .trim_matches('"');
         assert!(
-            parse(version) >= (0, 2, 19),
-            "Cargo.lock resolves pin-project-lite {version}; 0.2.19 or newer is required"
+            parse(version) >= (0, 2, 19, true),
+            "Cargo.lock resolves pin-project-lite {version}; 0.2.19 or newer (non-prerelease) is required"
         );
         checked += 1;
     }

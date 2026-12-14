@@ -27,6 +27,15 @@ variables:
   BUSBAR_POOL_SUFFIX: ""   # default for MRs and before the protected group variable exists; the protected group variable (infra gitlab/ pool_suffix.tf) overrides it on protected refs
   GIT_DEPTH: "1"
 
+# Unprotected-ref tag templates: jobs inherit tags via `extends:` (no direct job-level `tags:`) so
+# `.gitlab/ci/protected-unix-guard.yml` overrides them with literal `*-protected` tags on protected
+# non-MR refs regardless of project/pipeline variable overrides.
+.tag-linux:
+  tags: ["linux${BUSBAR_POOL_SUFFIX}"]
+
+.tag-nix:
+  tags: ["nix${BUSBAR_POOL_SUFFIX}"]
+
 rust-check:
   variables:
     DISPATCH_JOB_SIZE: M # native compile job: honest host RAM admission charge
@@ -55,7 +64,7 @@ rust-check:
 
 # Real FIPS-only build & provider test gate (runs on Linux where cmake/go for aws-lc-fips-sys live).
 rust-fips-check:
-  tags: ["linux${BUSBAR_POOL_SUFFIX}"]
+  extends: .tag-linux
   variables:
     DISPATCH_JOB_SIZE: M
   cache:
@@ -80,15 +89,17 @@ rust-fips-check:
 # ("-protected" on protected refs, empty elsewhere), so a class tag is written "native${BUSBAR_POOL_SUFFIX}".
 ci-pool-tags:
   stage: check
-  tags: ["nix${BUSBAR_POOL_SUFFIX}"]
+  extends: .tag-nix
   interruptible: true
   script:
     - |
       awk '
+        /^\.tag-nix:/ { tmpl = 1; next }
+        /^[^[:space:]#]/ { tmpl = 0 }
+        tmpl && /^  tags: \["nix\$\{BUSBAR_POOL_SUFFIX\}"\]/ { tmpl_ok = 1 }
         /^ci-pool-tags:/ { guard = 1; next }
-        /^[^[:space:]#]/ { guard = 0 }
-        guard && /^  tags: \["nix\$\{BUSBAR_POOL_SUFFIX\}"\]/ { unix = 1 }
-        END { if (!unix) { print "ci-pool-tags requires the Unix pool for its ref"; exit 1 } }
+        guard && /^  extends: \.tag-nix$/ { uses = 1 }
+        END { if (!tmpl_ok || !uses) { print "ci-pool-tags requires the Unix pool for its ref"; exit 1 } }
       ' .gitlab-ci.yml
     - bash scripts/ci/check-pool-tags.sh .gitlab-ci.yml
     - |   # a literal unprotected class tag (native, linux, x86) in this repository's CI YAML is refused

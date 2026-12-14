@@ -1207,14 +1207,14 @@ fn inherited_secret_fd(path: &Path) -> Result<Option<std::os::fd::RawFd>> {
 }
 
 #[cfg(unix)]
-fn is_dev_null_metadata(meta: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-    std::fs::metadata("/dev/null").is_ok_and(|null_meta| {
-        (meta.dev() == null_meta.dev() && meta.ino() == null_meta.ino())
-            || (meta.file_type().is_char_device()
-                && null_meta.file_type().is_char_device()
-                && meta.rdev() == null_meta.rdev())
-    })
+fn is_discarding_secret_sink(file: &std::fs::File, meta: &std::fs::Metadata) -> bool {
+    use std::io::IsTerminal as _;
+    use std::os::unix::fs::FileTypeExt as _;
+    // Reject every non-TTY character device (/dev/null, /dev/zero, /dev/full, etc.) as well as
+    // block devices and directories; valid secret sinks are regular files, pipes/FIFOs, sockets,
+    // or interactive terminals.
+    let ft = meta.file_type();
+    (ft.is_char_device() && !file.is_terminal()) || ft.is_block_device() || ft.is_dir()
 }
 
 #[cfg(unix)]
@@ -1225,9 +1225,11 @@ fn duplicate_secret_fd(path: &Path) -> Result<std::fs::File> {
     let file = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
     duplicate_onto(source, &file)?;
     anyhow::ensure!(
-        !file.metadata().is_ok_and(|m| is_dev_null_metadata(&m)),
-        "inherited secret descriptor points to /dev/null; refusing to discard once-shown \
-         credential"
+        !file
+            .metadata()
+            .is_ok_and(|m| is_discarding_secret_sink(&file, &m)),
+        "inherited secret descriptor points to a non-terminal device or directory; refusing to \
+         discard once-shown credential"
     );
     Ok(file)
 }
@@ -2039,10 +2041,12 @@ impl BoundedStdout {
             let meta = file.metadata().ok();
             if stdout_holds_secret {
                 anyhow::ensure!(
-                    !meta.as_ref().is_some_and(is_dev_null_metadata),
-                    "stdout points to /dev/null (or was closed at startup); refusing to \
-                     discard once-shown credential (pass --output-secret-to or redirect stdout \
-                     to a real sink)"
+                    !meta
+                        .as_ref()
+                        .is_some_and(|m| is_discarding_secret_sink(&file, m)),
+                    "stdout points to a non-terminal device or directory (e.g. /dev/null, \
+                     /dev/zero, or closed at startup); refusing to discard once-shown credential \
+                     (pass --output-secret-to or redirect stdout to a real sink)"
                 );
             }
             let non_regular = if meta.is_some_and(|m| m.is_file()) {

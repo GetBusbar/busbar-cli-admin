@@ -523,13 +523,38 @@ fn secret_publication_preserves_write_only_parent_support_and_private_mode() {
     })();
     // Restore traversal/read access before assertions, even on publication failure.
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let temporary = outcome.unwrap();
-    assert!(!temporary.exists());
-    assert!(std::fs::read_to_string(&path).unwrap().contains(CANARY));
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    let assert_published = |temporary: std::path::PathBuf| {
+        assert!(!temporary.exists());
+        assert!(std::fs::read_to_string(&path).unwrap().contains(CANARY));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    };
+    if SinkDirectory::search_handle_flag() != 0 {
+        assert_published(outcome.unwrap());
+    } else {
+        // Targets without O_PATH/O_SEARCH open the parent directory with read access, so a
+        // non-readable 0o300 parent fails cleanly with PermissionDenied for unprivileged callers.
+        match outcome {
+            Ok(temporary) => assert_published(temporary),
+            Err(err) => {
+                assert!(
+                    err.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+                    }),
+                    "expected PermissionDenied on write-only parent without search-only handles: {err:#}"
+                );
+                assert!(!path.exists());
+                let mut sink = SecretSink::open(&path).unwrap();
+                let temporary = sink.temporary.clone().unwrap();
+                sink.write(&created()).unwrap();
+                assert_published(temporary);
+            }
+        }
+    }
     std::fs::remove_dir_all(directory).unwrap();
 }
 

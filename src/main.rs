@@ -1099,38 +1099,49 @@ struct SinkDirectory {
 }
 
 impl SinkDirectory {
+    #[cfg(unix)]
+    fn search_handle_flag() -> nix::libc::c_int {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            nix::fcntl::OFlag::O_PATH.bits()
+        }
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "illumos",
+            target_os = "solaris",
+            target_os = "fuchsia",
+            target_os = "emscripten",
+            target_os = "aix"
+        ))]
+        {
+            nix::fcntl::OFlag::O_SEARCH.bits()
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "illumos",
+            target_os = "solaris",
+            target_os = "fuchsia",
+            target_os = "emscripten",
+            target_os = "aix"
+        )))]
+        {
+            0
+        }
+    }
+
     fn open(path: &Path) -> Result<Self> {
         #[cfg(unix)]
         {
             use nix::fcntl::OFlag;
             use std::os::unix::fs::OpenOptionsExt as _;
             let flags = OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let search = OFlag::O_PATH.bits();
-            #[cfg(any(
-                target_vendor = "apple",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "illumos",
-                target_os = "solaris",
-                target_os = "fuchsia",
-                target_os = "emscripten",
-                target_os = "aix"
-            ))]
-            let search = OFlag::O_SEARCH.bits();
-            #[cfg(not(any(
-                target_os = "linux",
-                target_os = "android",
-                target_vendor = "apple",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "illumos",
-                target_os = "solaris",
-                target_os = "fuchsia",
-                target_os = "emscripten",
-                target_os = "aix"
-            )))]
-            let search = 0;
+            let search = Self::search_handle_flag();
             let open = |extra| {
                 std::fs::OpenOptions::new()
                     .read(true)

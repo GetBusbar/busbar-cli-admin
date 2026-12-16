@@ -133,7 +133,7 @@ case "$1 ${2:-}" in
     jq -e '
       (.config | has("version") | not) and
       ((.config.auth.signing_key.file | type == "string") and (.config.auth.signing_key.file | length > 0)) and
-      (.config["identity-providers"]["admin-tokens"].token == {env: "BUSBAR_ADMIN_TOKEN"}) and
+      (.config["identity-providers"]["admin-tokens"].settings == {sha256: "${BUSBAR_ADMIN_TOKEN_SHA256}"}) and
       (.config.models["apply-proof"] == {provider: "mock"}) and
       (.providers.mock.protocol == "anthropic") and
       (.providers.mock.api_key == {env: "MOCK_KEY"}) and

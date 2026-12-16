@@ -76,6 +76,7 @@ sha256_hex() {
     shasum -a 256 | awk '{print $1}'
   fi
 }
+export BUSBAR_ADMIN_TOKEN_SHA256="$(printf '%s' "$BUSBAR_ADMIN_TOKEN" | sha256_hex)"
 
 cat > "$BUSBAR_PROVIDERS" <<EOF
 mock:
@@ -94,7 +95,7 @@ fi
 [ -s "$WORK/signing.key" ] || { echo "--generate-signing-key produced no key" >&2; exit 1; }
 # ── admin-auth config grammar ─────────────────────────────────────────────────────────────────
 # The admin-token provider is defined once under top-level `identity-providers:` and referenced by
-# BARE NAME from `auth.admin_auth:`. The 1.6.0 operator credential is `token:` on the
+# BARE NAME from `auth.admin_auth:`. The 1.6.0 operator credential is `settings.sha256` on the
 # `admin-tokens` definition, which requires a distribution that links the admin-tokens plugin
 # (dist/default, which release qualification builds when present).
 write_config() {
@@ -110,7 +111,7 @@ write_config() {
       auth: {chain: ["keys"], signing_key: {file: $signing_key}, admin_auth: ["admin-tokens"]},
       providers: {mock: {api_key: {env: "MOCK_KEY"}}},
       models: {m: {provider: "mock"}},
-      "identity-providers": {"admin-tokens": {module: "admin-tokens", token: {env: "BUSBAR_ADMIN_TOKEN"}}},
+      "identity-providers": {"admin-tokens": {module: "admin-tokens", settings: {sha256: "${BUSBAR_ADMIN_TOKEN_SHA256}"}}},
       store: {module: "memory"}
     }' > "$BUSBAR_CONFIG"
   # A visible topology change proves the returned acknowledgement was actually installed.
@@ -237,7 +238,7 @@ discover_plane_grant_fields() {
       encoded=$(jq -rn --arg c "$cursor" '$c | @uri')
       url="${url}&cursor=${encoded}"
     fi
-    if ! printf 'header = "x-admin-token: %s"\n' "$BUSBAR_ADMIN_TOKEN" |
+    if ! printf 'header = "Authorization: Bearer %s"\n' "$BUSBAR_ADMIN_TOKEN" |
          curl -fsS --noproxy '*' --connect-timeout 10 --max-time 30 --config - "$url" > "$WORK/kinds-plane.json"; then
       rm -f "$WORK/kinds-plane.json" "$seen_file" "$fields_file"
       fail "failed to discover plane grant fields from GET /api/v1/admin/kinds?category=plane"

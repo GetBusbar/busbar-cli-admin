@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Refuse any literal unprotected class tag (native, nix, linux, x86) anywhere under a `tags` key
-# in a GitLab CI YAML file, using Ruby's libyaml AST parser (Psych.parse_stream) so quoted keys,
-# flow mappings, explicit keys, anchors/aliases, merge keys, duplicate keys, multi-document
-# streams, and multiline sequences are all parsed according to YAML semantics without
-# deserializing Ruby objects.
+# Refuse any retired *-protected runner tag or BUSBAR_POOL_SUFFIX interpolation anywhere under a
+# `tags` key in a GitLab CI YAML file, using Ruby's libyaml AST parser (Psych.parse_stream) so
+# quoted keys, flow mappings, explicit keys, anchors/aliases, merge keys, duplicate keys,
+# multi-document streams, and multiline sequences are all parsed according to YAML semantics
+# without deserializing Ruby objects.
 set -euo pipefail
 TARGET=${1:-.gitlab-ci.yml}
 command -v ruby >/dev/null 2>&1 || {
@@ -14,7 +14,7 @@ ruby -rpsych -e '
   path = ARGV[0]
   raw = File.read(path)
   stream = Psych.parse_stream(raw, filename: path)
-  unprotected = /\A(native|nix|linux|x86)\z/
+  retired = /(-protected\z|\$\{?BUSBAR_POOL_SUFFIX\}?)/
   bad = []
 
   stream.children.each_with_index do |doc, doc_idx|
@@ -43,7 +43,7 @@ ruby -rpsych -e '
       case node
       when Psych::Nodes::Scalar
         s = node.value.to_s.strip
-        bad << "#{path}: #{loc} = #{s.inspect}" if unprotected.match?(s)
+        bad << "#{path}: #{loc} = #{s.inspect}" if retired.match?(s)
       when Psych::Nodes::Sequence
         node.children.each_with_index do |item, idx|
           check_tag_node.call(item, "#{loc}[#{idx}]", seen)
@@ -89,7 +89,7 @@ ruby -rpsych -e '
   end
 
   unless bad.empty?
-    warn "FAIL: protected-ref pipelines would run these on an unprotected runner (write the tag with the BUSBAR_POOL_SUFFIX suffix):"
+    warn "FAIL: retired -protected runner tags and BUSBAR_POOL_SUFFIX are forbidden (use base tags like native, linux, nix):"
     bad.each { |b| warn b }
     exit 1
   end

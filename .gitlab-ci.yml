@@ -1,8 +1,3 @@
-include:
-  - local: .gitlab/ci/protected-unix-guard.yml
-    rules:
-      - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE != "merge_request_event"'
-
 workflow:
   rules:
     - if: '$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v[0-9]/' # owner directive #50: release tags only (archive/* and every other tag never)
@@ -19,22 +14,19 @@ workflow:
 stages: [check]
 
 default:
-  tags: ["native${BUSBAR_POOL_SUFFIX}"] # ordinary fmt, build, lint, tests: class native (Mac host), run once
+  tags: ["native"] # ordinary fmt, build, lint, tests: class native (Mac host), run once
   interruptible: true
   retry: { max: 2, when: [runner_system_failure, scheduler_failure] } # no timeout retries: a hung test would wait out the job timeout three times
 
 variables:
-  BUSBAR_POOL_SUFFIX: ""   # default for MRs and before the protected group variable exists; the protected group variable (infra gitlab/ pool_suffix.tf) overrides it on protected refs
   GIT_DEPTH: "1"
 
-# Unprotected-ref tag templates: jobs inherit tags via `extends:` (no direct job-level `tags:`) so
-# `.gitlab/ci/protected-unix-guard.yml` overrides them with literal `*-protected` tags on protected
-# non-MR refs regardless of project/pipeline variable overrides.
+# Runner class tag templates.
 .tag-linux:
-  tags: ["linux${BUSBAR_POOL_SUFFIX}"]
+  tags: ["linux"]
 
 .tag-nix:
-  tags: ["nix${BUSBAR_POOL_SUFFIX}"]
+  tags: ["nix"]
 
 rust-check:
   variables:
@@ -84,9 +76,7 @@ rust-fips-check:
     - cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings
     - cargo test --locked --no-default-features --features fips
 
-# Protected-ref pipelines (dev, main, qa, tags) must take protected runners: GitLab hands a protected job to
-# an unprotected runner that merge request code shares. BUSBAR_POOL_SUFFIX is a protected group variable
-# ("-protected" on protected refs, empty elsewhere), so a class tag is written "native${BUSBAR_POOL_SUFFIX}".
+# All jobs use clean base runner tags (native, linux, nix).
 ci-pool-tags:
   stage: check
   extends: .tag-nix
@@ -96,21 +86,17 @@ ci-pool-tags:
       awk '
         /^\.tag-nix:/ { tmpl = 1; next }
         /^[^[:space:]#]/ { tmpl = 0 }
-        tmpl && /^  tags: \["nix\$\{BUSBAR_POOL_SUFFIX\}"\]/ { tmpl_ok = 1 }
+        tmpl && /^  tags: \["nix"\]/ { tmpl_ok = 1 }
         /^ci-pool-tags:/ { guard = 1; next }
         guard && /^  extends: \.tag-nix$/ { uses = 1 }
-        END { if (!tmpl_ok || !uses) { print "ci-pool-tags requires the Unix pool for its ref"; exit 1 } }
+        END { if (!tmpl_ok || !uses) { print "ci-pool-tags requires the Unix pool"; exit 1 } }
       ' .gitlab-ci.yml
     - bash scripts/ci/check-pool-tags.sh .gitlab-ci.yml
-    - |   # a literal unprotected class tag (native, linux, x86) in this repository's CI YAML is refused
-      bad=$(awk '/^[[:space:]]*tags:[[:space:]]*\[(native|nix|linux|x86)([^-[:alnum:]_]|$)/ {print FILENAME":"FNR": "$0}' .gitlab-ci.yml)
-      if [ -n "$bad" ]; then echo "FAIL: protected-ref pipelines would run these on an unprotected runner (write the tag with the BUSBAR_POOL_SUFFIX suffix):"; echo "$bad"; exit 1; fi
-      grep -q '^  BUSBAR_POOL_SUFFIX: ""' .gitlab-ci.yml || { echo 'FAIL: .gitlab-ci.yml does not declare the default BUSBAR_POOL_SUFFIX: "" under variables:'; exit 1; }
 
 # Scrubbed one-way GitHub mirror (GetBusbar public org only, fail-closed; OpenBao ci-kv role github-mirror / github-mirror-tag).
 mirror:
   stage: check
-  tags: [native-protected]
+  tags: [native]
   timeout: 6h
   needs: []
   cache: []

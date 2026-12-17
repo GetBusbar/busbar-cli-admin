@@ -67,11 +67,10 @@ fn shared_fd1_and_fd2_secret_sinks_behave_as_documented() {
 
     // 1. --json --output-secret-to /dev/fd/1: exactly one JSON document on stdout, empty stderr.
     let out1 = Command::new(env!("CARGO_BIN_EXE_busbar-admin"))
+        .env("BUSBAR_ADMIN_TOKEN", "adm")
         .args([
             "--endpoint",
             &endpoint,
-            "--token",
-            "adm",
             "--json",
             "keys",
             "create",

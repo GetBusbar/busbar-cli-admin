@@ -17,7 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use anyhow::{anyhow, Context, Result};
 use reqwest::blocking::{Client as HttpClient, RequestBuilder, Response};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -121,12 +121,12 @@ fn size_hint(file: &std::fs::File, cap: u64) -> usize {
 /// Whether the client can be built without loading the platform's root store.
 ///
 /// Loading the native roots is nearly the whole cost of a run (~170–770 ms on macOS, measured;
-/// the request itself is single-digit ms), yet a plain-`http` endpoint never handshakes: redirects
+/// the request itself is single-digit ms), yet a plain-`http` endpoint never handshakes (redirects
 /// are refused and proxies are disabled for loopback `http://`, so no request can hop to `https`
-/// or an `https://` proxy. `--ca-cert` / `--insecure` / mTLS inputs are still read and validated
-/// as before.
-fn skip_built_in_roots(scheme: &str) -> bool {
-    scheme == "http"
+/// or an `https://` proxy) and `--insecure` installs `NoVerifier` without ever consulting the root
+/// store (`--ca-cert` is already refused with `--insecure`).
+fn skip_built_in_roots(scheme: &str, insecure: bool) -> bool {
+    scheme == "http" || insecure
 }
 
 fn loopback_pin(parsed: &reqwest::Url) -> Option<(&str, [std::net::SocketAddr; 2])> {
@@ -462,7 +462,7 @@ impl Client {
                 }
             }
         }
-        if skip_built_in_roots(parsed.scheme()) {
+        if skip_built_in_roots(parsed.scheme(), tls.insecure) {
             builder = builder.tls_built_in_root_certs(false);
         }
 
@@ -579,7 +579,7 @@ impl Client {
         let (resp, method, deadline) = self.execute_raw(req, mutation)?;
         let status = resp.status();
         let resp = self
-            .check_status(resp, &method, rel, deadline)
+            .check_status(resp, &method, rel, mutation, deadline)
             .map_err(|error| {
                 // A 5xx (often a proxy's 502/504) can follow a mutation the gateway already
                 // committed; only a 4xx is a definite refusal.
@@ -618,6 +618,7 @@ impl Client {
         resp: Response,
         method: &Method,
         rel: &str,
+        mutation: bool,
         deadline: std::time::Instant,
     ) -> Result<Response> {
         let status = resp.status();
@@ -644,6 +645,11 @@ impl Client {
                 }
                 if committed_conflict_op {
                     if let Some(message) = Self::committed_mutation(&body, method, rel) {
+                        return Err(anyhow!(message));
+                    }
+                }
+                if mutation {
+                    if let Some(message) = Self::committed_reason_conflict(&body, method, rel) {
                         return Err(anyhow!(message));
                     }
                 }
@@ -758,11 +764,54 @@ impl Client {
         }
     }
 
-    /// Classify a well-formed Busbar `Error` 409 (catalog `code` `BUSBAR-NNNN`, `error.code` other
-    /// than `mutation_applied`) on `DELETE /keys/{id}` or `POST /keys/{id}/rotate` as a definite
-    /// no-effect refusal (e.g. `conflict`: governance is not enabled). The contract's 409 there is
-    /// `anyOf [Error, MutationAppliedError]`; only the latter (or an unrecognizable body) can follow
-    /// a committed mutation. All text rendered to the operator is fixed, never server-supplied.
+    /// Classify a 409 `Error` envelope carrying `mutation_applied` (by `error.reason`, or by
+    /// `error.code` when not carrying `MutationAppliedError` discriminator fields) as a committed
+    /// mutation across mutating endpoints. All text rendered to the operator is fixed.
+    fn committed_reason_conflict(body: &[u8], method: &Method, rel: &str) -> Option<&'static str> {
+        #[derive(Deserialize)]
+        struct ReasonEnvelope {
+            error: ConflictErrorBody,
+            #[serde(default)]
+            effect: Option<serde::de::IgnoredAny>,
+            #[serde(default)]
+            operation: Option<serde::de::IgnoredAny>,
+            #[serde(default)]
+            resource: Option<serde::de::IgnoredAny>,
+            #[serde(default)]
+            recovery: Option<serde::de::IgnoredAny>,
+            #[serde(default)]
+            credential_recoverable: Option<serde::de::IgnoredAny>,
+        }
+        let value: ReasonEnvelope = serde_json::from_slice(body).ok()?;
+        let code = value.error.code.expose();
+        let reason = value.error.reason.as_ref().map(Secret::expose);
+        let has_applied_envelope_fields = value.effect.is_some()
+            || value.operation.is_some()
+            || value.resource.is_some()
+            || value.recovery.is_some()
+            || value.credential_recoverable.is_some();
+        let is_committed = reason == Some("mutation_applied")
+            || (code == "mutation_applied" && !has_applied_envelope_fields);
+        if !is_committed {
+            return None;
+        }
+        if method == Method::POST && rel.ends_with("/rotate") {
+            Some("gateway committed key rotation, but the new credential is unrecoverable and the previous credential is invalid; reconcile the key and rotate with a new action to obtain a usable credential; do not retry the old action")
+        } else if method == Method::DELETE {
+            Some("gateway committed key deletion; reconcile gateway state by rereading the key before taking further action; do not retry blindly")
+        } else if method == Method::POST && rel == "/keys" {
+            Some("gateway committed key creation, but its once-shown secret is unrecoverable; find and delete or rotate the created key before minting again; do not retry blindly")
+        } else {
+            Some("gateway committed the mutation, but a post-commit step failed; inspect gateway state before taking further action; do not retry blindly")
+        }
+    }
+
+    /// Classify a well-formed Busbar `Error` 409 (catalog `code` `BUSBAR-NNNN`, `error.code` and
+    /// `error.reason` other than `mutation_applied`) on `DELETE /keys/{id}` or
+    /// `POST /keys/{id}/rotate` as a definite no-effect refusal (e.g. `conflict`: governance is not
+    /// enabled). The contract's 409 there is `anyOf [Error, MutationAppliedError]`; only the latter
+    /// (or an `Error` with reason `mutation_applied`, or an unrecognizable body) can follow a
+    /// committed mutation. All text rendered to the operator is fixed, never server-supplied.
     fn definite_conflict_refusal(body: &[u8]) -> Option<&'static str> {
         #[derive(Deserialize)]
         struct Refusal {
@@ -774,6 +823,7 @@ impl Client {
         if catalog.len() != 4
             || !catalog.bytes().all(|b| b.is_ascii_digit())
             || value.error.code.expose() == "mutation_applied"
+            || value.error.reason.as_ref().map(Secret::expose) == Some("mutation_applied")
         {
             return None;
         }
@@ -828,9 +878,12 @@ impl Client {
         rel: &str,
         body: Option<&B>,
     ) -> Result<T> {
+        let is_post = method == Method::POST;
         let mut req = self.http.request(method, self.url(rel));
         if let Some(b) = body {
             req = req.json(b);
+        } else if is_post {
+            req = req.header(CONTENT_LENGTH, HeaderValue::from_static("0"));
         }
         let (resp, deadline) = self.execute(req, true, rel)?;
         Self::decode(resp, deadline).context(self.undecodable_mutation_context())
@@ -845,16 +898,14 @@ impl Client {
         body: Zeroizing<Vec<u8>>,
         mutation: bool,
     ) -> Result<T> {
-        let len = body.len() as u64;
         let req = self
             .http
             .request(method, self.url(rel))
             .timeout(LARGE_TRANSFER_TIMEOUT)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .body(reqwest::blocking::Body::sized(
-                std::io::Cursor::new(body),
-                len,
-            ));
+            .body(reqwest::blocking::Body::from(bytes::Bytes::from_owner(
+                body,
+            )));
         let (resp, deadline) = self.execute(req, mutation, rel)?;
         let decoded = Self::decode(resp, deadline);
         if !mutation {

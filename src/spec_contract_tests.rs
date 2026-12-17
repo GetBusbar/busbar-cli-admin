@@ -683,6 +683,45 @@ fn create_key_request_rejects_retired_issue_aws_credential_field() {
     );
 }
 
+fn sample_kind_row() -> KindRow {
+    KindRow {
+        kind: "llm".into(),
+        category: "plane".into(),
+        grant_field: Some("allowed_models".into()),
+        root_term: Some("models".into()),
+        served: Some(true),
+    }
+}
+
+fn assert_kind_row_fields_match(spec: &serde_json::Value) {
+    let item_schema = spec
+        .pointer("/components/schemas/KindsPage/properties/items/items")
+        .expect("KindsPage items.items schema");
+    let props: BTreeSet<&str> = item_schema
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .expect("KindsPage items.items.properties")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let wire = serde_json::to_value(sample_kind_row()).expect("KindRow serializes");
+    let modelled: BTreeSet<&str> = wire
+        .as_object()
+        .expect("KindRow serializes to JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let phantom: Vec<&str> = modelled.difference(&props).copied().collect();
+    assert!(
+        phantom.is_empty(),
+        "KindRow models {phantom:?}, which KindsPage.items.items does not have"
+    );
+    assert!(
+        schema_accepts(spec, item_schema, &wire),
+        "KindRow serialized field types do not match KindsPage.items.items"
+    );
+}
+
 #[test]
 fn key_shapes_match_the_spec() {
     let spec = spec();
@@ -699,10 +738,11 @@ fn key_shapes_match_the_spec() {
         spec,
         "KindsPage",
         &KindsPage {
-            items: vec![],
+            items: vec![sample_kind_row()],
             next_cursor: None,
         },
     );
+    assert_kind_row_fields_match(spec);
     assert_create_key_request_matches(spec);
     assert_matches(
         spec,
@@ -1085,7 +1125,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_status: "200",
         resp_schema: Some("PluginSchemaView"),
         query_params: &[],
-        idempotency_key: false,
+        idempotency_key: true,
         if_match: false,
     },
     ClientOperation {
@@ -1596,4 +1636,273 @@ fn spec_contract_rejects_broken_config_apply_inline_body_and_missing_idempotency
     let err = check_client_operations(&no_if_match)
         .expect_err("removing If-Match from DELETE /keys/{id} must fail contract gate");
     assert!(err.contains("If-Match"), "{err}");
+}
+
+#[test]
+fn spec_contract_rejects_renamed_kind_row_grant_field() {
+    let mut mutated = spec().clone();
+    let props = mutated["components"]["schemas"]["KindsPage"]["properties"]["items"]["items"]
+        ["properties"]
+        .as_object_mut()
+        .expect("KindsPage item properties");
+    let schema = props.remove("grant_field").expect("grant_field property");
+    props.insert("grant_fields".into(), schema);
+    assert!(
+        std::panic::catch_unwind(|| assert_kind_row_fields_match(&mutated)).is_err(),
+        "renaming KindsPage item grant_field must fail the contract gate"
+    );
+}
+
+#[test]
+fn every_client_method_matches_its_client_operations_entry() {
+    use std::collections::BTreeMap;
+    use std::io::{Read as _, Write as _};
+
+    struct CapturedRequest {
+        method: String,
+        path: String,
+        query: String,
+        headers: BTreeMap<String, String>,
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        for _ in 0..16 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let head_str = String::from_utf8_lossy(&raw[..pos]);
+                                for line in head_str.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let head_end = header_end.expect("complete HTTP headers");
+            let head_str = String::from_utf8_lossy(&raw[..head_end - 4]);
+            let mut lines = head_str.lines();
+            let req_line = lines.next().expect("HTTP request line");
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().expect("method").to_string();
+            let target = parts.next().expect("target");
+            let (path, query) = target
+                .split_once('?')
+                .map_or((target.to_string(), String::new()), |(p, q)| {
+                    (p.to_string(), q.to_string())
+                });
+            let mut headers = BTreeMap::new();
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+
+            let (status, extra_headers, body) = match (method.as_str(), path.as_str()) {
+                ("GET", "/api/v1/admin/info") => {
+                    ("200 OK", "", r#"{"version":"1.6.0","build":{}}"#)
+                }
+                ("GET", "/api/v1/admin/keys") => ("200 OK", "", r#"{"items":[]}"#),
+                ("POST", "/api/v1/admin/keys") => (
+                    "201 Created",
+                    "",
+                    r#"{"id":"vk_1","name":"svc","token":"bbk_1"}"#,
+                ),
+                ("GET", "/api/v1/admin/keys/vk_1") => {
+                    ("200 OK", "", r#"{"id":"vk_1","name":"svc"}"#)
+                }
+                ("POST", "/api/v1/admin/keys/vk_1/rotate") => (
+                    "200 OK",
+                    "",
+                    r#"{"id":"vk_1","name":"svc","token":"bbk_2"}"#,
+                ),
+                ("POST", "/api/v1/admin/keys/vk_1/revoke") => {
+                    ("200 OK", "", r#"{"revoked":"vk_1"}"#)
+                }
+                ("DELETE", "/api/v1/admin/keys/vk_1") => ("204 No Content", "", ""),
+                ("GET", "/api/v1/admin/hooks") => ("200 OK", "", r#"{"items":[]}"#),
+                ("GET", "/api/v1/admin/plugins") => ("200 OK", "", r#"{"items":[]}"#),
+                ("POST", "/api/v1/admin/plugins") => {
+                    ("201 Created", "", r#"{"file":"p.tar.gz","name":"p"}"#)
+                }
+                ("POST", "/api/v1/admin/plugins/inspect") => {
+                    ("200 OK", "", r#"{"name":"p","trust":"trusted"}"#)
+                }
+                ("POST", "/api/v1/admin/plugins/reload") => ("200 OK", "", r#"{"plugins":[]}"#),
+                ("GET", "/api/v1/admin/kinds") => {
+                    ("200 OK", "", r#"{"items":[],"next_cursor":null}"#)
+                }
+                ("GET", "/api/v1/admin/config") => (
+                    "200 OK",
+                    "ETag: \"dep_0123456789abcdef0123456789abcdef.1\"\r\n",
+                    "{}",
+                ),
+                ("POST", "/api/v1/admin/config/apply") => {
+                    ("200 OK", "", r#"{"applied":true,"config_version":1}"#)
+                }
+                (m, p) => panic!("unexpected wire call: {m} {p}"),
+            };
+
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            captured.push(CapturedRequest {
+                method,
+                path,
+                query,
+                headers,
+            });
+        }
+        captured
+    });
+
+    let etag = "\"dep_0123456789abcdef0123456789abcdef.1\"";
+    let idem = "op-wire-1";
+    let keyed = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key(idem)
+        .unwrap();
+    let conditional = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key(idem)
+        .unwrap()
+        .with_if_match(etag)
+        .unwrap();
+
+    keyed.info().unwrap();
+    keyed.list_keys().unwrap();
+    keyed
+        .create_key(&CreateKeyReq {
+            name: "svc",
+            grants: Default::default(),
+            group: None,
+            parent: None,
+            expires_in: None,
+            expires_at: None,
+            labels: Default::default(),
+            issue: vec![],
+        })
+        .unwrap();
+    keyed.get_key("vk_1").unwrap();
+    keyed.rotate_key("vk_1").unwrap();
+    keyed.revoke_key("vk_1").unwrap();
+    conditional.delete_key("vk_1").unwrap();
+    keyed.list_hooks().unwrap();
+    keyed.list_plugins("store").unwrap();
+    keyed.install_plugin(b"{}".to_vec()).unwrap();
+    conditional.inspect_plugin(b"{}".to_vec()).unwrap();
+    keyed.reload_plugins().unwrap();
+    keyed.plane_grant_fields().unwrap();
+    conditional.config().unwrap();
+    assert_eq!(conditional.config_etag().unwrap(), etag);
+    conditional
+        .config_apply(br#"{"config":{}}"#.to_vec())
+        .unwrap();
+
+    let captured = worker.join().unwrap();
+    let mut matched_ops = BTreeSet::new();
+    for req in &captured {
+        let idx = CLIENT_OPERATIONS
+            .iter()
+            .position(|op| {
+                op.method.eq_ignore_ascii_case(&req.method)
+                    && op.path.replace("{id}", "vk_1") == req.path
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "captured wire request {} {} has no CLIENT_OPERATIONS entry",
+                    req.method, req.path
+                )
+            });
+        matched_ops.insert(idx);
+        let op = &CLIENT_OPERATIONS[idx];
+
+        let query_pairs: Vec<(&str, &str)> = if req.query.is_empty() {
+            Vec::new()
+        } else {
+            req.query
+                .split('&')
+                .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+                .collect()
+        };
+        for qp in op.query_params {
+            if qp.always_sent {
+                let val = query_pairs
+                    .iter()
+                    .find(|(k, _)| *k == qp.name)
+                    .map(|(_, v)| *v)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} {} missing query param {}",
+                            req.method, req.path, qp.name
+                        )
+                    });
+                assert!(
+                    qp.samples.contains(&val),
+                    "{} {} sent unexpected value {val:?} for query {}",
+                    req.method,
+                    req.path,
+                    qp.name
+                );
+            }
+        }
+        for (k, _) in &query_pairs {
+            assert!(
+                op.query_params.iter().any(|qp| qp.name == *k),
+                "{} {} sent undeclared query param {k:?}",
+                req.method,
+                req.path
+            );
+        }
+
+        let got_idem = req.headers.get("idempotency-key").map(String::as_str);
+        assert_eq!(
+            got_idem,
+            if op.idempotency_key { Some(idem) } else { None },
+            "{} {} Idempotency-Key mismatch",
+            req.method,
+            req.path
+        );
+        let got_if_match = req.headers.get("if-match").map(String::as_str);
+        assert_eq!(
+            got_if_match,
+            if op.if_match { Some(etag) } else { None },
+            "{} {} If-Match mismatch",
+            req.method,
+            req.path
+        );
+    }
+    assert_eq!(
+        matched_ops.len(),
+        CLIENT_OPERATIONS.len(),
+        "every CLIENT_OPERATIONS entry must be exercised by a Client method"
+    );
 }

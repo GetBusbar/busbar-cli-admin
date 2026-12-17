@@ -17,10 +17,6 @@ fi
 grep -q 'rustup toolchain install' "$CI" && refuse "toolchain setup is inline in .gitlab-ci.yml (belongs in scripts/ci/rust-setup.sh)"
 [ -f "$ROOT/scripts/ci/rust-setup.sh" ] || refuse "scripts/ci/rust-setup.sh is missing"
 
-# The registry and git downloads under CARGO_HOME are cached, keyed on Cargo.lock.
-grep -q '^  cache:' "$CI" || refuse "rust-check has no cache: every run downloads the whole registry again"
-grep -q 'files: \[Cargo.lock\]' "$CI" || refuse "the cargo cache is not keyed on Cargo.lock"
-
 # clippy --all-targets and cargo test already compile every target: a separate build compiles them twice.
 grep -q 'cargo build --locked --all-targets' "$CI" && refuse "cargo build --all-targets duplicates the clippy and test compiles"
 
@@ -68,10 +64,45 @@ ruby -rpsych -e '
     nil
   end
 
+  expected_cache_paths = [
+    ".cargo-home/registry/index/",
+    ".cargo-home/registry/cache/",
+    ".cargo-home/git/db/"
+  ]
+  check_cache = lambda do |doc|
+    %w[rust-check rust-fips-check].each do |job_name|
+      job = doc[job_name]
+      return "#{job_name} job missing" unless job.is_a?(Hash)
+      cache = job["cache"]
+      return "#{job_name} has no cache: every run downloads the whole registry again" unless cache.is_a?(Hash)
+      files = cache.dig("key", "files")
+      return "#{job_name} cache is not keyed on Cargo.lock (got #{files.inspect})" unless files == ["Cargo.lock"]
+      paths = cache["paths"]
+      return "#{job_name} cache paths mismatch: #{paths.inspect}" unless paths == expected_cache_paths
+    end
+    nil
+  end
+
   doc = Psych.safe_load(File.read(ARGV[0]))
   if (err = check_workflow.call(doc))
     abort "FAIL: #{err}"
   end
+  if (err = check_cache.call(doc))
+    abort "FAIL: #{err}"
+  end
+
+  # Negative controls: deleting rust-check cache or altering rust-fips-check cache key/paths must fail.
+  no_rust_cache = Psych.safe_load(File.read(ARGV[0]))
+  no_rust_cache["rust-check"].delete("cache")
+  abort "FAIL: cache guard failed to reject deleted rust-check cache" unless check_cache.call(no_rust_cache)
+
+  bad_fips_key = Psych.safe_load(File.read(ARGV[0]))
+  bad_fips_key["rust-fips-check"]["cache"]["key"]["files"] = ["Cargo.toml"]
+  abort "FAIL: cache guard failed to reject wrong cache key files" unless check_cache.call(bad_fips_key)
+
+  bad_fips_paths = Psych.safe_load(File.read(ARGV[0]))
+  bad_fips_paths["rust-fips-check"]["cache"]["paths"] = [".cargo-home/registry/index/"]
+  abort "FAIL: cache guard failed to reject incomplete cache paths" unless check_cache.call(bad_fips_paths)
 
   # Negative controls: moving the unconditional $CI_COMMIT_TAG acceptance rule, inserting an
   # early `when: always` rule, or inserting an early `CI_PIPELINE_SOURCE == "push"` rule before

@@ -299,6 +299,10 @@ pub struct Client {
     endpoint: String,
     idempotency_key: Option<HeaderValue>,
     if_match: Option<HeaderValue>,
+    /// The loopback addresses `localhost` was pinned to for cleartext `http://` (asserted by tests
+    /// so the trust-boundary wiring in `Client::new` cannot silently regress).
+    #[cfg(test)]
+    loopback_pin: Option<[std::net::SocketAddr; 2]>,
 }
 
 /// TCP + TLS connect deadline so dead or blackholed gateways fail predictably without starving
@@ -309,10 +313,10 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cumulative timeout budget across all pages of `GET /kinds?category=plane` grant discovery so
 /// slow paginated responses cannot stall `keys create` indefinitely before minting.
 const MAX_GRANT_DISCOVERY_BUDGET: Duration = Duration::from_secs(60);
-/// Extended transfer timeout for large JSON uploads (plugin tarballs up to 128 MiB / ~171 MiB
-/// base64 and config applies up to 32 MiB) so legitimate installs over slower links do not abort
-/// mid-transfer as uncertain mutations.
-const LARGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// Extended transfer timeout for large JSON transfers (plugin tarballs up to 128 MiB / ~171 MiB
+/// base64, config applies up to 32 MiB, and reading that same config back via `GET /config`) so
+/// legitimate transfers over slower links do not abort mid-transfer.
+const LARGE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Extract a `rustls::Error` (or tokio-rustls handshake EOF) from anywhere in a
 /// reqwest/hyper-rustls/std::io error chain so TLS handshake and certificate verification
@@ -443,6 +447,8 @@ impl Client {
             }
         }
 
+        #[cfg(test)]
+        let mut pinned = None;
         if parsed.scheme() == "http" {
             // Cleartext http:// is permitted only for loopback endpoints; disable inherited proxy
             // settings and pin `localhost` directly to loopback addresses (127.0.0.1 / ::1) so a
@@ -450,6 +456,10 @@ impl Client {
             builder = builder.no_proxy();
             if let Some((host, addrs)) = loopback_pin(&parsed) {
                 builder = builder.resolve_to_addrs(host, &addrs);
+                #[cfg(test)]
+                {
+                    pinned = Some(addrs);
+                }
             }
         }
         if skip_built_in_roots(parsed.scheme()) {
@@ -462,6 +472,8 @@ impl Client {
             endpoint,
             idempotency_key: None,
             if_match: None,
+            #[cfg(test)]
+            loopback_pin: pinned,
         })
     }
 
@@ -640,6 +652,11 @@ impl Client {
                         return Err(anyhow!(message));
                     }
                 }
+                if committed_conflict_op {
+                    if let Some(message) = Self::definite_conflict_refusal(&body) {
+                        return Err(anyhow!(message));
+                    }
+                }
             }
             if committed_conflict_op {
                 return Err(anyhow!(
@@ -741,6 +758,28 @@ impl Client {
         }
     }
 
+    /// Classify a well-formed Busbar `Error` 409 (catalog `code` `BUSBAR-NNNN`, `error.code` other
+    /// than `mutation_applied`) on `DELETE /keys/{id}` or `POST /keys/{id}/rotate` as a definite
+    /// no-effect refusal (e.g. `conflict`: governance is not enabled). The contract's 409 there is
+    /// `anyOf [Error, MutationAppliedError]`; only the latter (or an unrecognizable body) can follow
+    /// a committed mutation. All text rendered to the operator is fixed, never server-supplied.
+    fn definite_conflict_refusal(body: &[u8]) -> Option<&'static str> {
+        #[derive(Deserialize)]
+        struct Refusal {
+            code: Secret,
+            error: ConflictErrorBody,
+        }
+        let value: Refusal = serde_json::from_slice(body).ok()?;
+        let catalog = value.code.expose().strip_prefix("BUSBAR-")?;
+        if catalog.len() != 4
+            || !catalog.bytes().all(|b| b.is_ascii_digit())
+            || value.error.code.expose() == "mutation_applied"
+        {
+            return None;
+        }
+        Some("gateway refused the request (409 Conflict, for example because governance is not enabled on this server); nothing changed — response body withheld because it may contain credentials")
+    }
+
     /// Classify Busbar 1.6.0's non-retryable concurrent action conflict (`error.reason =
     /// "action_in_flight"` / `retryable: false`) without echoing server-supplied text so recovery
     /// automation never retries a conflict the gateway marked non-retryable.
@@ -810,7 +849,7 @@ impl Client {
         let req = self
             .http
             .request(method, self.url(rel))
-            .timeout(LARGE_UPLOAD_TIMEOUT)
+            .timeout(LARGE_TRANSFER_TIMEOUT)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(reqwest::blocking::Body::sized(
                 std::io::Cursor::new(body),
@@ -984,7 +1023,7 @@ impl Client {
         let mut req = self
             .http
             .request(Method::POST, self.url("/plugins/inspect"))
-            .timeout(LARGE_UPLOAD_TIMEOUT)
+            .timeout(LARGE_TRANSFER_TIMEOUT)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(body);
         if let Some(key) = &self.idempotency_key {
@@ -1008,9 +1047,15 @@ impl Client {
     /// `GET /api/v1/admin/kinds?category=plane` — discover every declared plane's `grant_field`
     /// (`allowed_<root term>`), paginating across all pages.
     pub fn plane_grant_fields(&self) -> Result<Vec<String>> {
+        self.plane_grant_fields_within(MAX_GRANT_DISCOVERY_BUDGET)
+    }
+
+    /// Grant discovery under an explicit cumulative `budget` (injectable so tests can exercise the
+    /// deadline without waiting out the production budget).
+    fn plane_grant_fields_within(&self, budget: Duration) -> Result<Vec<String>> {
         const MAX_PLANE_GRANT_FIELDS: usize = 4096;
         const MAX_CURSOR_BYTES: usize = 4096;
-        let deadline = std::time::Instant::now() + MAX_GRANT_DISCOVERY_BUDGET;
+        let deadline = std::time::Instant::now() + budget;
         let mut seen_fields = std::collections::BTreeSet::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::BTreeSet::new();
@@ -1024,7 +1069,7 @@ impl Client {
                 .ok_or_else(|| {
                     anyhow!(
                         "GET /kinds pagination exceeded {}s cumulative timeout",
-                        MAX_GRANT_DISCOVERY_BUDGET.as_secs()
+                        budget.as_secs()
                     )
                 })?;
             let mut req = self
@@ -1070,14 +1115,21 @@ impl Client {
         Ok(seen_fields.into_iter().collect())
     }
 
+    /// `GET /api/v1/admin/config` request carrying the same extended deadline as `config apply`, so
+    /// any config the CLI can push (up to 32 MiB) can also be read back over the same link.
+    fn config_request(&self) -> RequestBuilder {
+        self.http
+            .get(self.url("/config"))
+            .timeout(LARGE_TRANSFER_TIMEOUT)
+    }
+
     /// `GET /api/v1/admin/config` — the effective running config as validated raw UTF-8 JSON.
     ///
     /// Returned verbatim (without `serde_json::Value` round-tripping) so opaque plane settings
     /// (including keys colliding with `serde_json`'s `arbitrary_precision` internals) and exact
     /// numeric tokens are preserved unchanged.
     pub fn config(&self) -> Result<Zeroizing<String>> {
-        let (resp, deadline) =
-            self.execute(self.http.get(self.url("/config")), false, "/config")?;
+        let (resp, deadline) = self.execute(self.config_request(), false, "/config")?;
         let mut body = Self::read_body(resp, deadline)?;
         let body_len = body.len();
         let text = std::str::from_utf8(&body).map_err(|_| {

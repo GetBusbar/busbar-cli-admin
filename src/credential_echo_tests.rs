@@ -271,6 +271,54 @@ fn conflicts_require_every_committed_discriminator_to_match() {
 }
 
 #[test]
+fn governance_disabled_conflict_on_rotate_and_delete_is_a_definite_refusal() {
+    // Contract: the 409 on DELETE /keys/{id} and POST /keys/{id}/rotate is
+    // `anyOf [Error, MutationAppliedError]`; a well-formed `Error` (`conflict`: governance is not
+    // enabled) changed nothing and must never send the operator into reconciliation.
+    let refusal = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict", "reason": "governance_disabled", "message": CANARY,
+            "request_id": "req_1", "retryable": false, "details": {}
+        }
+    });
+    for rotate in [true, false] {
+        let endpoint = serve_status("409 Conflict", refusal.to_string());
+        let error = if rotate {
+            client(&endpoint).rotate_key("vk_1").unwrap_err()
+        } else {
+            client(&endpoint).delete_key("vk_1").unwrap_err()
+        };
+        assert_no_canary("definite conflict refusal", &error);
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("nothing changed"), "{rendered}");
+        assert!(rendered.contains("response body withheld"), "{rendered}");
+        assert!(!rendered.contains("uncertain"), "{rendered}");
+    }
+
+    // A `mutation_applied` code that fails the committed discriminators, or a body without a
+    // well-formed catalog code, stays uncertain.
+    let mut applied = applied_body("key.rotate", "rotate_with_new_action");
+    applied["code"] = serde_json::json!("BUSBAR-0409");
+    applied["credential_recoverable"] = serde_json::json!(true);
+    let mut bad_catalog = refusal.clone();
+    bad_catalog["code"] = serde_json::json!("BUSBAR-12");
+    let mut no_catalog = refusal.clone();
+    no_catalog.as_object_mut().unwrap().remove("code");
+    for body in [applied, bad_catalog, no_catalog] {
+        let endpoint = serve_status("409 Conflict", body.to_string());
+        let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
+        assert_no_canary("ambiguous conflict", &error);
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("mutation outcome is uncertain"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("nothing changed"), "{rendered}");
+    }
+}
+
+#[test]
 fn inspect_response_errors_do_not_advise_mutation_recovery() {
     for status in ["200 OK", "409 Conflict"] {
         let endpoint = serve_status(status, CANARY);

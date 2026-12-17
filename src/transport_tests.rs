@@ -28,6 +28,11 @@ fn endpoint_and_token_validation_never_echo_secrets() {
         "file:///secret",
         "http://gateway.example.com:8081",
         "http://10.0.0.5:8081",
+        // Near-miss `localhost` names resolve through DNS, so cleartext must be refused.
+        "http://localhost.example.com:8081",
+        "http://localhostx:8081",
+        "http://localhost.evil.test",
+        "http://xlocalhost:8081",
     ] {
         let error = Client::new(endpoint, "token", Tls::default())
             .err()
@@ -2157,4 +2162,163 @@ fn loopback_pin_covers_localhost_variants_and_skips_non_matching_urls() {
         let parsed = reqwest::Url::parse(raw).unwrap();
         assert!(loopback_pin(&parsed).is_none(), "{raw} must not be pinned");
     }
+}
+
+#[test]
+fn client_new_applies_the_localhost_loopback_pin() {
+    for (raw, port) in [
+        ("http://localhost:8081", 8081),
+        ("http://LOCALHOST.:9090", 9090),
+        ("http://localhost", 80),
+    ] {
+        let client = Client::new(raw, "token", Tls::default()).unwrap();
+        assert_eq!(
+            client.loopback_pin,
+            Some([
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+            ]),
+            "{raw} must be pinned to loopback by Client::new"
+        );
+    }
+    for raw in [
+        "http://127.0.0.1:8081",
+        "http://[::1]:8081",
+        "https://localhost:8081",
+    ] {
+        let client = Client::new(raw, "token", Tls::default()).unwrap();
+        assert!(client.loopback_pin.is_none(), "{raw} must not be pinned");
+    }
+}
+
+#[test]
+fn config_read_uses_the_large_transfer_deadline_like_config_apply() {
+    let client = Client::new("http://127.0.0.1:1", "token", Tls::default()).unwrap();
+    let request = client.config_request().build().unwrap();
+    assert_eq!(request.method(), Method::GET);
+    assert!(request.url().as_str().ends_with("/api/v1/admin/config"));
+    assert_eq!(request.timeout(), Some(&LARGE_TRANSFER_TIMEOUT));
+}
+
+/// Serve `GET /kinds` pages produced by `page(n)` (n = 0-based request index) until the client
+/// stops connecting, returning the number of requests answered.
+fn serve_kinds_pages(
+    page: impl Fn(usize) -> String + Send + 'static,
+) -> (String, std::thread::JoinHandle<usize>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut served = 0usize;
+        let mut idle_since = std::time::Instant::now();
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut buf = [0; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = page(served);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(reply.as_bytes()).unwrap();
+                    served += 1;
+                    idle_since = std::time::Instant::now();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if idle_since.elapsed() > Duration::from_secs(2) {
+                        return served;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        }
+    });
+    (format!("http://{address}"), worker)
+}
+
+#[test]
+fn plane_grant_fields_stops_at_the_page_cap_on_endless_unique_cursors() {
+    let (endpoint, worker) = serve_kinds_pages(|n| {
+        format!(
+            r#"{{"items":[{{"kind":"llm","category":"plane","grant_field":"allowed_models"}}],"next_cursor":"c{n}"}}"#
+        )
+    });
+    let client = Client::new(&endpoint, "token", Tls::default()).unwrap();
+    let err = client
+        .plane_grant_fields()
+        .expect_err("endless unique cursors must hit the page cap");
+    assert!(
+        err.to_string().contains("exceeded 100 pages"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(worker.join().unwrap(), 100, "exactly 100 pages fetched");
+}
+
+#[test]
+fn plane_grant_fields_enforces_the_field_cap() {
+    let (endpoint, worker) = serve_kinds_pages(|_| {
+        let items: Vec<String> = (0..4097)
+            .map(|i| {
+                format!(r#"{{"kind":"k{i}","category":"plane","grant_field":"allowed_f{i}"}}"#)
+            })
+            .collect();
+        format!(r#"{{"items":[{}],"next_cursor":null}}"#, items.join(","))
+    });
+    let client = Client::new(&endpoint, "token", Tls::default()).unwrap();
+    let err = client
+        .plane_grant_fields()
+        .expect_err("4097 distinct grant fields must exceed the cap");
+    assert!(
+        err.to_string()
+            .contains("more than 4096 plane grant fields"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(worker.join().unwrap(), 1);
+}
+
+#[test]
+fn plane_grant_fields_enforces_the_cumulative_budget() {
+    // An exhausted budget fails before dispatching any request.
+    let client = Client::new("http://127.0.0.1:1", "token", Tls::default()).unwrap();
+    let err = client
+        .plane_grant_fields_within(Duration::ZERO)
+        .expect_err("exhausted budget must fail");
+    assert!(
+        err.to_string().contains("cumulative timeout"),
+        "unexpected error: {err}"
+    );
+
+    // A stalled page is cut off by the remaining budget, not the 30 s per-request default.
+    use std::io::Read as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut buf = [0; 4096];
+        // Never answer; return once the client gives up and closes the connection.
+        while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+    });
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let started = std::time::Instant::now();
+    let err = client
+        .plane_grant_fields_within(Duration::from_millis(500))
+        .expect_err("stalled page must exceed the budget");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "budget must bound the stalled page (took {elapsed:?}): {err:#}"
+    );
+    assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    worker.join().unwrap();
 }

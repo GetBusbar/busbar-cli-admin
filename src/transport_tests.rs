@@ -1791,9 +1791,38 @@ fn idempotency_key_validation_and_mutation_header_semantics() {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut buf = [0; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            seen.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&raw[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            seen.push(String::from_utf8_lossy(&raw).to_ascii_lowercase());
             stream.write_all(reply.as_bytes()).unwrap();
         }
         seen
@@ -1898,9 +1927,38 @@ fn if_match_and_interrupted_body_and_idempotency_conflict_semantics() {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut buf = [0; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            seen.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&raw[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            seen.push(String::from_utf8_lossy(&raw).to_ascii_lowercase());
             stream.write_all(reply.as_bytes()).unwrap();
         }
         seen

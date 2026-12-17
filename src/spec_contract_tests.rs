@@ -168,6 +168,26 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
         "credential inventory not rendered",
     ),
     ("RotatedKeyView", "origin", "origin metadata not rendered"),
+    // KindRow (KindsPage.items[]): display/descriptor/etag metadata is omitted from the
+    // plane grant discovery row.
+    ("KindRow", "display", "kind display metadata not rendered"),
+    (
+        "KindRow",
+        "instance_count",
+        "kind instance count not rendered",
+    ),
+    ("KindRow", "views", "kind view descriptors not rendered"),
+    (
+        "KindRow",
+        "record_attributes",
+        "kind record schema not rendered",
+    ),
+    (
+        "KindRow",
+        "descriptors_uniform",
+        "kind descriptor flag not rendered",
+    ),
+    ("KindRow", "etag", "kind row etag not rendered"),
 ];
 
 pub(crate) fn spec() -> &'static serde_json::Value {
@@ -196,13 +216,9 @@ fn pattern_matches(pattern: &str, key: &str) -> bool {
     }
 }
 
-fn schema_fields<'a>(
-    spec: &'a serde_json::Value,
-    name: &str,
+fn extract_schema_fields<'a>(
+    s: &'a serde_json::Value,
 ) -> (BTreeSet<&'a str>, BTreeSet<&'a str>, Vec<&'a str>) {
-    let s = spec
-        .pointer(&format!("/components/schemas/{name}"))
-        .unwrap_or_else(|| panic!("schema {name} is absent from the OpenAPI document"));
     let props = s
         .get("properties")
         .and_then(|p| p.as_object())
@@ -363,15 +379,19 @@ pub(crate) fn assert_request_matches<T: Serialize>(
     );
 }
 
-/// Compare the fields a struct serializes against one schema, in both directions.
-fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json::Value) {
+/// Compare the fields a struct serializes against one schema object, in both directions.
+fn assert_schema_fields_match(
+    schema_doc: &serde_json::Value,
+    label: &str,
+    wire: &serde_json::Value,
+) {
     let modelled: BTreeSet<_> = wire
         .as_object()
         .expect("a contract struct must serialize to a JSON object")
         .keys()
         .map(String::as_str)
         .collect();
-    let (props, required, patterns) = schema_fields(spec, schema);
+    let (props, required, patterns) = extract_schema_fields(schema_doc);
 
     let phantom: Vec<_> = modelled
         .iter()
@@ -381,12 +401,12 @@ fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json
                 && !patterns.iter().any(|pat| pattern_matches(pat, field))
                 && !COMPAT_LEGACY_FIELDS
                     .iter()
-                    .any(|(s, f, _)| *s == schema && f == field)
+                    .any(|(s, f, _)| *s == label && f == field)
         })
         .collect();
     assert!(
         phantom.is_empty(),
-        "{schema}: this client models {phantom:?}, which the spec does NOT have — a renamed \
+        "{label}: this client models {phantom:?}, which the spec does NOT have — a renamed \
          or removed field. The client is speaking a language the gateway no longer accepts."
     );
 
@@ -396,14 +416,22 @@ fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json
         .filter(|f| {
             !DELIBERATELY_UNRENDERED
                 .iter()
-                .any(|(s, field, _)| *s == schema && field == f)
+                .any(|(s, field, _)| *s == label && field == f)
         })
         .collect();
     assert!(
         ignored.is_empty(),
-        "{schema}: the spec marks {ignored:?} REQUIRED but this client does not model them. \
+        "{label}: the spec marks {ignored:?} REQUIRED but this client does not model them. \
          Either model them or record why not in DELIBERATELY_UNRENDERED."
     );
+}
+
+/// Compare the fields a struct serializes against one named component schema, in both directions.
+fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json::Value) {
+    let schema_doc = spec
+        .pointer(&format!("/components/schemas/{schema}"))
+        .unwrap_or_else(|| panic!("schema {schema} is absent from the OpenAPI document"));
+    assert_schema_fields_match(schema_doc, schema, wire);
 }
 
 /// Exercise every advertised JSON type (including nullable alternatives) against the real
@@ -521,21 +549,32 @@ pub(super) fn schema_probes(
     }
 }
 
+fn assert_schema_matches<T: Serialize + DeserializeOwned>(
+    spec: &serde_json::Value,
+    schema_doc: &serde_json::Value,
+    label: &str,
+    instance: &T,
+) {
+    let wire = serde_json::to_value(instance).expect("a contract struct must serialize");
+    assert_schema_fields_match(schema_doc, label, &wire);
+    for value in schema_probes(spec, schema_doc, 0) {
+        let encoded = serde_json::to_vec(&value).expect("schema probe must serialize");
+        assert!(
+            serde_json::from_slice::<T>(&encoded).is_ok(),
+            "{label}: an advertised JSON type or nullable alternative cannot decode in this client"
+        );
+    }
+}
+
 fn assert_matches<T: Serialize + DeserializeOwned>(
     spec: &serde_json::Value,
     schema: &str,
     instance: &T,
 ) {
-    let wire = serde_json::to_value(instance).expect("a contract struct must serialize");
-    assert_fields_match(spec, schema, &wire);
-    let document = &spec["components"]["schemas"][schema];
-    for value in schema_probes(spec, document, 0) {
-        let encoded = serde_json::to_vec(&value).expect("schema probe must serialize");
-        assert!(
-            serde_json::from_slice::<T>(&encoded).is_ok(),
-            "{schema}: an advertised JSON type or nullable alternative cannot decode in this client"
-        );
-    }
+    let document = spec
+        .pointer(&format!("/components/schemas/{schema}"))
+        .unwrap_or_else(|| panic!("schema {schema} is absent from the OpenAPI document"));
+    assert_schema_matches(spec, document, schema, instance);
 }
 
 #[test]
@@ -631,6 +670,25 @@ fn info_shapes_match_the_spec() {
             weighted_floor: false,
         },
     );
+    assert_matches(
+        spec,
+        "InfoReadiness",
+        &InfoReadiness {
+            ready: false,
+            reasons: vec![InfoReadinessReason {
+                code: "BUSBAR-0001".into(),
+                since_ms: 0,
+            }],
+        },
+    );
+    assert_matches(
+        spec,
+        "InfoReadinessReason",
+        &InfoReadinessReason {
+            code: "BUSBAR-0001".into(),
+            since_ms: 0,
+        },
+    );
 }
 
 pub(super) fn assert_create_key_request_matches(spec: &serde_json::Value) {
@@ -697,28 +755,22 @@ fn assert_kind_row_fields_match(spec: &serde_json::Value) {
     let item_schema = spec
         .pointer("/components/schemas/KindsPage/properties/items/items")
         .expect("KindsPage items.items schema");
-    let props: BTreeSet<&str> = item_schema
-        .get("properties")
-        .and_then(|p| p.as_object())
-        .expect("KindsPage items.items.properties")
-        .keys()
-        .map(String::as_str)
-        .collect();
-    let wire = serde_json::to_value(sample_kind_row()).expect("KindRow serializes");
-    let modelled: BTreeSet<&str> = wire
-        .as_object()
-        .expect("KindRow serializes to JSON object")
-        .keys()
-        .map(String::as_str)
-        .collect();
-    let phantom: Vec<&str> = modelled.difference(&props).copied().collect();
-    assert!(
-        phantom.is_empty(),
-        "KindRow models {phantom:?}, which KindsPage.items.items does not have"
-    );
-    assert!(
-        schema_accepts(spec, item_schema, &wire),
-        "KindRow serialized field types do not match KindsPage.items.items"
+    assert_schema_matches(spec, item_schema, "KindRow", &sample_kind_row());
+}
+
+fn assert_issued_credential_fields_match(spec: &serde_json::Value) {
+    let item_schema = spec
+        .pointer("/components/schemas/CreatedKeyView/properties/issued/items")
+        .expect("CreatedKeyView issued.items schema");
+    assert_schema_matches(
+        spec,
+        item_schema,
+        "IssuedCredentialView",
+        &IssuedCredentialView {
+            kind: "sigv4".into(),
+            public_id: "AKIA1".into(),
+            secret: "sec".into(),
+        },
     );
 }
 
@@ -726,6 +778,15 @@ fn assert_kind_row_fields_match(spec: &serde_json::Value) {
 fn key_shapes_match_the_spec() {
     let spec = spec();
     assert_matches(spec, "KeyView", &sample_key_view());
+    assert_matches(
+        spec,
+        "KeyAdminView",
+        &KeyAdminView {
+            scope: "read-only".into(),
+            verbs: vec!["get_info".into()],
+            verbs_all: false,
+        },
+    );
     assert_matches(
         spec,
         "KeyPageView",
@@ -743,6 +804,7 @@ fn key_shapes_match_the_spec() {
         },
     );
     assert_kind_row_fields_match(spec);
+    assert_issued_credential_fields_match(spec);
     assert_create_key_request_matches(spec);
     assert_matches(
         spec,
@@ -1650,6 +1712,31 @@ fn spec_contract_rejects_renamed_kind_row_grant_field() {
     assert!(
         std::panic::catch_unwind(|| assert_kind_row_fields_match(&mutated)).is_err(),
         "renaming KindsPage item grant_field must fail the contract gate"
+    );
+}
+
+#[test]
+fn spec_contract_rejects_unmodeled_required_fields_on_inline_schemas() {
+    let mut mutated_kind = spec().clone();
+    mutated_kind["components"]["schemas"]["KindsPage"]["properties"]["items"]["items"]["required"]
+        .as_array_mut()
+        .expect("KindsPage item required")
+        .push(serde_json::json!("new_required_field"));
+    assert!(
+        std::panic::catch_unwind(|| assert_kind_row_fields_match(&mutated_kind)).is_err(),
+        "adding an unmodeled required field to KindsPage.items.items must fail the contract gate"
+    );
+
+    let mut mutated_issued = spec().clone();
+    mutated_issued["components"]["schemas"]["CreatedKeyView"]["properties"]["issued"]["items"]
+        ["required"]
+        .as_array_mut()
+        .expect("issued item required")
+        .push(serde_json::json!("expires_at"));
+    assert!(
+        std::panic::catch_unwind(|| assert_issued_credential_fields_match(&mutated_issued))
+            .is_err(),
+        "adding an unmodeled required field to CreatedKeyView.issued[] must fail the contract gate"
     );
 }
 

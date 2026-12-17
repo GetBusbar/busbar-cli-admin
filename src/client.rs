@@ -348,6 +348,15 @@ impl Client {
     /// the admin token sent as `x-admin-token` and `Authorization: Bearer`. TLS knobs mirror the
     /// Terraform provider.
     pub fn new(endpoint: &str, token: &str, tls: Tls<'_>) -> Result<Self> {
+        Self::new_inner(endpoint, token, tls, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_no_proxy(endpoint: &str, token: &str, tls: Tls<'_>) -> Result<Self> {
+        Self::new_inner(endpoint, token, tls, true)
+    }
+
+    fn new_inner(endpoint: &str, token: &str, tls: Tls<'_>, force_no_proxy: bool) -> Result<Self> {
         let parsed = reqwest::Url::parse(endpoint)
             .map_err(|_| anyhow!("endpoint must be a valid HTTP(S) URL"))?;
         anyhow::ensure!(
@@ -449,11 +458,15 @@ impl Client {
 
         #[cfg(test)]
         let mut pinned = None;
-        if parsed.scheme() == "http" {
+        if parsed.scheme() == "http" || force_no_proxy {
             // Cleartext http:// is permitted only for loopback endpoints; disable inherited proxy
-            // settings and pin `localhost` directly to loopback addresses (127.0.0.1 / ::1) so a
-            // poisoned hosts file or DNS resolver can never route cleartext credentials off-host.
+            // settings (and in-process HTTPS tests opt into `no_proxy` so ambient proxy env vars
+            // cannot intercept loopback listeners).
             builder = builder.no_proxy();
+        }
+        if parsed.scheme() == "http" {
+            // Pin `localhost` directly to loopback addresses (127.0.0.1 / ::1) so a poisoned
+            // hosts file or DNS resolver can never route cleartext credentials off-host.
             if let Some((host, addrs)) = loopback_pin(&parsed) {
                 builder = builder.resolve_to_addrs(host, &addrs);
                 #[cfg(test)]
@@ -630,45 +643,55 @@ impl Client {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&secs| (1..=3600).contains(&secs));
+            .filter(|&secs| secs >= 1);
         let committed_conflict_op =
             (method == Method::POST && rel.ends_with("/rotate")) || method == Method::DELETE;
         if status == StatusCode::CONFLICT {
-            if let Some(body) = Self::read_small_conflict_body(resp, deadline) {
-                if self.if_match.is_some() {
-                    if let Some(message) = Self::stale_if_match_conflict(&body) {
+            match Self::read_small_conflict_body(resp, deadline) {
+                ConflictBody::Complete(body) => {
+                    if self.if_match.is_some() {
+                        if let Some(message) = Self::stale_if_match_conflict(&body) {
+                            return Err(anyhow!(message));
+                        }
+                    }
+                    if let Some(message) = Self::action_in_flight_conflict(&body) {
                         return Err(anyhow!(message));
                     }
-                }
-                if let Some(message) = Self::action_in_flight_conflict(&body) {
-                    return Err(anyhow!(message));
-                }
-                if committed_conflict_op {
-                    if let Some(message) = Self::committed_mutation(&body, method, rel) {
-                        return Err(anyhow!(message));
+                    if committed_conflict_op {
+                        if let Some(message) = Self::committed_mutation(&body, method, rel) {
+                            return Err(anyhow!(message));
+                        }
+                    }
+                    if mutation {
+                        if let Some(message) = Self::committed_reason_conflict(&body, method, rel) {
+                            return Err(anyhow!(message));
+                        }
+                    }
+                    if self.idempotency_key.is_some() {
+                        if let Some(message) = Self::idempotency_conflict(&body, retry_after_secs) {
+                            return Err(anyhow!(message));
+                        }
+                    }
+                    if committed_conflict_op {
+                        if let Some(message) = Self::definite_conflict_refusal(&body) {
+                            return Err(anyhow!(message));
+                        }
+                    }
+                    if committed_conflict_op {
+                        return Err(anyhow!(
+                            "gateway returned {status}; response body withheld because it may contain credentials; {}",
+                            self.uncertain_mutation_context()
+                        ));
                     }
                 }
-                if mutation {
-                    if let Some(message) = Self::committed_reason_conflict(&body, method, rel) {
-                        return Err(anyhow!(message));
+                ConflictBody::UnreadableOrOversized => {
+                    if mutation || committed_conflict_op {
+                        return Err(anyhow!(
+                            "gateway returned {status}; response body withheld because it may contain credentials; {}",
+                            self.uncertain_mutation_context()
+                        ));
                     }
                 }
-                if self.idempotency_key.is_some() {
-                    if let Some(message) = Self::idempotency_conflict(&body, retry_after_secs) {
-                        return Err(anyhow!(message));
-                    }
-                }
-                if committed_conflict_op {
-                    if let Some(message) = Self::definite_conflict_refusal(&body) {
-                        return Err(anyhow!(message));
-                    }
-                }
-            }
-            if committed_conflict_op {
-                return Err(anyhow!(
-                    "gateway returned {status}; response body withheld because it may contain credentials; {}",
-                    self.uncertain_mutation_context()
-                ));
             }
         }
         let msg = match status {
@@ -690,20 +713,21 @@ impl Client {
         Err(anyhow!(msg))
     }
 
-    /// Read a small bounded 409 error body into zeroized memory for fixed-code classification.
-    fn read_small_conflict_body(
-        resp: Response,
-        deadline: std::time::Instant,
-    ) -> Option<Zeroizing<Vec<u8>>> {
+    /// Read a small bounded 409 error body into zeroized memory for fixed-code classification,
+    /// distinguishing a complete body from one that was truncated, interrupted, timed out, or
+    /// oversized.
+    fn read_small_conflict_body(resp: Response, deadline: std::time::Instant) -> ConflictBody {
         const LIMIT: u64 = 16 * 1024;
         if resp.content_length().is_some_and(|length| length > LIMIT) {
-            return None;
+            return ConflictBody::UnreadableOrOversized;
         }
-        let body = read_bounded(resp, LIMIT + 1, LIMIT as usize + 1, Some(deadline)).ok()?;
+        let Ok(body) = read_bounded(resp, LIMIT + 1, LIMIT as usize + 1, Some(deadline)) else {
+            return ConflictBody::UnreadableOrOversized;
+        };
         if body.len() as u64 > LIMIT {
-            return None;
+            return ConflictBody::UnreadableOrOversized;
         }
-        Some(body)
+        ConflictBody::Complete(body)
     }
 
     /// Classify Busbar 1.6.0's stale `If-Match` 409 `version_conflict` (`stale_if_match`) as a
@@ -1222,6 +1246,11 @@ impl Client {
     pub fn config_apply(&self, body: impl Into<Zeroizing<Vec<u8>>>) -> Result<ConfigApplyView> {
         self.send_json_body(Method::POST, "/config/apply", body.into(), true)
     }
+}
+
+enum ConflictBody {
+    Complete(Zeroizing<Vec<u8>>),
+    UnreadableOrOversized,
 }
 
 #[derive(Deserialize)]

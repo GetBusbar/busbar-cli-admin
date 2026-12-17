@@ -341,13 +341,35 @@ fn client_hello_groups(hello: &[u8]) -> (Vec<u16>, Option<u16>) {
     (groups, first_share)
 }
 
+fn accept_within(listener: &std::net::TcpListener, timeout: Duration) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting {timeout:?} for client connection on {}",
+                    listener.local_addr().unwrap()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    }
+}
+
 /// The ClientHello the CLI sends to an `https` endpoint, read off the socket.
 fn captured_client_hello() -> Vec<u8> {
     use std::io::Read as _;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept_within(&listener, Duration::from_secs(10));
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -363,9 +385,16 @@ fn captured_client_hello() -> Vec<u8> {
         insecure: true,
         ..Tls::default()
     };
-    let client = Client::new(&format!("https://{address}"), "token", tls).unwrap();
-    assert!(client.info().is_err());
-    worker.join().unwrap()
+    let client = Client::new_no_proxy(&format!("https://{address}"), "token", tls).unwrap();
+    let err = client
+        .info()
+        .expect_err("truncated TLS handshake must fail");
+    let hello = worker.join().unwrap();
+    assert!(
+        !hello.is_empty(),
+        "listener received no ClientHello ({err:#})"
+    );
+    hello
 }
 
 /// Owner ruling (4 Dec 2026): the CLI uses Engine's crypto provider and policy (AWS-LC), so it
@@ -1689,7 +1718,7 @@ fn tls_handshake_error_reports_tls_failure_not_unreachable() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept_within(&listener, Duration::from_secs(10));
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         // Drain the full hybrid PQ ClientHello (~2.6 KiB) before replying so the kernel never
         // sends a TCP RST on close.
@@ -1700,7 +1729,8 @@ fn tls_handshake_error_reports_tls_failure_not_unreachable() {
         let _ = stream.flush();
         let _ = stream.read(&mut hello);
     });
-    let client = Client::new(&format!("https://{address}"), "token", Tls::default()).unwrap();
+    let client =
+        Client::new_no_proxy(&format!("https://{address}"), "token", Tls::default()).unwrap();
     let err = client
         .info()
         .expect_err("TLS alert on https endpoint must fail TLS handshake");
@@ -2089,14 +2119,22 @@ fn read_bounded_enforces_end_to_end_deadline_across_slow_chunks() {
 #[test]
 fn config_etag_rejects_wildcard_and_429_surfaces_retry_after() {
     use std::io::{Read as _, Write as _};
+    let in_flight = r#"{"code":"BUSBAR-0001","error":{"code":"conflict","reason":"idempotency_in_flight","message":"hidden","request_id":"req_1","retryable":true,"details":{}}}"#;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
         let responses = [
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"bogus\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
-            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"bogus\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]".to_string(),
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7200\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nRetry-After: 7200\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                in_flight.len(),
+                in_flight
+            ),
         ];
         for reply in responses {
             let (mut stream, _) = listener.accept().unwrap();
@@ -2132,6 +2170,18 @@ fn config_etag_rejects_wildcard_and_429_surfaces_retry_after() {
 
     let err = client.info().expect_err("429 must fail");
     assert!(err.to_string().contains("wait 12s"), "{err}");
+
+    let err = client.info().expect_err("429 Retry-After: 7200 must fail");
+    assert!(err.to_string().contains("wait 7200s"), "{err}");
+
+    let err = client.info().expect_err("429 Retry-After: 0 must fail");
+    assert!(err.to_string().contains("wait briefly"), "{err}");
+
+    let keyed = client.with_idempotency_key("op-retry-after-7200").unwrap();
+    let err = keyed
+        .rotate_key("vk_1")
+        .expect_err("409 idempotency_in_flight with Retry-After: 7200 must fail");
+    assert!(err.to_string().contains("wait 7200s"), "{err}");
 
     worker.join().unwrap();
 }
@@ -2618,7 +2668,7 @@ z6+/8SyBS3Tb/50rVAW4LrgUAuozSkl6i+r2EgxQVa8VrQWFWkwFijNA\n\
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = accept_within(&listener, Duration::from_secs(10));
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let conn = rustls::ServerConnection::new(cfg).unwrap();
@@ -2656,7 +2706,8 @@ z6+/8SyBS3Tb/50rVAW4LrgUAuozSkl6i+r2EgxQVa8VrQWFWkwFijNA\n\
 
     // 1. Default client rejects untrusted server certificate before sending any HTTP bytes.
     let (addr, server) = spawn_tls_once(Arc::clone(&server_config));
-    let default_client = Client::new(&format!("https://{addr}"), "token", Tls::default()).unwrap();
+    let default_client =
+        Client::new_no_proxy(&format!("https://{addr}"), "token", Tls::default()).unwrap();
     let err = default_client
         .info()
         .expect_err("default client must reject untrusted server certificate");
@@ -2671,7 +2722,7 @@ z6+/8SyBS3Tb/50rVAW4LrgUAuozSkl6i+r2EgxQVa8VrQWFWkwFijNA\n\
 
     // 2. --ca-cert trusts the fixture CA and completes the request.
     let (addr, server) = spawn_tls_once(Arc::clone(&server_config));
-    let ca_client = Client::new(
+    let ca_client = Client::new_no_proxy(
         &format!("https://{addr}"),
         "token",
         Tls {
@@ -2689,7 +2740,7 @@ z6+/8SyBS3Tb/50rVAW4LrgUAuozSkl6i+r2EgxQVa8VrQWFWkwFijNA\n\
 
     // 3. --insecure skips verification and completes the request.
     let (addr, server) = spawn_tls_once(server_config);
-    let insecure_client = Client::new(
+    let insecure_client = Client::new_no_proxy(
         &format!("https://{addr}"),
         "token",
         Tls {
@@ -2709,7 +2760,7 @@ z6+/8SyBS3Tb/50rVAW4LrgUAuozSkl6i+r2EgxQVa8VrQWFWkwFijNA\n\
 
     // 4. mTLS: missing client cert is rejected; matching --client-cert + --client-key is presented.
     let (addr, server) = spawn_tls_once(Arc::clone(&mtls_config));
-    let no_mtls_client = Client::new(
+    let no_mtls_client = Client::new_no_proxy(
         &format!("https://{addr}"),
         "token",
         Tls {
@@ -2732,7 +2783,7 @@ z6+/8SyBS3Tb/50rVAW4LrgUAuozSkl6i+r2EgxQVa8VrQWFWkwFijNA\n\
     );
 
     let (addr, server) = spawn_tls_once(mtls_config);
-    let mtls_client = Client::new(
+    let mtls_client = Client::new_no_proxy(
         &format!("https://{addr}"),
         "token",
         Tls {

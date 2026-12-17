@@ -958,19 +958,43 @@ fn render_created_and_rotated_flush_failure_reports_undelivered_credential() {
     );
 }
 
-/// Answer one request with a 200 JSON `body`, draining the request before closing.
+/// Answer one request with a 200 JSON `body`, draining the full request headers and body before replying.
 fn serve_json_once(body: &'static str) -> String {
     use std::io::Read as _;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         if let Ok((mut socket, _)) = listener.accept() {
-            let mut head = Vec::new();
+            let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req = Vec::new();
             let mut chunk = [0u8; 1024];
-            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
                 match socket.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        req.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&req[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if req.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             let _ = write!(
@@ -979,7 +1003,6 @@ fn serve_json_once(body: &'static str) -> String {
                 body.len()
             );
             let _ = socket.shutdown(std::net::Shutdown::Write);
-            let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             while let Ok(n) = socket.read(&mut chunk) {
                 if n == 0 {
                     break;

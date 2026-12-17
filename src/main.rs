@@ -1468,35 +1468,29 @@ impl<'a> SecretSink<'a> {
                 "--output-secret-to requires a filename"
             );
         }
-        let inherited = path
-            .strip_prefix("/dev/fd")
-            .ok()
-            .and_then(|p| p.to_str())
-            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-        if inherited {
-            #[cfg(unix)]
-            let file = duplicate_secret_fd(path)?;
-            #[cfg(not(unix))]
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .with_context(|| format!("opening --output-secret-to {}", path.display()))?;
-            #[cfg(unix)]
-            let (shares_stdout, shares_stderr) =
-                (shares_standard_fd(&file, 1), shares_standard_fd(&file, 2));
-            #[cfg(not(unix))]
-            let (shares_stdout, shares_stderr) = (false, false);
-            return Ok(Self {
-                path,
-                file,
-                directory: None,
-                shares_stdout,
-                shares_stderr,
-                temporary: None,
-                staging: None,
-                target: None,
-                _lock: None,
-            });
+        #[cfg(unix)]
+        {
+            let inherited = path
+                .strip_prefix("/dev/fd")
+                .ok()
+                .and_then(|p| p.to_str())
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+            if inherited {
+                let file = duplicate_secret_fd(path)?;
+                let (shares_stdout, shares_stderr) =
+                    (shares_standard_fd(&file, 1), shares_standard_fd(&file, 2));
+                return Ok(Self {
+                    path,
+                    file,
+                    directory: None,
+                    shares_stdout,
+                    shares_stderr,
+                    temporary: None,
+                    staging: None,
+                    target: None,
+                    _lock: None,
+                });
+            }
         }
         let parent = path
             .parent()

@@ -2128,3 +2128,33 @@ fn config_etag_rejects_wildcard_and_429_surfaces_retry_after() {
 
     worker.join().unwrap();
 }
+
+#[test]
+fn loopback_pin_covers_localhost_variants_and_skips_non_matching_urls() {
+    for (raw, expected_host, expected_port) in [
+        ("http://localhost", "localhost", 80),
+        ("http://localhost:8081", "localhost", 8081),
+        ("http://LOCALHOST.:9090", "localhost.", 9090),
+    ] {
+        let parsed = reqwest::Url::parse(raw).unwrap();
+        let (host, addrs) = loopback_pin(&parsed).expect(raw);
+        assert_eq!(host, expected_host, "{raw}");
+        assert_eq!(
+            addrs,
+            [
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, expected_port)),
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, expected_port)),
+            ],
+            "{raw}"
+        );
+    }
+    for raw in [
+        "https://localhost:8081",
+        "http://127.0.0.1:8081",
+        "http://[::1]:8081",
+        "http://localhost.example.com:8081",
+    ] {
+        let parsed = reqwest::Url::parse(raw).unwrap();
+        assert!(loopback_pin(&parsed).is_none(), "{raw} must not be pinned");
+    }
+}

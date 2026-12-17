@@ -420,7 +420,11 @@ static SECRET_WRITTEN_TO_STDERR: std::sync::atomic::AtomicBool =
 
 fn main() {
     if let Err(e) = run() {
-        if !SECRET_WRITTEN_TO_STDERR.load(std::sync::atomic::Ordering::SeqCst) {
+        if SECRET_WRITTEN_TO_STDERR.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = write_stderr_line_bounded(format_args!(
+                "error: credential delivered to stderr; summary output failed"
+            ));
+        } else {
             let _ = write_stderr_line_bounded(format_args!("error: {e:#}"));
         }
         std::process::exit(1);
@@ -2232,8 +2236,15 @@ impl BoundedStdout {
         }
         #[cfg(windows)]
         if self.non_disk {
+            // Note: on Windows a synchronous `WriteFile` blocked on a stalled pipe cannot be
+            // interrupted safely from a pure-std worker without Win32 `CancelSynchronousIo`, so a
+            // timed-out write reports `UNDELIVERED_CREDENTIAL` (which instructs the operator to
+            // inspect gateway state rather than retry blindly). Checking a shared `cancelled` flag
+            // before acquiring stdout/writing prevents a queued worker from starting a late write
+            // after the caller has already timed out.
             struct WindowsBoundedStdout {
                 deadline: std::time::Instant,
+                cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
             }
             impl Write for WindowsBoundedStdout {
                 fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -2244,6 +2255,8 @@ impl BoundedStdout {
                         .deadline
                         .checked_duration_since(std::time::Instant::now())
                     else {
+                        self.cancelled
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "timed out writing stdout",
@@ -2251,19 +2264,30 @@ impl BoundedStdout {
                     };
                     let owned = Zeroizing::new(buf.to_vec());
                     let len = owned.len();
+                    let cancelled = std::sync::Arc::clone(&self.cancelled);
                     let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
                     std::thread::spawn(move || {
+                        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
                         let mut lock = std::io::stdout().lock();
+                        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
                         let res = lock.write_all(&owned);
                         let _ = tx.send(res);
                     });
                     match rx.recv_timeout(rem) {
                         Ok(Ok(())) => Ok(len),
                         Ok(Err(e)) => Err(e),
-                        Err(_) => Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "timed out writing stdout",
-                        )),
+                        Err(_) => {
+                            self.cancelled
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "timed out writing stdout",
+                            ))
+                        }
                     }
                 }
                 fn flush(&mut self) -> std::io::Result<()> {
@@ -2271,27 +2295,41 @@ impl BoundedStdout {
                         .deadline
                         .checked_duration_since(std::time::Instant::now())
                     else {
+                        self.cancelled
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "timed out flushing stdout",
                         ));
                     };
+                    let cancelled = std::sync::Arc::clone(&self.cancelled);
                     let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
                     std::thread::spawn(move || {
+                        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
                         let mut lock = std::io::stdout().lock();
+                        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
                         let _ = tx.send(lock.flush());
                     });
                     match rx.recv_timeout(rem) {
                         Ok(res) => res,
-                        Err(_) => Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "timed out flushing stdout",
-                        )),
+                        Err(_) => {
+                            self.cancelled
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "timed out flushing stdout",
+                            ))
+                        }
                     }
                 }
             }
             let mut bounded = WindowsBoundedStdout {
                 deadline: std::time::Instant::now() + INHERITED_SINK_WRITE_TIMEOUT,
+                cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
             let mut buffered = ZeroizingBufWriter::new(&mut bounded);
             let result = f(&mut buffered)?;

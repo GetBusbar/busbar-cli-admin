@@ -22,7 +22,40 @@ fn parse_labels_allows_empty_value() {
     assert_eq!(m.get("k").copied(), Some(""));
 }
 
-// Calls the REAL `resolve_plane_grants` that `cmd_keys_create` uses, never a copy of it.
+// Calls the `#[cfg(test)]` `resolve_plane_grants` wrapper (which delegates to
+// `resolve_plane_grants_opt(..., Some(declared_fields))`), plus direct `None` tests below.
+#[test]
+fn plane_grants_opt_validates_syntax_and_non_empty_items_with_and_without_discovery() {
+    let declared = vec!["allowed_pools".to_string(), "allowed_tools".to_string()];
+
+    for fields in [None, Some(declared.as_slice())] {
+        let empty_err =
+            resolve_plane_grants_opt(false, false, &[], &["allowed_pools=".to_string()], fields)
+                .unwrap_err();
+        assert!(
+            empty_err
+                .to_string()
+                .contains("--grant allowed_pools= requires a non-empty item"),
+            "unexpected empty-item error: {empty_err:#}"
+        );
+
+        let bad_field_err =
+            resolve_plane_grants_opt(false, false, &[], &["Allowed-x=y".to_string()], fields)
+                .unwrap_err();
+        assert!(
+            bad_field_err
+                .to_string()
+                .contains("invalid plane grant field"),
+            "unexpected malformed-field error: {bad_field_err:#}"
+        );
+    }
+
+    // Production explicit-grant path passes `None` (no discovery needed).
+    let explicit =
+        resolve_plane_grants_opt(false, false, &[], &["allowed_pools=p1".to_string()], None)
+            .unwrap();
+    assert_eq!(explicit.get("allowed_pools"), Some(&vec!["p1".to_string()]));
+}
 #[test]
 fn plane_grants_follow_v1_6_0_semantics_and_declared_fields() {
     let declared = vec!["allowed_models".to_string(), "allowed_tools".to_string()];
@@ -2307,6 +2340,7 @@ fn explicit_grant_keys_create_skips_kinds_without_idempotency_key() {
         while !stop_worker.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                         .unwrap();

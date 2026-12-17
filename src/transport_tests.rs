@@ -1774,6 +1774,17 @@ fn idempotency_key_validation_and_mutation_header_semantics() {
         assert!(err.to_string().contains("--idempotency-key"), "{err}");
     }
 
+    // Boundary lengths (1 and 128 characters) must be accepted.
+    let max_len = "a".repeat(128);
+    for good in ["a", max_len.as_str()] {
+        let base = Client::new("http://127.0.0.1:1", "token", Tls::default()).unwrap();
+        assert!(
+            base.with_idempotency_key(good).is_ok(),
+            "idempotency key of length {} must be accepted",
+            good.len()
+        );
+    }
+
     // Valid key must ride on mutating requests (POST /keys/{id}/rotate) and NOT on read-only
     // requests (GET /info, GET /kinds?category=plane), and an uncertain 5xx must advise replay
     // with the same --idempotency-key.

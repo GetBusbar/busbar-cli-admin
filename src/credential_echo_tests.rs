@@ -306,9 +306,19 @@ fn dropped_responses_warn_only_for_dispatched_mutations() {
         .unwrap_err();
     assert!(!error.to_string().contains("uncertain"));
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    // Use a reserved low port (<1024) on loopback that refuses connections so no concurrent
+    // ephemeral `127.0.0.1:0` test listener can ever claim the same port.
+    let closed_port = [1u16, 7, 9, 19]
+        .into_iter()
+        .find(|&port| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+                std::time::Duration::from_millis(200),
+            )
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
+        })
+        .expect("expected an unused reserved loopback port that refuses connections");
+    let endpoint = format!("http://127.0.0.1:{closed_port}");
     let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
     assert!(!error.to_string().contains("uncertain"));
 }

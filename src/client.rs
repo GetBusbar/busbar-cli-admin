@@ -129,6 +129,24 @@ fn skip_built_in_roots(scheme: &str) -> bool {
     scheme == "http"
 }
 
+fn loopback_pin(parsed: &reqwest::Url) -> Option<(&str, [std::net::SocketAddr; 2])> {
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    Some((
+        host,
+        [
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+        ],
+    ))
+}
+
 /// Bytes of tarball read per base64 step: a multiple of 3, so no chunk but the last is padded.
 const UPLOAD_CHUNK: usize = 3 * 16 * 1024;
 
@@ -430,17 +448,8 @@ impl Client {
             // settings and pin `localhost` directly to loopback addresses (127.0.0.1 / ::1) so a
             // poisoned hosts file or DNS resolver can never route cleartext credentials off-host.
             builder = builder.no_proxy();
-            if let Some(host) = parsed.host_str() {
-                if host.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
-                    let port = parsed.port_or_known_default().unwrap_or(80);
-                    builder = builder.resolve_to_addrs(
-                        host,
-                        &[
-                            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
-                            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
-                        ],
-                    );
-                }
+            if let Some((host, addrs)) = loopback_pin(&parsed) {
+                builder = builder.resolve_to_addrs(host, &addrs);
             }
         }
         if skip_built_in_roots(parsed.scheme()) {

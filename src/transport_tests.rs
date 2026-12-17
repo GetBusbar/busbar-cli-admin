@@ -2604,14 +2604,16 @@ z6+/8SyBS3Tb/50rVAW4LrgUAuozSkl6i+r2EgxQVa8VrQWFWkwFijNA\n\
             .unwrap(),
     );
 
+    type AcceptedTlsClient = (
+        Vec<u8>,
+        Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
+    );
+
     fn spawn_tls_once(
         cfg: Arc<rustls::ServerConfig>,
     ) -> (
         std::net::SocketAddr,
-        std::thread::JoinHandle<(
-            Vec<u8>,
-            Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
-        )>,
+        std::thread::JoinHandle<AcceptedTlsClient>,
     ) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

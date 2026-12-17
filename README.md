@@ -69,7 +69,7 @@ The TLS options mirror the Busbar [Terraform provider](https://github.com/GetBus
 
 ```sh
 export BUSBAR_ENDPOINT=https://busbar.example.com:8081
-export BUSBAR_ADMIN_TOKEN_FILE_UNUSED=   # prefer --token-file for production tokens
+busbar-admin --token-file /path/to/admin.token info
 ```
 
 For local development against a loopback gateway:

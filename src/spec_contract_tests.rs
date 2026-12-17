@@ -2,6 +2,41 @@ use super::*;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+/// Fields modeled for 1.5.x server compatibility that are intentionally absent from the 1.6.0
+/// OpenAPI schema. Listing them explicitly here lets the contract samples populate every field
+/// (so `skip_serializing_if` never hides a typo on a live 1.6.0 field) while still pinning the
+/// exact legacy compat surface.
+const COMPAT_LEGACY_FIELDS: &[(&str, &str, &str)] = &[
+    ("InfoView", "uptime_seconds", "1.5.x compat field"),
+    ("InfoView", "started_at", "1.5.x compat field"),
+    (
+        "InfoView",
+        "process_boot_nonce",
+        "1.5.x compat field replaced by incarnation",
+    ),
+    (
+        "InfoView",
+        "topology",
+        "1.5.x compat field replaced by GET /kinds",
+    ),
+    ("InfoView", "config_persistence", "1.5.x compat field"),
+    (
+        "InfoView",
+        "config_version",
+        "1.5.x compat field replaced by config_generation",
+    ),
+    (
+        "CreatedKeyView",
+        "aws_access_key_id",
+        "1.5.x compat field replaced by issued",
+    ),
+    (
+        "CreatedKeyView",
+        "aws_secret_access_key",
+        "1.5.x compat field replaced by issued",
+    ),
+];
+
 /// Fields a schema marks REQUIRED that this CLI deliberately does not model, each with the
 /// reason it is safe to ignore. Entries are `(schema, field, why)`. Anything not listed here
 /// that core marks required will fail the test — the point is that dropping a required field
@@ -342,7 +377,11 @@ fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json
         .iter()
         .copied()
         .filter(|field| {
-            !props.contains(field) && !patterns.iter().any(|pat| pattern_matches(pat, field))
+            !props.contains(field)
+                && !patterns.iter().any(|pat| pattern_matches(pat, field))
+                && !COMPAT_LEGACY_FIELDS
+                    .iter()
+                    .any(|(s, f, _)| *s == schema && f == field)
         })
         .collect();
     assert!(
@@ -561,16 +600,20 @@ fn info_shapes_match_the_spec() {
                 hook_plugins: vec![],
                 weighted_floor: false,
             },
-            uptime_seconds: None,
-            started_at: None,
+            uptime_seconds: Some(42),
+            started_at: Some(1_700_000_000),
             started_at_ms: Some(0),
-            process_boot_nonce: None,
+            process_boot_nonce: Some("legacy-nonce".into()),
             incarnation: Some("0123456789abcdef0123456789abcdef".into()),
             node_id: Some("node_1".into()),
             deployment_id: Some("dep_1".into()),
-            topology: None,
-            config_persistence: false,
-            config_version: 0,
+            topology: Some(TopologyInfo {
+                pools: 1,
+                models: 1,
+                providers: 1,
+            }),
+            config_persistence: true,
+            config_version: 1,
             config_generation: Some(0),
             config_digest: Some("a".repeat(64)),
             readiness: Some(InfoReadiness {
@@ -676,8 +719,8 @@ fn key_shapes_match_the_spec() {
             expires_at: 0,
             aud: Some("https://api.example".into()),
             group_provisioned: false,
-            aws_access_key_id: None,
-            aws_secret_access_key: None,
+            aws_access_key_id: Some("AKIA1".into()),
+            aws_secret_access_key: Some("sec".into()),
             issued: vec![IssuedCredentialView {
                 kind: "sigv4".into(),
                 public_id: "AKIA1".into(),

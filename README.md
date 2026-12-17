@@ -245,7 +245,7 @@ To remove a leftover lock:
 ### Limits
 
 - **Input and response sizes:** responses and config inputs up to 32 MiB, plugin tarballs up to 128 MiB, each PEM input up to 1 MiB, token files up to 64 KiB.
-- **Timeouts:** standard requests use a 30 s connect/request timeout. Large JSON uploads (`plugins install`, `plugins inspect` and `config apply`) allow up to 600 s for the transfer.
+- **Timeouts:** standard requests use a 30 s connect/request timeout. Large JSON transfers (`plugins install`, `plugins inspect`, `config apply` and `config show`) allow up to 600 s for the transfer.
 - **Endpoints:** must be HTTPS, or plaintext HTTP on loopback addresses only (`localhost`, `127.0.0.0/8`, `::1`). They can't include userinfo, query strings or fragments.
 - **Tokens:** can't contain control characters.
 

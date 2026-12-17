@@ -1440,6 +1440,13 @@ fn validate_windows_secret_name(name: &std::ffi::OsStr) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Test-only fault injection: fail `SecretSink::write` right after `renameat` publishes the
+    /// credential, standing in for a post-rename `fstatat` error (ESTALE/EIO on network mounts).
+    static FAIL_POST_RENAME_VERIFICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct SecretSink<'a> {
     path: &'a Path,
     file: std::fs::File,
@@ -1595,6 +1602,8 @@ impl<'a> SecretSink<'a> {
         let temporary = self.temporary.take();
         let staging = self.staging.take();
         let mut published = false;
+        #[cfg(unix)]
+        let mut renamed = false;
         let result = (|| -> Result<()> {
             // Stream through the fixed-capacity zeroizing buffer (never reallocating) with
             // consistent DEL/C1/bidi escaping, and bound non-regular inherited Unix descriptors
@@ -1653,6 +1662,14 @@ impl<'a> SecretSink<'a> {
                     let target_name = self.target.as_ref().expect("output entry").as_path();
                     nix::fcntl::renameat(Some(fd), staging.as_path(), Some(fd), target_name)
                         .context("publishing --output-secret-to")?;
+                    renamed = true;
+                    #[cfg(test)]
+                    {
+                        anyhow::ensure!(
+                            !FAIL_POST_RENAME_VERIFICATION.with(std::cell::Cell::get),
+                            "injected post-rename verification failure"
+                        );
+                    }
                     let published_stat =
                         fstatat(Some(fd), target_name, AtFlags::AT_SYMLINK_NOFOLLOW)
                             .context("verifying published credential inode")?;
@@ -1749,7 +1766,12 @@ impl<'a> SecretSink<'a> {
                             )
                         })
                         .unwrap_or(false);
-                    if staging_verified {
+                    if renamed {
+                        format!(
+                            "credential output failed after the credential was renamed onto {} in the directory originally opened for it, but post-publication verification failed; inspect that path (it may hold the complete credential) before minting or rotating again",
+                            self.path.display()
+                        )
+                    } else if staging_verified {
                         let identity = self
                             .directory
                             .as_ref()

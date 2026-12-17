@@ -216,9 +216,7 @@ fn pattern_matches(pattern: &str, key: &str) -> bool {
     }
 }
 
-fn extract_schema_fields<'a>(
-    s: &'a serde_json::Value,
-) -> (BTreeSet<&'a str>, BTreeSet<&'a str>, Vec<&'a str>) {
+fn extract_schema_fields(s: &serde_json::Value) -> (BTreeSet<&str>, BTreeSet<&str>, Vec<&str>) {
     let props = s
         .get("properties")
         .and_then(|p| p.as_object())

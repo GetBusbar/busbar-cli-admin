@@ -20,9 +20,6 @@ grep -q 'rustup toolchain install' "$CI" && refuse "toolchain setup is inline in
 # clippy --all-targets and cargo test already compile every target: a separate build compiles them twice.
 grep -q 'cargo build --locked --all-targets' "$CI" && refuse "cargo build --all-targets duplicates the clippy and test compiles"
 
-# A hung test must not be retried: each retry waits out the whole job timeout again.
-grep -E '^  retry:' "$CI" | grep -q 'stuck_or_timeout_failure' && refuse "default retry includes stuck_or_timeout_failure"
-
 # Promotions and tags get the same checks as dev.
 grep -q '"dev"' "$CI" && grep -q '"qa"' "$CI" && grep -q '"main"' "$CI" || refuse "no pipeline for pushes to dev/qa/main"
 grep -q 'CI_COMMIT_TAG' "$CI" || refuse "no pipeline for tags"
@@ -83,11 +80,42 @@ ruby -rpsych -e '
     nil
   end
 
+  check_retry = lambda do |doc|
+    non_jobs = %w[workflow stages variables include image services before_script after_script cache]
+    doc.each do |name, val|
+      next if non_jobs.include?(name)
+      next unless val.is_a?(Hash) && val.key?("retry")
+
+      r = val["retry"]
+      unless r.is_a?(Hash)
+        return "#{name}.retry must be a mapping with explicit `when` (bare integer/scalar #{r.inspect} defaults to `when: always`)"
+      end
+
+      when_val = r["when"]
+      if when_val.nil?
+        return "#{name}.retry is missing `when` (GitLab defaults to `when: always`, which retries timeouts)"
+      end
+
+      when_list = when_val.is_a?(Array) ? when_val : [when_val]
+      return "#{name}.retry.when must be a nonempty list" if when_list.empty?
+
+      when_list.each do |reason|
+        if !reason.is_a?(String) || reason == "always" || reason == "stuck_or_timeout_failure"
+          return "#{name}.retry.when includes disallowed reason #{reason.inspect} (hangs must never be retried)"
+        end
+      end
+    end
+    nil
+  end
+
   doc = Psych.safe_load(File.read(ARGV[0]))
   if (err = check_workflow.call(doc))
     abort "FAIL: #{err}"
   end
   if (err = check_cache.call(doc))
+    abort "FAIL: #{err}"
+  end
+  if (err = check_retry.call(doc))
     abort "FAIL: #{err}"
   end
 
@@ -120,6 +148,23 @@ ruby -rpsych -e '
   early_push = Psych.safe_load(File.read(ARGV[0]))
   early_push["workflow"]["rules"].unshift({ "if" => "$CI_PIPELINE_SOURCE == \"push\"" })
   abort "FAIL: workflow rule-order guard failed to reject early push-source acceptance rule" unless check_workflow.call(early_push)
+
+  # Negative controls: retry must reject bare integers, missing `when`, `when: always`, and
+  # block-style `stuck_or_timeout_failure` on both `default` and individual jobs.
+  bare_retry = Psych.safe_load(File.read(ARGV[0]))
+  bare_retry["default"]["retry"] = 2
+  abort "FAIL: retry guard failed to reject bare integer retry" unless check_retry.call(bare_retry)
+
+  missing_when = Psych.safe_load(File.read(ARGV[0]))
+  missing_when["default"]["retry"] = { "max" => 2 }
+  abort "FAIL: retry guard failed to reject retry missing `when`" unless check_retry.call(missing_when)
+
+  always_retry = Psych.safe_load(File.read(ARGV[0]))
+  always_retry["rust-check"]["retry"] = { "max" => 1, "when" => "always" }
+  abort "FAIL: retry guard failed to reject `when: always`" unless check_retry.call(always_retry)
+
+  block_timeout_retry = Psych.safe_load("---\ndefault:\n  retry:\n    max: 2\n    when:\n      - runner_system_failure\n      - stuck_or_timeout_failure\n")
+  abort "FAIL: retry guard failed to reject block-style stuck_or_timeout_failure" unless check_retry.call(block_timeout_retry)
 ' "$CI" || fail=1
 
 # FIPS positive gate: CI must compile and test the real FIPS-only feature set.

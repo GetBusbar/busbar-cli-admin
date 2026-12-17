@@ -526,3 +526,147 @@ fn catalog_shaped_mutation_applied_conflict_is_reported_as_committed() {
     let rendered = format!("{err:#}");
     assert!(!rendered.contains("committed"), "{rendered}");
 }
+
+fn serve_409_raw(headers: String, body: String) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l.accept() {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let head_str = String::from_utf8_lossy(&raw[..pos]);
+                                for line in head_str.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = write!(
+                s,
+                "HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\n{headers}connection: close\r\n\r\n{body}"
+            );
+            let _ = s.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn truncated_or_oversized_409_warns_uncertain_for_every_mutating_endpoint() {
+    let truncated_prefix =
+        format!(r#"{{"error":{{"reason":"mutation_applied","message":"{CANARY}"#);
+    assert!(truncated_prefix.len() < 512);
+    let oversized_body = format!("{CANARY}{}", "x".repeat(16 * 1024 + 1));
+
+    let make_truncated = || {
+        serve_409_raw(
+            "content-length: 512\r\n".to_string(),
+            truncated_prefix.clone(),
+        )
+    };
+    let make_oversized_len = || {
+        serve_409_raw(
+            format!("content-length: {}\r\n", oversized_body.len()),
+            oversized_body.clone(),
+        )
+    };
+    let make_oversized_stream = || serve_409_raw(String::new(), oversized_body.clone());
+
+    let modes: [(&str, &dyn Fn() -> String); 3] = [
+        ("truncated", &make_truncated),
+        ("oversized_len", &make_oversized_len),
+        ("oversized_stream", &make_oversized_stream),
+    ];
+
+    for (label, spawn_ep) in modes {
+        let err = client(&spawn_ep()).create_key(&mint_request()).unwrap_err();
+        assert_no_canary(&format!("{label} 409 create_key"), &err);
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("mutation outcome is uncertain"),
+            "{label} create_key must warn uncertain: {rendered}"
+        );
+        assert!(rendered.contains("response body withheld"), "{rendered}");
+
+        let err = client(&spawn_ep()).revoke_key("vk_1").unwrap_err();
+        assert_no_canary(&format!("{label} 409 revoke_key"), &err);
+        assert!(
+            format!("{err:#}").contains("mutation outcome is uncertain"),
+            "{label} revoke_key must warn uncertain"
+        );
+
+        let err = client(&spawn_ep())
+            .config_apply(br#"{"config":{}}"#.to_vec())
+            .unwrap_err();
+        assert_no_canary(&format!("{label} 409 config_apply"), &err);
+        assert!(
+            format!("{err:#}").contains("mutation outcome is uncertain"),
+            "{label} config_apply must warn uncertain"
+        );
+
+        let err = client(&spawn_ep())
+            .install_plugin(br#"{"file":"p.tar.gz","tarball_b64":""}"#.to_vec())
+            .unwrap_err();
+        assert_no_canary(&format!("{label} 409 install_plugin"), &err);
+        assert!(
+            format!("{err:#}").contains("mutation outcome is uncertain"),
+            "{label} install_plugin must warn uncertain"
+        );
+
+        let err = client(&spawn_ep()).reload_plugins().unwrap_err();
+        assert_no_canary(&format!("{label} 409 reload_plugins"), &err);
+        assert!(
+            format!("{err:#}").contains("mutation outcome is uncertain"),
+            "{label} reload_plugins must warn uncertain"
+        );
+
+        // Non-mutating inspect_plugin must not emit uncertain-mutation guidance on truncated/oversized 409.
+        let err = client(&spawn_ep())
+            .inspect_plugin(b"{}".to_vec())
+            .unwrap_err();
+        assert_no_canary(&format!("{label} 409 inspect_plugin"), &err);
+        assert!(
+            !format!("{err:#}").contains("uncertain"),
+            "{label} inspect_plugin must not warn uncertain"
+        );
+    }
+
+    // Complete non-committed 409 body on POST /keys must still report a definite refusal without uncertain.
+    let ep_refusal = serve_status(
+        "409 Conflict",
+        format!(
+            r#"{{"code":"BUSBAR-0409","error":{{"code":"conflict","reason":"already_exists","message":"{CANARY}"}}}}"#
+        ),
+    );
+    let err = client(&ep_refusal).create_key(&mint_request()).unwrap_err();
+    assert_no_canary("complete non-committed 409 create_key", &err);
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("response body withheld"), "{rendered}");
+    assert!(
+        !rendered.contains("uncertain"),
+        "complete non-committed 409 on create_key must not warn uncertain: {rendered}"
+    );
+}

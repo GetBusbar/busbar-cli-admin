@@ -1789,7 +1789,7 @@ fn raw_json_fallback_normalizes_carriage_return_whitespace() {
 
 #[test]
 fn grantless_keys_create_sends_1_6_issue_field_without_kinds_preflight() {
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -1869,7 +1869,7 @@ fn grantless_keys_create_sends_1_6_issue_field_without_kinds_preflight() {
 
 #[test]
 fn action_in_flight_409_is_reported_non_retryable_even_on_rotate() {
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
@@ -2269,7 +2269,7 @@ fn non_secret_bounded_stdout_allows_dev_null_while_secret_mode_rejects_it() {
 
 #[test]
 fn explicit_grant_keys_create_skips_kinds_without_idempotency_key() {
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,

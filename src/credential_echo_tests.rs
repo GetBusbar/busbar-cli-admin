@@ -470,3 +470,59 @@ fn requests_carry_both_token_headers_and_never_follow_redirects() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn catalog_shaped_mutation_applied_conflict_is_reported_as_committed() {
+    let catalog_applied = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict",
+            "reason": "mutation_applied",
+            "message": CANARY,
+            "request_id": "req_1",
+            "retryable": false,
+            "details": {}
+        }
+    });
+    assert!(
+        Client::definite_conflict_refusal(catalog_applied.to_string().as_bytes()).is_none(),
+        "definite_conflict_refusal must never treat error.reason=mutation_applied as nothing changed"
+    );
+
+    let endpoint = serve_status("409 Conflict", catalog_applied.to_string());
+    let err = client(&endpoint).rotate_key("vk_1").unwrap_err();
+    assert_no_canary("catalog mutation_applied rotate", &err);
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("committed key rotation"), "{rendered}");
+    assert!(!rendered.contains("nothing changed"), "{rendered}");
+
+    let endpoint = serve_status("409 Conflict", catalog_applied.to_string());
+    let err = client(&endpoint).delete_key("vk_1").unwrap_err();
+    assert_no_canary("catalog mutation_applied delete", &err);
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("committed key deletion"), "{rendered}");
+    assert!(!rendered.contains("nothing changed"), "{rendered}");
+
+    let endpoint = serve_status("409 Conflict", catalog_applied.to_string());
+    let err = client(&endpoint).create_key(&mint_request()).unwrap_err();
+    assert_no_canary("catalog mutation_applied create", &err);
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("committed key creation"), "{rendered}");
+    assert!(rendered.contains("unrecoverable"), "{rendered}");
+    assert!(rendered.contains("delete or rotate"), "{rendered}");
+
+    let endpoint = serve_status("409 Conflict", catalog_applied.to_string());
+    let err = client(&endpoint).revoke_key("vk_1").unwrap_err();
+    assert_no_canary("catalog mutation_applied revoke", &err);
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("committed the mutation"), "{rendered}");
+
+    // Stateless inspection must not emit committed-mutation guidance.
+    let endpoint = serve_status("409 Conflict", catalog_applied.to_string());
+    let err = client(&endpoint)
+        .inspect_plugin(b"{}".to_vec())
+        .unwrap_err();
+    assert_no_canary("catalog mutation_applied inspect", &err);
+    let rendered = format!("{err:#}");
+    assert!(!rendered.contains("committed"), "{rendered}");
+}

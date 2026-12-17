@@ -208,11 +208,13 @@ fn streamed_plugin_body_keeps_the_read_local_refusals() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A plain-`http` endpoint skips the root store only; `https` always loads it.
+/// Plain-`http` and `--insecure` endpoints skip loading the platform's root store; verified `https` loads it.
 #[test]
-fn only_plain_http_can_skip_the_root_store() {
-    assert!(!skip_built_in_roots("https"));
-    assert!(skip_built_in_roots("http"));
+fn only_plain_http_and_insecure_skip_the_root_store() {
+    assert!(!skip_built_in_roots("https", false));
+    assert!(skip_built_in_roots("https", true));
+    assert!(skip_built_in_roots("http", false));
+    assert!(skip_built_in_roots("http", true));
 }
 
 #[cfg(unix)]
@@ -2321,4 +2323,434 @@ fn plane_grant_fields_enforces_the_cumulative_budget() {
     );
     assert!(format!("{err:#}").contains("timed out"), "{err:#}");
     worker.join().unwrap();
+}
+
+#[test]
+fn large_json_body_surfaces_connect_refused_and_early_401_without_uncertain() {
+    use std::io::{Read as _, Write as _};
+
+    // Payload > 8192 bytes so a streaming Reader body would have stalled on the second chunk and
+    // hidden the real connection/HTTP failure behind a body-channel error.
+    let payload = Zeroizing::new(
+        format!("{{\"config\":{{\"pad\":\"{}\"}}}}", "x".repeat(24 * 1024)).into_bytes(),
+    );
+
+    let closed_port = [1u16, 7, 9, 19]
+        .into_iter()
+        .find(|&port| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+                Duration::from_millis(200),
+            )
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
+        })
+        .expect("expected an unused reserved loopback port that refuses connections");
+    let refused_client = Client::new(
+        &format!("http://127.0.0.1:{closed_port}"),
+        "token",
+        Tls::default(),
+    )
+    .unwrap();
+    let err = refused_client
+        .config_apply(payload.clone())
+        .expect_err("connection refused on large config apply must fail");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("no gateway reachable"), "{rendered}");
+    assert!(!rendered.contains("uncertain"), "{rendered}");
+
+    // Early 401 followed by close before draining the >8 KiB body.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => head.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let _ = stream.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let err = client
+        .config_apply(payload)
+        .expect_err("early 401 on large config apply must fail");
+    worker.join().unwrap();
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("admin token rejected (401 Unauthorized)"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("uncertain"), "{rendered}");
+}
+
+#[test]
+fn bodiless_posts_send_content_length_zero() {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let replies = [
+            r#"{"id":"vk_1","name":"svc","token":"bbk_1"}"#,
+            r#"{"revoked":"vk_1"}"#,
+            r#"{"plugins":[]}"#,
+        ];
+        let mut heads = Vec::new();
+        for body in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            heads.push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+        heads
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    client.rotate_key("vk_1").unwrap();
+    client.revoke_key("vk_1").unwrap();
+    client.reload_plugins().unwrap();
+
+    let heads = worker.join().unwrap();
+    assert_eq!(heads.len(), 3);
+    assert!(heads[0].starts_with("post /api/v1/admin/keys/vk_1/rotate "));
+    assert!(heads[1].starts_with("post /api/v1/admin/keys/vk_1/revoke "));
+    assert!(heads[2].starts_with("post /api/v1/admin/plugins/reload "));
+    for head in &heads {
+        assert!(
+            head.contains("\r\ncontent-length: 0\r\n"),
+            "bodiless POST missing Content-Length: 0:\n{head}"
+        );
+    }
+}
+
+#[test]
+fn plane_grant_fields_merges_pages_and_sends_cursor() {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let pages = [
+            r#"{"items":[{"kind":"llm","category":"plane","grant_field":"allowed_models"},{"kind":"auth","category":"auth","grant_field":null}],"next_cursor":"page-2"}"#,
+            r#"{"items":[{"kind":"tools","category":"plane","grant_field":"allowed_tools"},{"kind":"llm2","category":"plane","grant_field":"allowed_models"}],"next_cursor":null}"#,
+        ];
+        let mut request_lines = Vec::new();
+        for body in pages {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head_str = String::from_utf8_lossy(&head);
+            request_lines.push(head_str.lines().next().unwrap_or("").to_string());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+        request_lines
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let fields = client.plane_grant_fields().unwrap();
+    let reqs = worker.join().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[0].starts_with("GET /api/v1/admin/kinds?category=plane "),
+        "{:?}",
+        reqs
+    );
+    assert!(
+        reqs[1].contains("category=plane") && reqs[1].contains("cursor=page-2"),
+        "{:?}",
+        reqs
+    );
+    assert_eq!(
+        fields,
+        vec!["allowed_models".to_string(), "allowed_tools".to_string()]
+    );
+}
+
+#[test]
+fn tls_verification_ca_cert_insecure_and_mtls_handshake() {
+    use rustls::pki_types::pem::PemObject as _;
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+
+    const CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBeTCCAR6gAwIBAgIUBp8aLaNq7PlK6rZikM6BDkJnS8cwCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOYnVzYmFyLXRlc3QtY2EwIBcNMjYxMjE3MDk1MjI4WhgPMjEw\n\
+MDExMTkwOTUyMjhaMBkxFzAVBgNVBAMMDmJ1c2Jhci10ZXN0LWNhMFkwEwYHKoZI\n\
+zj0CAQYIKoZIzj0DAQcDQgAEqFYJ5wd1MzOyqdo0P5XfDep57MJaAs7ThjCOLTA2\n\
+Q1pTe4wC9byPUbxgjXsFBWWdDR5ENm369GYaNfQ5ytvDeaNCMEAwDwYDVR0TAQH/\n\
+BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFH0rwIni7hwSK6XnquS3\n\
+Xa0Sha2rMAoGCCqGSM49BAMCA0kAMEYCIQCkqD8kZ09/sCbqFMbjFtQe388NP1JI\n\
+1MmkNtHl4KrTWwIhAIaVtuGdhxM/ydT3NCWqfmuCm0aA6ve7pOctTZOt+jc2\n\
+-----END CERTIFICATE-----\n";
+
+    const SRV_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBgzCCASigAwIBAgIUGgLELXpJlyz3uyiRM/N9VomDXj4wCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOYnVzYmFyLXRlc3QtY2EwIBcNMjYxMjE3MDk1MjI4WhgPMjEw\n\
+MDExMTkwOTUyMjhaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG\n\
+CCqGSM49AwEHA0IABNylOAoNuREzg2JpkiKzSp80Hval9K4LhJd3eO3bWQZAYGRR\n\
+66WfcsgeK0B6IZm6dvQL3VzGSYMt5NHvaHKZ+6KjUTBPMAwGA1UdEwEB/wQCMAAw\n\
+DgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGC\n\
+CWxvY2FsaG9zdIcEfwAAATAKBggqhkjOPQQDAgNJADBGAiEAykDWSIDSrMmEugG7\n\
+mAQXzAx7xkaWjqj9lEmq17APcCoCIQDCnbZdyEQxTPrHRS41O/jo9MOLdXmF3sxg\n\
+OC9/OpI78w==\n\
+-----END CERTIFICATE-----\n";
+
+    const SRV_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgaoTwz7OAW18Is+9J\n\
+6YVJoXuG4vfIXDNkYKzzAx5qnrWhRANCAATcpTgKDbkRM4NiaZIis0qfNB72pfSu\n\
+C4SXd3jt21kGQGBkUeuln3LIHitAeiGZunb0C91cxkmDLeTR72hymfui\n\
+-----END PRIVATE KEY-----\n";
+
+    const CLI_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBiTCCAS+gAwIBAgIUGgLELXpJlyz3uyiRM/N9VomDXj8wCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOYnVzYmFyLXRlc3QtY2EwIBcNMjYxMjE3MDk1MjI4WhgPMjEw\n\
+MDExMTkwOTUyMjhaMB0xGzAZBgNVBAMMEmJ1c2Jhci10ZXN0LWNsaWVudDBZMBMG\n\
+ByqGSM49AgEGCCqGSM49AwEHA0IABDMvAX8ppNq+IYFYYQE1sTBFC8Z9z3/Pr7/x\n\
+LIFLdNv/nStUBbguuBQC6jNKSXqL6vYSDFBVrxWtBYVaTAWKM0CjTzBNMAwGA1Ud\n\
+EwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMCMBgG\n\
+A1UdEQQRMA+CDWJ1c2Jhci1jbGllbnQwCgYIKoZIzj0EAwIDSAAwRQIhAOz47yez\n\
+00ISFOqnXoQkg6gK2Y2/2My+NspfEFIsT3ggAiB5jTpP6bj5NIkP9shAZjqEoa0b\n\
+yzh1hFzUPPTK52jQbg==\n\
+-----END CERTIFICATE-----\n";
+
+    const CLI_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgb97lEGvOwIMqfARW\n\
+ENfR71Sr64CAVSRizy+asoduVEqhRANCAAQzLwF/KaTaviGBWGEBNbEwRQvGfc9/\n\
+z6+/8SyBS3Tb/50rVAW4LrgUAuozSkl6i+r2EgxQVa8VrQWFWkwFijNA\n\
+-----END PRIVATE KEY-----\n";
+
+    let dir = std::env::temp_dir().join(format!("busbar-tls-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_path = dir.join("ca.pem");
+    let cli_path = dir.join("cli.pem");
+    let cli_key_path = dir.join("cli.key");
+    std::fs::write(&ca_path, CA_PEM).unwrap();
+    std::fs::write(&cli_path, CLI_PEM).unwrap();
+    std::fs::write(&cli_key_path, CLI_KEY).unwrap();
+
+    let ca_der = rustls::pki_types::CertificateDer::from_pem_slice(CA_PEM.as_bytes()).unwrap();
+    let srv_der = rustls::pki_types::CertificateDer::from_pem_slice(SRV_PEM.as_bytes()).unwrap();
+    let cli_der = rustls::pki_types::CertificateDer::from_pem_slice(CLI_PEM.as_bytes()).unwrap();
+    let srv_key = rustls::pki_types::PrivateKeyDer::from_pem_slice(SRV_KEY.as_bytes()).unwrap();
+
+    let provider = Arc::new(crate::tls::provider());
+    let server_config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![srv_der.clone(), ca_der.clone()], srv_key.clone_key())
+            .unwrap(),
+    );
+    let mut client_roots = rustls::RootCertStore::empty();
+    client_roots.add(ca_der.clone()).unwrap();
+    let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        Arc::clone(&provider),
+    )
+    .build()
+    .unwrap();
+    let mtls_config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(vec![srv_der, ca_der], srv_key)
+            .unwrap(),
+    );
+
+    fn spawn_tls_once(
+        cfg: Arc<rustls::ServerConfig>,
+    ) -> (
+        std::net::SocketAddr,
+        std::thread::JoinHandle<(
+            Vec<u8>,
+            Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
+        )>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(cfg).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match tls.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let peer_certs = tls.conn.peer_certificates().map(|c| c.to_vec());
+            if !req.is_empty() {
+                let body = br#"{"version":"1.6.0","build":{}}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = tls.write_all(reply.as_bytes());
+                let _ = tls.write_all(body);
+                let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.conn.write_tls(&mut tls.sock);
+            }
+            (req, peer_certs)
+        });
+        (addr, handle)
+    }
+
+    // 1. Default client rejects untrusted server certificate before sending any HTTP bytes.
+    let (addr, server) = spawn_tls_once(Arc::clone(&server_config));
+    let default_client = Client::new(&format!("https://{addr}"), "token", Tls::default()).unwrap();
+    let err = default_client
+        .info()
+        .expect_err("default client must reject untrusted server certificate");
+    let (req_bytes, _) = server.join().unwrap();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("TLS handshake with"), "{msg}");
+    assert!(!msg.contains("no gateway reachable"), "{msg}");
+    assert!(
+        req_bytes.is_empty(),
+        "default client must send zero HTTP bytes when cert verification fails"
+    );
+
+    // 2. --ca-cert trusts the fixture CA and completes the request.
+    let (addr, server) = spawn_tls_once(Arc::clone(&server_config));
+    let ca_client = Client::new(
+        &format!("https://{addr}"),
+        "token",
+        Tls {
+            insecure: false,
+            ca_cert: Some(&ca_path),
+            client_cert: None,
+            client_key: None,
+        },
+    )
+    .unwrap();
+    let info = ca_client.info().expect("--ca-cert client must succeed");
+    let (req_bytes, _) = server.join().unwrap();
+    assert_eq!(info.version, "1.6.0");
+    assert!(!req_bytes.is_empty());
+
+    // 3. --insecure skips verification and completes the request.
+    let (addr, server) = spawn_tls_once(server_config);
+    let insecure_client = Client::new(
+        &format!("https://{addr}"),
+        "token",
+        Tls {
+            insecure: true,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        },
+    )
+    .unwrap();
+    let info = insecure_client
+        .info()
+        .expect("--insecure client must succeed");
+    let (req_bytes, _) = server.join().unwrap();
+    assert_eq!(info.version, "1.6.0");
+    assert!(!req_bytes.is_empty());
+
+    // 4. mTLS: missing client cert is rejected; matching --client-cert + --client-key is presented.
+    let (addr, server) = spawn_tls_once(Arc::clone(&mtls_config));
+    let no_mtls_client = Client::new(
+        &format!("https://{addr}"),
+        "token",
+        Tls {
+            insecure: false,
+            ca_cert: Some(&ca_path),
+            client_cert: None,
+            client_key: None,
+        },
+    )
+    .unwrap();
+    let err = no_mtls_client
+        .info()
+        .expect_err("mTLS server must reject client without client certificate");
+    let (req_bytes, _) = server.join().unwrap();
+    assert!(req_bytes.is_empty(), "mTLS rejection must block HTTP bytes");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("TLS handshake with") || msg.contains("request to"),
+        "{msg}"
+    );
+
+    let (addr, server) = spawn_tls_once(mtls_config);
+    let mtls_client = Client::new(
+        &format!("https://{addr}"),
+        "token",
+        Tls {
+            insecure: false,
+            ca_cert: Some(&ca_path),
+            client_cert: Some(&cli_path),
+            client_key: Some(&cli_key_path),
+        },
+    )
+    .unwrap();
+    let info = mtls_client.info().expect("mTLS client must succeed");
+    let (req_bytes, peer_certs) = server.join().unwrap();
+    assert_eq!(info.version, "1.6.0");
+    assert!(!req_bytes.is_empty());
+    let presented = peer_certs.expect("server must receive client certificate for mTLS");
+    assert_eq!(
+        presented.first(),
+        Some(&cli_der),
+        "server must receive the configured --client-cert"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
 }

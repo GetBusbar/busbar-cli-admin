@@ -1053,9 +1053,15 @@ fn cmd_keys_create(
         let _ = write_stderr_bytes_bounded(Zeroizing::new(warning_buf));
     }
     let created = c.create_key(&req)?;
+    let has_idempotency_key = c.has_idempotency_key();
+    let saved = save_credential(&created, sink.as_mut(), has_idempotency_key)?;
     match summary_out {
-        None => render_created(&created, json, sink.as_mut(), &mut std::io::sink()),
-        Some(out) => out.with_writer(|w| render_created(&created, json, sink.as_mut(), w)),
+        None => Ok(()),
+        Some(out) => out.with_writer(|w| {
+            write_created(&created, json, saved, w)
+                .and_then(|()| w.flush().map_err(Into::into))
+                .map_err(|e| summary_failure(e, saved, has_idempotency_key))
+        }),
     }
 }
 
@@ -1064,6 +1070,18 @@ fn cmd_keys_create(
 const UNDELIVERED_CREDENTIAL: &str =
     "the gateway committed the change, but its once-shown credential could not be delivered; \
 inspect gateway state before retrying; do not retry blindly";
+const UNDELIVERED_CREDENTIAL_WITH_IDEMPOTENCY_KEY: &str =
+    "the gateway committed the change, but its once-shown credential could not be delivered; \
+retry with the same --idempotency-key and identical request bytes to replay the original \
+response within the gateway's replay window, or inspect gateway state first";
+
+fn undelivered_credential_context(has_idempotency_key: bool) -> &'static str {
+    if has_idempotency_key {
+        UNDELIVERED_CREDENTIAL_WITH_IDEMPOTENCY_KEY
+    } else {
+        UNDELIVERED_CREDENTIAL
+    }
+}
 
 /// The JSON object names that carry a once-shown credential in a mint or rotate view.
 const SECRET_FIELDS: [&str; 4] = ["token", "aws_secret_access_key", "secret", "issued"];
@@ -2458,10 +2476,12 @@ fn write_credential_line(
 fn save_credential<'a, T: serde::Serialize>(
     view: &T,
     secret_to: Option<&mut SecretSink<'a>>,
+    has_idempotency_key: bool,
 ) -> Result<Option<&'a Path>> {
     match secret_to {
         Some(sink) => {
-            sink.write(view).context(UNDELIVERED_CREDENTIAL)?;
+            sink.write(view)
+                .context(undelivered_credential_context(has_idempotency_key))?;
             Ok(Some(sink.path))
         }
         None => Ok(None),
@@ -2469,9 +2489,13 @@ fn save_credential<'a, T: serde::Serialize>(
 }
 
 /// Context for a failed summary: undelivered unless the credential was already saved.
-fn summary_failure(error: anyhow::Error, saved: Option<&Path>) -> anyhow::Error {
+fn summary_failure(
+    error: anyhow::Error,
+    saved: Option<&Path>,
+    has_idempotency_key: bool,
+) -> anyhow::Error {
     match saved {
-        None => error.context(UNDELIVERED_CREDENTIAL),
+        None => error.context(undelivered_credential_context(has_idempotency_key)),
         Some(path) => error.context(format!(
             "the gateway committed the change and the credential was written to {}; only the \
              summary output failed",
@@ -2481,6 +2505,7 @@ fn summary_failure(error: anyhow::Error, saved: Option<&Path>) -> anyhow::Error 
 }
 
 /// Deliver a minted key's view; a delivery failure says the mint is already committed.
+#[cfg(test)]
 fn render_created(
     created: &CreatedKeyView,
     json: bool,
@@ -2488,13 +2513,13 @@ fn render_created(
     out: &mut dyn Write,
 ) -> Result<()> {
     let shared = secret_to.as_ref().is_some_and(|s| s.shares_stdout);
-    let saved = save_credential(created, secret_to)?;
+    let saved = save_credential(created, secret_to, false)?;
     if shared {
         return Ok(());
     }
     write_created(created, json, saved, out)
         .and_then(|()| out.flush().map_err(Into::into))
-        .map_err(|e| summary_failure(e, saved))
+        .map_err(|e| summary_failure(e, saved, false))
 }
 
 fn write_created(
@@ -2669,13 +2694,20 @@ fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -
         Some(BoundedStdout::prepare(sink.is_none())?)
     };
     let rotated = c.rotate_key(id)?;
+    let has_idempotency_key = c.has_idempotency_key();
+    let saved = save_credential(&rotated, sink.as_mut(), has_idempotency_key)?;
     match summary_out {
-        None => render_rotated(&rotated, json, sink.as_mut(), &mut std::io::sink()),
-        Some(out) => out.with_writer(|w| render_rotated(&rotated, json, sink.as_mut(), w)),
+        None => Ok(()),
+        Some(out) => out.with_writer(|w| {
+            write_rotated(&rotated, json, saved, w)
+                .and_then(|()| w.flush().map_err(Into::into))
+                .map_err(|e| summary_failure(e, saved, has_idempotency_key))
+        }),
     }
 }
 
 /// Deliver a rotated key's view; a delivery failure says the rotation is already committed.
+#[cfg(test)]
 fn render_rotated(
     rotated: &RotatedKeyView,
     json: bool,
@@ -2683,13 +2715,13 @@ fn render_rotated(
     out: &mut dyn Write,
 ) -> Result<()> {
     let shared = secret_to.as_ref().is_some_and(|s| s.shares_stdout);
-    let saved = save_credential(rotated, secret_to)?;
+    let saved = save_credential(rotated, secret_to, false)?;
     if shared {
         return Ok(());
     }
     write_rotated(rotated, json, saved, out)
         .and_then(|()| out.flush().map_err(Into::into))
-        .map_err(|e| summary_failure(e, saved))
+        .map_err(|e| summary_failure(e, saved, false))
 }
 
 fn write_rotated(
@@ -3294,40 +3326,44 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
         .with_context(|| format!("parsing {} as JSON", file.display()))?;
     let summary_out = BoundedStdout::prepare(false)?;
     let resp = c.config_apply(encoded)?;
+    deliver_config_apply(&resp, json, summary_out)
+}
+
+fn format_config_not_applied(resp: &client::ConfigApplyView) -> String {
+    if resp.note.is_empty() {
+        "gateway did NOT apply the config (applied=false)".to_string()
+    } else {
+        format!(
+            "gateway did NOT apply the config (applied=false): {}",
+            resp.note
+        )
+    }
+}
+
+fn deliver_config_apply(
+    resp: &client::ConfigApplyView,
+    json: bool,
+    summary_out: BoundedStdout,
+) -> Result<()> {
+    let not_applied = (!resp.applied).then(|| format_config_not_applied(resp));
     if json {
         summary_out
-            .with_writer(|out| write_json(&resp, out))
-            .with_context(|| {
-                if resp.applied {
-                    "the gateway applied the config, but its response could not be written; \
-                     inspect gateway state before re-applying"
-                } else {
-                    "writing the config apply response"
-                }
+            .with_writer(|out| write_json(resp, out))
+            .with_context(|| match &not_applied {
+                None => "the gateway applied the config, but its response could not be written; \
+                         inspect gateway state before re-applying"
+                    .to_string(),
+                Some(msg) => format!("{msg} (and writing the config apply response failed)"),
             })?;
-        if !resp.applied {
-            anyhow::bail!(
-                "gateway did NOT apply the config (applied=false){}",
-                if resp.note.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", resp.note)
-                }
-            );
+        if let Some(msg) = not_applied {
+            anyhow::bail!("{msg}");
         }
     } else {
         // The server signals ACCEPTED-BUT-NOT-APPLIED in-band via `applied: false` on a 200 — a soft
         // failure the HTTP status alone doesn't convey. A scriptable caller (`... && echo ok`) must
         // see a nonzero exit here, not a "config applied" success line.
-        if !resp.applied {
-            anyhow::bail!(
-                "gateway did NOT apply the config (applied=false){}",
-                if resp.note.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", resp.note)
-                }
-            );
+        if let Some(msg) = not_applied {
+            anyhow::bail!("{msg}");
         }
         summary_out
             .with_writer(|out| {

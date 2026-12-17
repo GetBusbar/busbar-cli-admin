@@ -963,7 +963,7 @@ impl Client {
     /// `POST /api/v1/admin/plugins` — install a signed plugin tarball (bytes ride as base64;
     /// the engine re-verifies the signed manifest server-side).
     pub fn install_plugin(&self, body: Vec<u8>) -> Result<PluginInstallView> {
-        self.send_json_body(Method::POST, "/plugins", body, true)
+        self.send_json_body(Method::POST, "/plugins", Zeroizing::new(body), true)
     }
 
     /// `POST /api/v1/admin/plugins/inspect` — STATELESS preview of a candidate plugin tarball

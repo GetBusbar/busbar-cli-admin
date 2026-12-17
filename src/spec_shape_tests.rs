@@ -36,6 +36,19 @@ fn key_view_empty_plane_grant_stays_empty_vec() {
 }
 
 #[test]
+fn key_view_rejects_oversized_allowed_grant_field_fail_closed() {
+    let oversized_field = format!("allowed_{}", "a".repeat(121));
+    assert_eq!(oversized_field.len(), 129);
+    let body = format!(r#"{{"id":"vk_1","name":"n","{oversized_field}":["*"]}}"#);
+    let err = serde_json::from_str::<KeyView>(&body)
+        .expect_err("oversized allowed_* grant field must fail closed instead of being ignored");
+    assert!(
+        err.to_string().contains("refusing to drop grant silently"),
+        "expected fail-closed grant error, got: {err}"
+    );
+}
+
+#[test]
 fn created_key_view_carries_signed_token_not_secret() {
     // 1.5.0 credential is `token` (+ expires_at), NOT the 1.4.x `secret`. A revert to a
     // required `secret` field would fail to decode this real-shaped response.

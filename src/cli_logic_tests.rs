@@ -872,19 +872,129 @@ fn competing_secret_writer_error_names_the_lock_file() {
     );
 }
 
-/// Answer one request with a 200 JSON `body`, draining the request before closing.
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read as _;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&raw[..end]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if raw.len() >= end + content_length {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+#[test]
+fn render_created_and_rotated_flush_failure_reports_undelivered_credential() {
+    struct FailOnFlushWriter {
+        buf: Vec<u8>,
+    }
+    impl std::io::Write for FailOnFlushWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe on flush",
+            ))
+        }
+    }
+
+    let created: CreatedKeyView = serde_json::from_value(serde_json::json!({
+        "id": "vk_flush_1",
+        "name": "ci-bot",
+        "token": "bbk_secret_flush_1",
+        "expires_at": 2_000_000_000u64,
+    }))
+    .unwrap();
+    let mut w = FailOnFlushWriter { buf: Vec::new() };
+    let err = render_created(&created, false, None, &mut w)
+        .expect_err("flush error in human render_created must fail with UNDELIVERED_CREDENTIAL");
+    assert!(
+        format!("{err:#}").contains(UNDELIVERED_CREDENTIAL),
+        "missing UNDELIVERED_CREDENTIAL context: {err:#}"
+    );
+
+    let rotated: RotatedKeyView = serde_json::from_value(serde_json::json!({
+        "id": "vk_flush_1",
+        "name": "ci-bot",
+        "state": "active",
+        "enabled": true,
+        "token": "bbk_secret_flush_2",
+    }))
+    .unwrap();
+    let mut w2 = FailOnFlushWriter { buf: Vec::new() };
+    let err2 = render_rotated(&rotated, false, None, &mut w2)
+        .expect_err("flush error in human render_rotated must fail with UNDELIVERED_CREDENTIAL");
+    assert!(
+        format!("{err2:#}").contains(UNDELIVERED_CREDENTIAL),
+        "missing UNDELIVERED_CREDENTIAL context: {err2:#}"
+    );
+}
+
+/// Answer one request with a 200 JSON `body`, draining the full request headers and body before replying.
 fn serve_json_once(body: &'static str) -> String {
     use std::io::Read as _;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         if let Ok((mut socket, _)) = listener.accept() {
-            let mut head = Vec::new();
+            let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req = Vec::new();
             let mut chunk = [0u8; 1024];
-            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
                 match socket.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        req.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&req[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if req.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             let _ = write!(
@@ -893,7 +1003,6 @@ fn serve_json_once(body: &'static str) -> String {
                 body.len()
             );
             let _ = socket.shutdown(std::net::Shutdown::Write);
-            let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             while let Ok(n) = socket.read(&mut chunk) {
                 if n == 0 {
                     break;
@@ -1703,7 +1812,7 @@ fn raw_json_fallback_normalizes_carriage_return_whitespace() {
 
 #[test]
 fn grantless_keys_create_sends_1_6_issue_field_without_kinds_preflight() {
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -1722,9 +1831,7 @@ fn grantless_keys_create_sends_1_6_issue_field_without_kinds_preflight() {
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                         .unwrap();
-                    let mut buf = [0; 4096];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let req = read_http_request(&mut stream);
                     let reply = if req.starts_with("POST /api/v1/admin/keys") {
                         // Simulate a pre-1.6.0 gateway rejecting unknown field `issue` with 400.
                         if req.contains("\"issue\":[]") {

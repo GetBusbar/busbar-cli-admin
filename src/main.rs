@@ -2293,7 +2293,10 @@ impl BoundedStdout {
             let mut bounded = WindowsBoundedStdout {
                 deadline: std::time::Instant::now() + INHERITED_SINK_WRITE_TIMEOUT,
             };
-            return f(&mut bounded);
+            let mut buffered = ZeroizingBufWriter::new(&mut bounded);
+            let result = f(&mut buffered)?;
+            buffered.flush()?;
+            return Ok(result);
         }
         let mut lock = std::io::stdout().lock();
         f(&mut lock)
@@ -2435,7 +2438,9 @@ fn render_created(
     if shared {
         return Ok(());
     }
-    write_created(created, json, saved, out).map_err(|e| summary_failure(e, saved))
+    write_created(created, json, saved, out)
+        .and_then(|()| out.flush().map_err(Into::into))
+        .map_err(|e| summary_failure(e, saved))
 }
 
 fn write_created(
@@ -2628,7 +2633,9 @@ fn render_rotated(
     if shared {
         return Ok(());
     }
-    write_rotated(rotated, json, saved, out).map_err(|e| summary_failure(e, saved))
+    write_rotated(rotated, json, saved, out)
+        .and_then(|()| out.flush().map_err(Into::into))
+        .map_err(|e| summary_failure(e, saved))
 }
 
 fn write_rotated(

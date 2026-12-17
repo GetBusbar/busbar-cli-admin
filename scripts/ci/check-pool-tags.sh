@@ -19,14 +19,12 @@ ruby -rpsych -e '
 
   stream.children.each_with_index do |doc, doc_idx|
     anchors = {}
-    collect_anchors = lambda do |node|
-      next unless node
-      if !node.is_a?(Psych::Nodes::Alias) && node.respond_to?(:anchor) && node.anchor
+
+    record_anchor = lambda do |node|
+      if node && !node.is_a?(Psych::Nodes::Alias) && node.respond_to?(:anchor) && node.anchor
         anchors[node.anchor] = node
       end
-      node.children&.each { |c| collect_anchors.call(c) }
     end
-    collect_anchors.call(doc.root)
 
     resolve = lambda do |node, seen|
       while node.is_a?(Psych::Nodes::Alias)
@@ -39,6 +37,7 @@ ruby -rpsych -e '
     end
 
     check_tag_node = lambda do |node, loc, seen|
+      record_anchor.call(node)
       node, seen = resolve.call(node, seen)
       case node
       when Psych::Nodes::Scalar
@@ -50,16 +49,19 @@ ruby -rpsych -e '
         end
       when Psych::Nodes::Mapping
         node.children.each_slice(2) do |k, v|
+          record_anchor.call(k)
           check_tag_node.call(v, loc, seen)
         end
       end
     end
 
     walk = lambda do |node, loc, seen|
+      record_anchor.call(node)
       node, seen = resolve.call(node, seen)
       case node
       when Psych::Nodes::Mapping
         node.children.each_slice(2) do |k, v|
+          record_anchor.call(k)
           k_res, k_seen = resolve.call(k, seen)
           if k_res.is_a?(Psych::Nodes::Scalar)
             key = k_res.value.to_s

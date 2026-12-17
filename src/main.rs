@@ -2225,7 +2225,10 @@ impl BoundedStdout {
                 std::time::Instant::now() + INHERITED_SINK_WRITE_TIMEOUT,
                 "stdout",
             );
-            return f(&mut bounded);
+            let mut buffered = ZeroizingBufWriter::new(&mut bounded);
+            let result = f(&mut buffered)?;
+            buffered.flush()?;
+            return Ok(result);
         }
         #[cfg(windows)]
         if self.non_disk {
@@ -3210,15 +3213,17 @@ fn cmd_config_etag(c: &Client, json: bool) -> Result<()> {
 
 fn cmd_config_show(c: &Client) -> Result<()> {
     let cfg = c.config()?;
-    // The effective config is a rich nested doc; pretty-print verbatim through a 64 KiB buffer.
-    let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+    // The effective config is a rich nested doc that may carry literal provider secrets;
+    // pretty-print verbatim through a 64 KiB zeroizing buffer.
+    let mut stdout = std::io::stdout().lock();
+    let mut out = ZeroizingBufWriter::new(&mut stdout);
     write_pretty_raw_json(&cfg, &mut out)?;
     out.flush()?;
     Ok(())
 }
 
 fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()> {
-    let mut encoded = client::read_local(file, MAX_CONFIG_FILE_BYTES, "config file")?;
+    let encoded = client::read_local(file, MAX_CONFIG_FILE_BYTES, "config file")?;
     // Validate UTF-8 and JSON syntax without building or re-serializing a serde_json::Value so
     // opaque objects (including keys colliding with serde_json's arbitrary_precision internals)
     // and exact numeric tokens are forwarded verbatim, and no extra copy of secrets is allocated.
@@ -3227,7 +3232,7 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
     serde_json::from_str::<serde::de::IgnoredAny>(text)
         .with_context(|| format!("parsing {} as JSON", file.display()))?;
     let summary_out = BoundedStdout::prepare(false)?;
-    let resp = c.config_apply(std::mem::take(&mut *encoded))?;
+    let resp = c.config_apply(encoded)?;
     if json {
         summary_out
             .with_writer(|out| write_json(&resp, out))

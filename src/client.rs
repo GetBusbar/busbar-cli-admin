@@ -677,17 +677,7 @@ impl Client {
     /// Classify Busbar 1.6.0's stale `If-Match` 409 `version_conflict` (`stale_if_match`) as a
     /// definite no-effect refusal without echoing server-supplied text.
     fn stale_if_match_conflict(body: &[u8]) -> Option<&'static str> {
-        #[derive(Deserialize)]
-        struct ErrorBody {
-            code: Secret,
-            #[serde(default)]
-            reason: Option<Secret>,
-        }
-        #[derive(Deserialize)]
-        struct Envelope {
-            error: ErrorBody,
-        }
-        let value: Envelope = serde_json::from_slice(body).ok()?;
+        let value: ConflictEnvelope = serde_json::from_slice(body).ok()?;
         let code = value.error.code.expose();
         let reason = value.error.reason.as_ref().map(Secret::expose);
         if code == "version_conflict" || reason == Some("stale_if_match") {
@@ -746,17 +736,7 @@ impl Client {
     /// "action_in_flight"` / `retryable: false`) without echoing server-supplied text so recovery
     /// automation never retries a conflict the gateway marked non-retryable.
     fn action_in_flight_conflict(body: &[u8]) -> Option<&'static str> {
-        #[derive(Deserialize)]
-        struct ErrorBody {
-            code: Secret,
-            #[serde(default)]
-            reason: Option<Secret>,
-        }
-        #[derive(Deserialize)]
-        struct Envelope {
-            error: ErrorBody,
-        }
-        let value: Envelope = serde_json::from_slice(body).ok()?;
+        let value: ConflictEnvelope = serde_json::from_slice(body).ok()?;
         let code = value.error.code.expose();
         let reason = value.error.reason.as_ref().map(Secret::expose);
         if reason == Some("action_in_flight") || code == "action_in_flight" {
@@ -769,17 +749,7 @@ impl Client {
     /// Classify fixed Busbar 1.6.0 `Idempotency-Key` 409 conflict codes from a bounded zeroized
     /// error body without ever echoing server-supplied text.
     fn idempotency_conflict(body: &[u8], retry_after_secs: Option<u64>) -> Option<String> {
-        #[derive(Deserialize)]
-        struct ErrorBody {
-            code: Secret,
-            #[serde(default)]
-            reason: Option<Secret>,
-        }
-        #[derive(Deserialize)]
-        struct Envelope {
-            error: ErrorBody,
-        }
-        let value: Envelope = serde_json::from_slice(body).ok()?;
+        let value: ConflictEnvelope = serde_json::from_slice(body).ok()?;
         let code = value.error.code.expose();
         let reason = value.error.reason.as_ref().map(Secret::expose);
         if reason == Some("idempotency_in_flight") {
@@ -824,15 +794,19 @@ impl Client {
         &self,
         method: Method,
         rel: &str,
-        body: Vec<u8>,
+        body: Zeroizing<Vec<u8>>,
         mutation: bool,
     ) -> Result<T> {
+        let len = body.len() as u64;
         let req = self
             .http
             .request(method, self.url(rel))
             .timeout(LARGE_UPLOAD_TIMEOUT)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .body(body);
+            .body(reqwest::blocking::Body::sized(
+                std::io::Cursor::new(body),
+                len,
+            ));
         let (resp, deadline) = self.execute(req, mutation, rel)?;
         let decoded = Self::decode(resp, deadline);
         if !mutation {
@@ -858,23 +832,24 @@ impl Client {
     /// rotate body holds a once-shown credential, and serde quotes the offending value
     /// (`invalid type: string "…"`). Only the error class, its position and the body length are
     /// reported, which is enough to diagnose a version skew without printing a secret.
+    fn decode_json_error(e: &serde_json::Error, len: usize) -> anyhow::Error {
+        let class = match e.classify() {
+            serde_json::error::Category::Io => "an I/O error",
+            serde_json::error::Category::Syntax => "invalid JSON",
+            serde_json::error::Category::Data => "an unexpected shape",
+            serde_json::error::Category::Eof => "a truncated body",
+        };
+        anyhow!(
+            "decoding the gateway response: {class} at line {} column {} ({len} bytes; the body \
+             is withheld because it may carry a credential)",
+            e.line(),
+            e.column(),
+        )
+    }
+
     fn decode<T: DeserializeOwned>(resp: Response, deadline: std::time::Instant) -> Result<T> {
         let body = Self::read_body(resp, deadline)?;
-        serde_json::from_slice(&body).map_err(|e| {
-            let class = match e.classify() {
-                serde_json::error::Category::Io => "an I/O error",
-                serde_json::error::Category::Syntax => "invalid JSON",
-                serde_json::error::Category::Data => "an unexpected shape",
-                serde_json::error::Category::Eof => "a truncated body",
-            };
-            anyhow!(
-                "decoding the gateway response: {class} at line {} column {} ({} bytes; the body \
-                 is withheld because it may carry a credential)",
-                e.line(),
-                e.column(),
-                body.len()
-            )
-        })
+        serde_json::from_slice(&body).map_err(|e| Self::decode_json_error(&e, body.len()))
     }
 
     fn read_body(resp: Response, deadline: std::time::Instant) -> Result<Zeroizing<Vec<u8>>> {
@@ -1091,37 +1066,25 @@ impl Client {
     /// Returned verbatim (without `serde_json::Value` round-tripping) so opaque plane settings
     /// (including keys colliding with `serde_json`'s `arbitrary_precision` internals) and exact
     /// numeric tokens are preserved unchanged.
-    pub fn config(&self) -> Result<String> {
+    pub fn config(&self) -> Result<Zeroizing<String>> {
         let (resp, deadline) =
             self.execute(self.http.get(self.url("/config")), false, "/config")?;
-        let body = Self::read_body(resp, deadline)?;
+        let mut body = Self::read_body(resp, deadline)?;
+        let body_len = body.len();
         let text = std::str::from_utf8(&body).map_err(|_| {
-            anyhow!(
-                "decoding the gateway response: invalid UTF-8 ({} bytes)",
-                body.len()
-            )
+            anyhow!("decoding the gateway response: invalid UTF-8 ({body_len} bytes)")
         })?;
-        serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|e| {
-            let class = match e.classify() {
-                serde_json::error::Category::Io => "an I/O error",
-                serde_json::error::Category::Syntax => "invalid JSON",
-                serde_json::error::Category::Data => "an unexpected shape",
-                serde_json::error::Category::Eof => "a truncated body",
-            };
-            anyhow!(
-                "decoding the gateway response: {class} at line {} column {} ({} bytes; the body \
-                 is withheld because it may carry a credential)",
-                e.line(),
-                e.column(),
-                body.len()
-            )
-        })?;
+        serde_json::from_str::<serde::de::IgnoredAny>(text)
+            .map_err(|e| Self::decode_json_error(&e, body_len))?;
         anyhow::ensure!(
             text.trim_start().starts_with('{'),
-            "decoding the gateway response: expected a JSON object for GET /config ({} bytes; the body is withheld because it may carry a credential)",
-            body.len()
+            "decoding the gateway response: expected a JSON object for GET /config ({body_len} bytes; the body is withheld because it may carry a credential)",
         );
-        Ok(text.to_owned())
+        let raw = std::mem::take(&mut *body);
+        let owned = String::from_utf8(raw).map_err(|_| {
+            anyhow!("decoding the gateway response: invalid UTF-8 ({body_len} bytes)")
+        })?;
+        Ok(Zeroizing::new(owned))
     }
 
     /// `GET /api/v1/admin/config` — return the `ETag` response header verbatim for `--if-match`
@@ -1144,9 +1107,21 @@ impl Client {
     }
 
     /// `POST /api/v1/admin/config/apply` — apply a full config carried in the body.
-    pub fn config_apply(&self, body: Vec<u8>) -> Result<ConfigApplyView> {
-        self.send_json_body(Method::POST, "/config/apply", body, true)
+    pub fn config_apply(&self, body: impl Into<Zeroizing<Vec<u8>>>) -> Result<ConfigApplyView> {
+        self.send_json_body(Method::POST, "/config/apply", body.into(), true)
     }
+}
+
+#[derive(Deserialize)]
+struct ConflictErrorBody {
+    code: Secret,
+    #[serde(default)]
+    reason: Option<Secret>,
+}
+
+#[derive(Deserialize)]
+struct ConflictEnvelope {
+    error: ConflictErrorBody,
 }
 
 /// `POST /config/apply` response (`ConfigApplyView`). `applied` is REQUIRED by the contract (since 1.5.2)

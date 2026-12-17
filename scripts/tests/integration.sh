@@ -141,7 +141,7 @@ case "$1 ${2:-}" in
     ' "$3" >/dev/null
     case "$CALLER_CASE" in
       refuse) echo 'fixture: apply always fails' >&2; exit 27 ;;
-      false-ack) echo '{"applied":false,"config_version":1}'; exit 0 ;;
+      false-ack) touch "$CALLER_STATE"; echo '{"applied":false,"config_version":2}'; exit 0 ;;
       stale) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":1}'; exit 0 ;;
       success|stubborn|no-effect|stale-generation|discover-success) touch "$CALLER_STATE"; echo '{"applied":true,"config_version":2}' ;;
       *) exit 2 ;;
@@ -221,6 +221,8 @@ for scenario in refuse false-ack stale stale-generation no-effect no-credential 
       grep -q 'FAIL: keys list for --no-pools key lost explicit empty allow-lists' "$WORK/$scenario.log" ;;
     delete-still-listed)
       grep -q 'FAIL: deleted key still appears in the list' "$WORK/$scenario.log" ;;
+    false-ack)
+      grep -q 'config apply did not acknowledge applied=true' "$WORK/$scenario.log" ;;
   esac
   if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != no-token && "$scenario" != no-pools-null && "$scenario" != mint-lost-grants && "$scenario" != get-lost-grants && "$scenario" != list-lost-grants && "$scenario" != delete-still-listed && "$scenario" != exited ]]; then
     [ -f "$CALLER_STATE.invoked" ] || { cat "$WORK/$scenario.log"; echo 'apply was never exercised' >&2; exit 1; }

@@ -1823,6 +1823,30 @@ fn secret_sink_reports_error_when_parent_directory_moved_before_publish() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn secret_sink_reports_renamed_credential_when_post_rename_verification_fails() {
+    let path = tmp("post-rename-verify.json");
+    let mut sink = SecretSink::open(&path).unwrap();
+    FAIL_POST_RENAME_VERIFICATION.with(|fail| fail.set(true));
+    let result = sink.write(&created());
+    FAIL_POST_RENAME_VERIFICATION.with(|fail| fail.set(false));
+    let err = result.expect_err("post-rename verification failure must fail the write");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("renamed onto") && rendered.contains("inspect that path"),
+        "renamed credential must be reported at the target path: {rendered}"
+    );
+    assert!(
+        !rendered.contains("no verified recovery file"),
+        "a credential already renamed onto the target must not be reported as lost: {rendered}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()),
+        "credential must remain at the --output-secret-to path"
+    );
+}
+
 #[test]
 fn raw_json_fallback_normalizes_carriage_return_whitespace() {
     // Deeply nested JSON (> 64 levels) triggers the fallback path; raw CR whitespace must never

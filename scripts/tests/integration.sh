@@ -77,7 +77,10 @@ case "$1 ${2:-}" in
     esac ;;
   'keys get')
     if [ "${3:-}" = key2 ]; then
-      if [ -f "$CALLER_STATE.deleted" ]; then
+      if [ "$CALLER_CASE" = delete-decode-404 ]; then
+        echo 'error: decoding the gateway response: expected value at line 1 column 1 (404 bytes; the body is withheld because it may contain credentials)' >&2
+        exit 1
+      elif [ -f "$CALLER_STATE.deleted" ]; then
         echo 'error: gateway returned 404 Not Found; response body withheld because it may contain credentials' >&2
         exit 1
       else
@@ -192,7 +195,7 @@ run_driver() {
   done
   wait "$child"
 }
-for scenario in refuse false-ack stale stale-generation no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null mint-lost-grants get-lost-grants list-lost-grants delete-still-listed exited success stubborn; do
+for scenario in refuse false-ack stale stale-generation no-effect no-credential unchanged-credential revoke-no-effect no-token no-pools-null mint-lost-grants get-lost-grants list-lost-grants delete-still-listed delete-decode-404 exited success stubborn; do
   export CALLER_CASE=$scenario CALLER_STATE="$WORK/$scenario.applied"
   if run_driver >"$WORK/$scenario.log" 2>&1; then
     [[ "$scenario" = success || "$scenario" = stubborn ]] || { cat "$WORK/$scenario.log"; echo "$scenario passed unexpectedly" >&2; exit 1; }
@@ -221,10 +224,12 @@ for scenario in refuse false-ack stale stale-generation no-effect no-credential 
       grep -q 'FAIL: keys list for --no-pools key lost explicit empty allow-lists' "$WORK/$scenario.log" ;;
     delete-still-listed)
       grep -q 'FAIL: deleted key still appears in the list' "$WORK/$scenario.log" ;;
+    delete-decode-404)
+      grep -q 'FAIL: deleted key readback failed with non-404 error:' "$WORK/$scenario.log" ;;
     false-ack)
       grep -q 'config apply did not acknowledge applied=true' "$WORK/$scenario.log" ;;
   esac
-  if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != no-token && "$scenario" != no-pools-null && "$scenario" != mint-lost-grants && "$scenario" != get-lost-grants && "$scenario" != list-lost-grants && "$scenario" != delete-still-listed && "$scenario" != exited ]]; then
+  if [[ "$scenario" != no-credential && "$scenario" != unchanged-credential && "$scenario" != revoke-no-effect && "$scenario" != no-token && "$scenario" != no-pools-null && "$scenario" != mint-lost-grants && "$scenario" != get-lost-grants && "$scenario" != list-lost-grants && "$scenario" != delete-still-listed && "$scenario" != delete-decode-404 && "$scenario" != exited ]]; then
     [ -f "$CALLER_STATE.invoked" ] || { cat "$WORK/$scenario.log"; echo 'apply was never exercised' >&2; exit 1; }
   else
     [ ! -f "$CALLER_STATE.invoked" ] || { echo "$scenario unexpectedly reached apply" >&2; exit 1; }

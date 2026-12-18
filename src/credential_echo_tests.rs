@@ -59,7 +59,8 @@ fn assert_no_canary(what: &str, e: &anyhow::Error) {
 fn a_mint_body_that_fails_to_decode_never_echoes_the_token() {
     // Version skew: the token decodes fine but a sibling field has the wrong type. The error
     // used to carry the WHOLE body, minted token included.
-    let ep = serve_once(
+    let ep = serve_status(
+        "201 Created",
         r#"{"id":"vk_1","name":"n","token":"bbk_CANARY_9f3c1e_do_not_print","expires_at":"soon"}"#,
     );
     let req = CreateKeyReq {
@@ -163,7 +164,10 @@ fn deletion_requires_confirmed_no_content() {
 
 #[test]
 fn acknowledged_malformed_mutations_warn_against_blind_retry() {
-    let endpoint = serve_once(r#"{"token":"bbk_CANARY_9f3c1e_do_not_print"}"#);
+    let endpoint = serve_status(
+        "201 Created",
+        r#"{"token":"bbk_CANARY_9f3c1e_do_not_print"}"#,
+    );
     let error = client(&endpoint).create_key(&mint_request()).unwrap_err();
     assert_no_canary("acknowledged create", &error);
     assert!(error.to_string().contains("gateway acknowledged"));
@@ -178,7 +182,7 @@ fn mint_requires_a_credential_but_preserves_usable_aws_recovery() {
         r#"{"id":"vk_1","name":"n","token":"","aws_access_key_id":"AKIA1","aws_secret_access_key":""}"#,
         r#"{"id":"vk_1","name":"n","token":"","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print"}"#,
     ] {
-        let endpoint = serve_once(body);
+        let endpoint = serve_status("201 Created", body);
         let error = client(&endpoint).create_key(&mint_request()).unwrap_err();
         assert_no_canary("unusable mint", &error);
         assert!(error.to_string().contains("do not retry blindly"));
@@ -187,7 +191,7 @@ fn mint_requires_a_credential_but_preserves_usable_aws_recovery() {
         r#"{"id":"vk_1","name":"n","token":"","aws_access_key_id":"AKIA1","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print"}"#,
         r#"{"id":"vk_1","name":"n","aws_access_key_id":"AKIA1","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print"}"#,
     ] {
-        let endpoint = serve_once(body);
+        let endpoint = serve_status("201 Created", body);
         let view = client(&endpoint).create_key(&mint_request()).unwrap();
         assert_eq!(view.aws_secret_access_key.unwrap().expose(), CANARY);
     }
@@ -669,4 +673,47 @@ fn truncated_or_oversized_409_warns_uncertain_for_every_mutating_endpoint() {
         !rendered.contains("uncertain"),
         "complete non-committed 409 on create_key must not warn uncertain: {rendered}"
     );
+
+    // Incomplete or unrecognized 409 bodies on rotate_key/delete_key must NEVER assert "nothing changed" (M4).
+    let incomplete_missing_fields = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict",
+            "reason": "governance_disabled",
+            "message": CANARY
+        }
+    });
+    let unknown_reason = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict",
+            "reason": "unrecognized_conflict_reason",
+            "message": CANARY,
+            "request_id": "req_1",
+            "retryable": false,
+            "details": {}
+        }
+    });
+    let null_reason = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict",
+            "reason": null,
+            "message": CANARY,
+            "request_id": "req_1",
+            "retryable": false,
+            "details": {}
+        }
+    });
+    for body in [incomplete_missing_fields, unknown_reason, null_reason] {
+        let ep = serve_status("409 Conflict", body.to_string());
+        let err = client(&ep).rotate_key("vk_1").unwrap_err();
+        assert_no_canary("incomplete/unknown 409", &err);
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("mutation outcome is uncertain"),
+            "incomplete or unrecognized 409 must stay uncertain: {rendered}"
+        );
+        assert!(!rendered.contains("nothing changed"), "{rendered}");
+    }
 }

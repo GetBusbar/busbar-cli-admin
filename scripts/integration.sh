@@ -332,7 +332,7 @@ if "$ADM" keys get "$TID" --json > "$WORK/deleted-get.json" 2>"$WORK/deleted-get
   jq -e '.state == "tombstoned"' "$WORK/deleted-get.json" >/dev/null \
     || fail "deleted key remained readable without tombstoned state"
 else
-  grep -Eq '(^|[^0-9])404([^0-9]|$)' "$WORK/deleted-get.err" \
+  grep -Eq 'gateway returned 404([[:space:]]+Not Found)?(;|$)' "$WORK/deleted-get.err" \
     || fail "deleted key readback failed with non-404 error: $(cat "$WORK/deleted-get.err")"
 fi
 rm -f "$WORK/deleted-get.json" "$WORK/deleted-get.err"

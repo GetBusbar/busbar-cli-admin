@@ -159,11 +159,6 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
     ),
     (
         "RotatedKeyView",
-        "rotation",
-        "rotation metadata not rendered",
-    ),
-    (
-        "RotatedKeyView",
         "credentials",
         "credential inventory not rendered",
     ),
@@ -249,12 +244,17 @@ fn schema_accepts(
             value,
         );
     }
-    for keyword in ["anyOf", "oneOf"] {
-        if let Some(variants) = schema.get(keyword).and_then(Value::as_array) {
-            return variants
-                .iter()
-                .any(|variant| schema_accepts(spec, variant, value));
-        }
+    if let Some(variants) = schema.get("anyOf").and_then(Value::as_array) {
+        return variants
+            .iter()
+            .any(|variant| schema_accepts(spec, variant, value));
+    }
+    if let Some(variants) = schema.get("oneOf").and_then(Value::as_array) {
+        return variants
+            .iter()
+            .filter(|variant| schema_accepts(spec, variant, value))
+            .count()
+            == 1;
     }
     if let Some(variants) = schema.get("allOf").and_then(Value::as_array) {
         return variants
@@ -328,6 +328,13 @@ fn schema_accepts(
             })
         }),
         Some("object") => value.as_object().is_some_and(|values| {
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for req in required.iter().filter_map(Value::as_str) {
+                    if !values.contains_key(req) {
+                        return false;
+                    }
+                }
+            }
             let additional_allowed = schema
                 .get("additionalProperties")
                 .and_then(Value::as_bool)
@@ -649,8 +656,8 @@ fn info_shapes_match_the_spec() {
                 models: 1,
                 providers: 1,
             }),
-            config_persistence: true,
-            config_version: 1,
+            config_persistence: Some(true),
+            config_version: Some(1),
             config_generation: Some(0),
             config_digest: Some("a".repeat(64)),
             readiness: Some(InfoReadiness {
@@ -816,7 +823,7 @@ fn key_shapes_match_the_spec() {
             enabled: true,
             created_at: 0,
             token: "bbk".into(),
-            expires_at: 0,
+            expires_at: Some(0),
             aud: Some("https://api.example".into()),
             group_provisioned: false,
             aws_access_key_id: Some("AKIA1".into()),
@@ -856,7 +863,21 @@ fn key_shapes_match_the_spec() {
                 verbs_all: true,
             }),
             allow_caller_credential: Some(vec!["*".into()]),
+            rotation: Some(KeyRotationView {
+                generation: "1".into(),
+                rotated_at: Some(1_700_000_000),
+                count: "1".into(),
+            }),
             grants: PlaneGrants::default(),
+        },
+    );
+    assert_matches(
+        spec,
+        "KeyRotationView",
+        &KeyRotationView {
+            generation: "1".into(),
+            rotated_at: Some(1_700_000_000),
+            count: "1".into(),
         },
     );
     assert_matches(
@@ -1989,5 +2010,53 @@ fn every_client_method_matches_its_client_operations_entry() {
         matched_ops.len(),
         CLIENT_OPERATIONS.len(),
         "every CLIENT_OPERATIONS entry must be exercised by a Client method"
+    );
+}
+
+#[test]
+fn schema_accepts_enforces_required_object_properties_and_exclusive_one_of() {
+    let empty_doc = serde_json::json!({});
+    let obj_schema = serde_json::json!({
+        "type": "object",
+        "required": ["id", "generation"],
+        "properties": {
+            "id": {"type": "string"},
+            "generation": {"type": "string"}
+        }
+    });
+    assert!(
+        !schema_accepts(&empty_doc, &obj_schema, &serde_json::json!({})),
+        "empty object must fail when required properties are declared"
+    );
+    assert!(
+        !schema_accepts(&empty_doc, &obj_schema, &serde_json::json!({"id": "vk_1"})),
+        "object missing a required property must be rejected"
+    );
+    assert!(
+        schema_accepts(
+            &empty_doc,
+            &obj_schema,
+            &serde_json::json!({"id": "vk_1", "generation": "2"})
+        ),
+        "object with all required properties must pass"
+    );
+
+    let one_of_schema = serde_json::json!({
+        "oneOf": [
+            {"type": "string", "minLength": 1},
+            {"type": "string", "maxLength": 5}
+        ]
+    });
+    assert!(
+        !schema_accepts(&empty_doc, &one_of_schema, &serde_json::json!("abc")),
+        "overlapping oneOf alternatives must be rejected when more than one variant matches"
+    );
+    assert!(
+        schema_accepts(&empty_doc, &one_of_schema, &serde_json::json!("abcdef")),
+        "exactly one matching oneOf variant must pass"
+    );
+    assert!(
+        schema_accepts(&empty_doc, &one_of_schema, &serde_json::json!("")),
+        "exactly one matching oneOf variant for empty string must pass"
     );
 }

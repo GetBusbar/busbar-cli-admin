@@ -205,7 +205,7 @@ printf 'maintenance\n' > "$WORK/client/README.md"
 git -C "$WORK/client" add README.md
 git -C "$WORK/client" commit -qm "docs: maintenance note"
 
-# 11a. Missing local/remote tag -> refused.
+# 11a. Missing local tag -> refused.
 : > "$WORK/calls"
 if (cd "$WORK/client" && RETRY_REMOTE_TAG_OID="" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/unpublished-head.log" 2>&1; then
   echo 'release silently returned idempotent no-op while v0.2.4 was missing' >&2; exit 1
@@ -232,8 +232,17 @@ if (cd "$WORK/client" && RETRY_REMOTE_TAG_OID="000000000000000000000000000000000
   echo 'release accepted an unverified all-zero remote tag OID' >&2; exit 1
 fi
 grep -q 'not published on origin' "$WORK/mismatched-oid.log"
+if grep -q '^push' "$WORK/calls"; then echo 'mismatched remote OID pushed' >&2; exit 1; fi
 
-# 11d. Valid signed tag at release_commit AND origin advertises that exact tag OID -> idempotent no-op.
+# 11d. Valid signed tag at release_commit, but origin lacks refs/tags/v0.2.4 -> refused.
+: > "$WORK/calls"
+if (cd "$WORK/client" && RETRY_REMOTE_TAG_OID="" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/missing-remote-tag.log" 2>&1; then
+  echo 'release accepted a verified local tag when origin lacked refs/tags/v0.2.4' >&2; exit 1
+fi
+grep -q 'not published on origin (got: missing)' "$WORK/missing-remote-tag.log"
+if grep -q '^push' "$WORK/calls"; then echo 'missing remote tag pushed' >&2; exit 1; fi
+
+# 11e. Valid signed tag at release_commit AND origin advertises that exact tag OID -> idempotent no-op.
 : > "$WORK/calls"
 (cd "$WORK/client" && RETRY_REMOTE_TAG_OID="$valid_tag_obj" bash scripts/release-upstream.sh v1.6.0 "$WORK/core") > "$WORK/published-head.log" 2>&1
 grep -q 'idempotent no-op' "$WORK/published-head.log"

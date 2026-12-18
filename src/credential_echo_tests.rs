@@ -59,7 +59,8 @@ fn assert_no_canary(what: &str, e: &anyhow::Error) {
 fn a_mint_body_that_fails_to_decode_never_echoes_the_token() {
     // Version skew: the token decodes fine but a sibling field has the wrong type. The error
     // used to carry the WHOLE body, minted token included.
-    let ep = serve_once(
+    let ep = serve_status(
+        "201 Created",
         r#"{"id":"vk_1","name":"n","token":"bbk_CANARY_9f3c1e_do_not_print","expires_at":"soon"}"#,
     );
     let req = CreateKeyReq {
@@ -163,7 +164,10 @@ fn deletion_requires_confirmed_no_content() {
 
 #[test]
 fn acknowledged_malformed_mutations_warn_against_blind_retry() {
-    let endpoint = serve_once(r#"{"token":"bbk_CANARY_9f3c1e_do_not_print"}"#);
+    let endpoint = serve_status(
+        "201 Created",
+        r#"{"token":"bbk_CANARY_9f3c1e_do_not_print"}"#,
+    );
     let error = client(&endpoint).create_key(&mint_request()).unwrap_err();
     assert_no_canary("acknowledged create", &error);
     assert!(error.to_string().contains("gateway acknowledged"));
@@ -178,7 +182,7 @@ fn mint_requires_a_credential_but_preserves_usable_aws_recovery() {
         r#"{"id":"vk_1","name":"n","token":"","aws_access_key_id":"AKIA1","aws_secret_access_key":""}"#,
         r#"{"id":"vk_1","name":"n","token":"","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print"}"#,
     ] {
-        let endpoint = serve_once(body);
+        let endpoint = serve_status("201 Created", body);
         let error = client(&endpoint).create_key(&mint_request()).unwrap_err();
         assert_no_canary("unusable mint", &error);
         assert!(error.to_string().contains("do not retry blindly"));
@@ -187,7 +191,7 @@ fn mint_requires_a_credential_but_preserves_usable_aws_recovery() {
         r#"{"id":"vk_1","name":"n","token":"","aws_access_key_id":"AKIA1","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print"}"#,
         r#"{"id":"vk_1","name":"n","aws_access_key_id":"AKIA1","aws_secret_access_key":"bbk_CANARY_9f3c1e_do_not_print"}"#,
     ] {
-        let endpoint = serve_once(body);
+        let endpoint = serve_status("201 Created", body);
         let view = client(&endpoint).create_key(&mint_request()).unwrap();
         assert_eq!(view.aws_secret_access_key.unwrap().expose(), CANARY);
     }
@@ -271,6 +275,54 @@ fn conflicts_require_every_committed_discriminator_to_match() {
 }
 
 #[test]
+fn governance_disabled_conflict_on_rotate_and_delete_is_a_definite_refusal() {
+    // Contract: the 409 on DELETE /keys/{id} and POST /keys/{id}/rotate is
+    // `anyOf [Error, MutationAppliedError]`; a well-formed `Error` (`conflict`: governance is not
+    // enabled) changed nothing and must never send the operator into reconciliation.
+    let refusal = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict", "reason": "governance_disabled", "message": CANARY,
+            "request_id": "req_1", "retryable": false, "details": {}
+        }
+    });
+    for rotate in [true, false] {
+        let endpoint = serve_status("409 Conflict", refusal.to_string());
+        let error = if rotate {
+            client(&endpoint).rotate_key("vk_1").unwrap_err()
+        } else {
+            client(&endpoint).delete_key("vk_1").unwrap_err()
+        };
+        assert_no_canary("definite conflict refusal", &error);
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("nothing changed"), "{rendered}");
+        assert!(rendered.contains("response body withheld"), "{rendered}");
+        assert!(!rendered.contains("uncertain"), "{rendered}");
+    }
+
+    // A `mutation_applied` code that fails the committed discriminators, or a body without a
+    // well-formed catalog code, stays uncertain.
+    let mut applied = applied_body("key.rotate", "rotate_with_new_action");
+    applied["code"] = serde_json::json!("BUSBAR-0409");
+    applied["credential_recoverable"] = serde_json::json!(true);
+    let mut bad_catalog = refusal.clone();
+    bad_catalog["code"] = serde_json::json!("BUSBAR-12");
+    let mut no_catalog = refusal.clone();
+    no_catalog.as_object_mut().unwrap().remove("code");
+    for body in [applied, bad_catalog, no_catalog] {
+        let endpoint = serve_status("409 Conflict", body.to_string());
+        let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
+        assert_no_canary("ambiguous conflict", &error);
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("mutation outcome is uncertain"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("nothing changed"), "{rendered}");
+    }
+}
+
+#[test]
 fn inspect_response_errors_do_not_advise_mutation_recovery() {
     for status in ["200 OK", "409 Conflict"] {
         let endpoint = serve_status(status, CANARY);
@@ -306,9 +358,19 @@ fn dropped_responses_warn_only_for_dispatched_mutations() {
         .unwrap_err();
     assert!(!error.to_string().contains("uncertain"));
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    // Use a reserved low port (<1024) on loopback that refuses connections so no concurrent
+    // ephemeral `127.0.0.1:0` test listener can ever claim the same port.
+    let closed_port = [1u16, 7, 9, 19]
+        .into_iter()
+        .find(|&port| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+                std::time::Duration::from_millis(200),
+            )
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
+        })
+        .expect("expected an unused reserved loopback port that refuses connections");
+    let endpoint = format!("http://127.0.0.1:{closed_port}");
     let error = client(&endpoint).rotate_key("vk_1").unwrap_err();
     assert!(!error.to_string().contains("uncertain"));
 }
@@ -411,4 +473,247 @@ fn requests_carry_both_token_headers_and_never_follow_redirects() {
         target.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn catalog_shaped_mutation_applied_conflict_is_reported_as_committed() {
+    let catalog_applied = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict",
+            "reason": "mutation_applied",
+            "message": CANARY,
+            "request_id": "req_1",
+            "retryable": false,
+            "details": {}
+        }
+    });
+    assert!(
+        Client::definite_conflict_refusal(catalog_applied.to_string().as_bytes()).is_none(),
+        "definite_conflict_refusal must never treat error.reason=mutation_applied as nothing changed"
+    );
+
+    let endpoint = serve_status("409 Conflict", catalog_applied.to_string());
+    let err = client(&endpoint).rotate_key("vk_1").unwrap_err();
+    assert_no_canary("catalog mutation_applied rotate", &err);
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("committed key rotation"), "{rendered}");
+    assert!(!rendered.contains("nothing changed"), "{rendered}");
+
+    let endpoint = serve_status("409 Conflict", catalog_applied.to_string());
+    let err = client(&endpoint).delete_key("vk_1").unwrap_err();
+    assert_no_canary("catalog mutation_applied delete", &err);
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("committed key deletion"), "{rendered}");
+    assert!(!rendered.contains("nothing changed"), "{rendered}");
+
+    let endpoint = serve_status("409 Conflict", catalog_applied.to_string());
+    let err = client(&endpoint).create_key(&mint_request()).unwrap_err();
+    assert_no_canary("catalog mutation_applied create", &err);
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("committed key creation"), "{rendered}");
+    assert!(rendered.contains("unrecoverable"), "{rendered}");
+    assert!(rendered.contains("delete or rotate"), "{rendered}");
+
+    let endpoint = serve_status("409 Conflict", catalog_applied.to_string());
+    let err = client(&endpoint).revoke_key("vk_1").unwrap_err();
+    assert_no_canary("catalog mutation_applied revoke", &err);
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("committed the mutation"), "{rendered}");
+
+    // Stateless inspection must not emit committed-mutation guidance.
+    let endpoint = serve_status("409 Conflict", catalog_applied.to_string());
+    let err = client(&endpoint)
+        .inspect_plugin(b"{}".to_vec())
+        .unwrap_err();
+    assert_no_canary("catalog mutation_applied inspect", &err);
+    let rendered = format!("{err:#}");
+    assert!(!rendered.contains("committed"), "{rendered}");
+}
+
+fn serve_409_raw(headers: String, body: String) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l.accept() {
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let head_str = String::from_utf8_lossy(&raw[..pos]);
+                                for line in head_str.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = write!(
+                s,
+                "HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\n{headers}connection: close\r\n\r\n{body}"
+            );
+            let _ = s.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn truncated_or_oversized_409_warns_uncertain_for_every_mutating_endpoint() {
+    let truncated_prefix =
+        format!(r#"{{"error":{{"reason":"mutation_applied","message":"{CANARY}"#);
+    assert!(truncated_prefix.len() < 512);
+    let oversized_body = format!("{CANARY}{}", "x".repeat(16 * 1024 + 1));
+
+    let make_truncated = || {
+        serve_409_raw(
+            "content-length: 512\r\n".to_string(),
+            truncated_prefix.clone(),
+        )
+    };
+    let make_oversized_len = || {
+        serve_409_raw(
+            format!("content-length: {}\r\n", oversized_body.len()),
+            oversized_body.clone(),
+        )
+    };
+    let make_oversized_stream = || serve_409_raw(String::new(), oversized_body.clone());
+
+    let modes: [(&str, &dyn Fn() -> String); 3] = [
+        ("truncated", &make_truncated),
+        ("oversized_len", &make_oversized_len),
+        ("oversized_stream", &make_oversized_stream),
+    ];
+
+    for (label, spawn_ep) in modes {
+        let err = client(&spawn_ep()).create_key(&mint_request()).unwrap_err();
+        assert_no_canary(&format!("{label} 409 create_key"), &err);
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("mutation outcome is uncertain"),
+            "{label} create_key must warn uncertain: {rendered}"
+        );
+        assert!(rendered.contains("response body withheld"), "{rendered}");
+
+        let err = client(&spawn_ep()).revoke_key("vk_1").unwrap_err();
+        assert_no_canary(&format!("{label} 409 revoke_key"), &err);
+        assert!(
+            format!("{err:#}").contains("mutation outcome is uncertain"),
+            "{label} revoke_key must warn uncertain"
+        );
+
+        let err = client(&spawn_ep())
+            .config_apply(br#"{"config":{}}"#.to_vec())
+            .unwrap_err();
+        assert_no_canary(&format!("{label} 409 config_apply"), &err);
+        assert!(
+            format!("{err:#}").contains("mutation outcome is uncertain"),
+            "{label} config_apply must warn uncertain"
+        );
+
+        let err = client(&spawn_ep())
+            .install_plugin(br#"{"file":"p.tar.gz","tarball_b64":""}"#.to_vec())
+            .unwrap_err();
+        assert_no_canary(&format!("{label} 409 install_plugin"), &err);
+        assert!(
+            format!("{err:#}").contains("mutation outcome is uncertain"),
+            "{label} install_plugin must warn uncertain"
+        );
+
+        let err = client(&spawn_ep()).reload_plugins().unwrap_err();
+        assert_no_canary(&format!("{label} 409 reload_plugins"), &err);
+        assert!(
+            format!("{err:#}").contains("mutation outcome is uncertain"),
+            "{label} reload_plugins must warn uncertain"
+        );
+
+        // Non-mutating inspect_plugin must not emit uncertain-mutation guidance on truncated/oversized 409.
+        let err = client(&spawn_ep())
+            .inspect_plugin(b"{}".to_vec())
+            .unwrap_err();
+        assert_no_canary(&format!("{label} 409 inspect_plugin"), &err);
+        assert!(
+            !format!("{err:#}").contains("uncertain"),
+            "{label} inspect_plugin must not warn uncertain"
+        );
+    }
+
+    // Complete non-committed 409 body on POST /keys must still report a definite refusal without uncertain.
+    let ep_refusal = serve_status(
+        "409 Conflict",
+        format!(
+            r#"{{"code":"BUSBAR-0409","error":{{"code":"conflict","reason":"already_exists","message":"{CANARY}"}}}}"#
+        ),
+    );
+    let err = client(&ep_refusal).create_key(&mint_request()).unwrap_err();
+    assert_no_canary("complete non-committed 409 create_key", &err);
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("response body withheld"), "{rendered}");
+    assert!(
+        !rendered.contains("uncertain"),
+        "complete non-committed 409 on create_key must not warn uncertain: {rendered}"
+    );
+
+    // Incomplete or unrecognized 409 bodies on rotate_key/delete_key must NEVER assert "nothing changed" (M4).
+    let incomplete_missing_fields = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict",
+            "reason": "governance_disabled",
+            "message": CANARY
+        }
+    });
+    let unknown_reason = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict",
+            "reason": "unrecognized_conflict_reason",
+            "message": CANARY,
+            "request_id": "req_1",
+            "retryable": false,
+            "details": {}
+        }
+    });
+    let null_reason = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict",
+            "reason": null,
+            "message": CANARY,
+            "request_id": "req_1",
+            "retryable": false,
+            "details": {}
+        }
+    });
+    for body in [incomplete_missing_fields, unknown_reason, null_reason] {
+        let ep = serve_status("409 Conflict", body.to_string());
+        let err = client(&ep).rotate_key("vk_1").unwrap_err();
+        assert_no_canary("incomplete/unknown 409", &err);
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("mutation outcome is uncertain"),
+            "incomplete or unrecognized 409 must stay uncertain: {rendered}"
+        );
+        assert!(!rendered.contains("nothing changed"), "{rendered}");
+    }
 }

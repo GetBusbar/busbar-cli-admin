@@ -2,6 +2,41 @@ use super::*;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+/// Fields modeled for 1.5.x server compatibility that are intentionally absent from the 1.6.0
+/// OpenAPI schema. Listing them explicitly here lets the contract samples populate every field
+/// (so `skip_serializing_if` never hides a typo on a live 1.6.0 field) while still pinning the
+/// exact legacy compat surface.
+const COMPAT_LEGACY_FIELDS: &[(&str, &str, &str)] = &[
+    ("InfoView", "uptime_seconds", "1.5.x compat field"),
+    ("InfoView", "started_at", "1.5.x compat field"),
+    (
+        "InfoView",
+        "process_boot_nonce",
+        "1.5.x compat field replaced by incarnation",
+    ),
+    (
+        "InfoView",
+        "topology",
+        "1.5.x compat field replaced by GET /kinds",
+    ),
+    ("InfoView", "config_persistence", "1.5.x compat field"),
+    (
+        "InfoView",
+        "config_version",
+        "1.5.x compat field replaced by config_generation",
+    ),
+    (
+        "CreatedKeyView",
+        "aws_access_key_id",
+        "1.5.x compat field replaced by issued",
+    ),
+    (
+        "CreatedKeyView",
+        "aws_secret_access_key",
+        "1.5.x compat field replaced by issued",
+    ),
+];
+
 /// Fields a schema marks REQUIRED that this CLI deliberately does not model, each with the
 /// reason it is safe to ignore. Entries are `(schema, field, why)`. Anything not listed here
 /// that core marks required will fail the test — the point is that dropping a required field
@@ -124,15 +159,30 @@ const DELIBERATELY_UNRENDERED: &[(&str, &str, &str)] = &[
     ),
     (
         "RotatedKeyView",
-        "rotation",
-        "rotation metadata not rendered",
-    ),
-    (
-        "RotatedKeyView",
         "credentials",
         "credential inventory not rendered",
     ),
     ("RotatedKeyView", "origin", "origin metadata not rendered"),
+    // KindRow (KindsPage.items[]): display/descriptor/etag metadata is omitted from the
+    // plane grant discovery row.
+    ("KindRow", "display", "kind display metadata not rendered"),
+    (
+        "KindRow",
+        "instance_count",
+        "kind instance count not rendered",
+    ),
+    ("KindRow", "views", "kind view descriptors not rendered"),
+    (
+        "KindRow",
+        "record_attributes",
+        "kind record schema not rendered",
+    ),
+    (
+        "KindRow",
+        "descriptors_uniform",
+        "kind descriptor flag not rendered",
+    ),
+    ("KindRow", "etag", "kind row etag not rendered"),
 ];
 
 pub(crate) fn spec() -> &'static serde_json::Value {
@@ -161,13 +211,7 @@ fn pattern_matches(pattern: &str, key: &str) -> bool {
     }
 }
 
-fn schema_fields<'a>(
-    spec: &'a serde_json::Value,
-    name: &str,
-) -> (BTreeSet<&'a str>, BTreeSet<&'a str>, Vec<&'a str>) {
-    let s = spec
-        .pointer(&format!("/components/schemas/{name}"))
-        .unwrap_or_else(|| panic!("schema {name} is absent from the OpenAPI document"));
+fn extract_schema_fields(s: &serde_json::Value) -> (BTreeSet<&str>, BTreeSet<&str>, Vec<&str>) {
     let props = s
         .get("properties")
         .and_then(|p| p.as_object())
@@ -200,12 +244,17 @@ fn schema_accepts(
             value,
         );
     }
-    for keyword in ["anyOf", "oneOf"] {
-        if let Some(variants) = schema.get(keyword).and_then(Value::as_array) {
-            return variants
-                .iter()
-                .any(|variant| schema_accepts(spec, variant, value));
-        }
+    if let Some(variants) = schema.get("anyOf").and_then(Value::as_array) {
+        return variants
+            .iter()
+            .any(|variant| schema_accepts(spec, variant, value));
+    }
+    if let Some(variants) = schema.get("oneOf").and_then(Value::as_array) {
+        return variants
+            .iter()
+            .filter(|variant| schema_accepts(spec, variant, value))
+            .count()
+            == 1;
     }
     if let Some(variants) = schema.get("allOf").and_then(Value::as_array) {
         return variants
@@ -279,6 +328,13 @@ fn schema_accepts(
             })
         }),
         Some("object") => value.as_object().is_some_and(|values| {
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for req in required.iter().filter_map(Value::as_str) {
+                    if !values.contains_key(req) {
+                        return false;
+                    }
+                }
+            }
             let additional_allowed = schema
                 .get("additionalProperties")
                 .and_then(Value::as_bool)
@@ -328,26 +384,34 @@ pub(crate) fn assert_request_matches<T: Serialize>(
     );
 }
 
-/// Compare the fields a struct serializes against one schema, in both directions.
-fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json::Value) {
+/// Compare the fields a struct serializes against one schema object, in both directions.
+fn assert_schema_fields_match(
+    schema_doc: &serde_json::Value,
+    label: &str,
+    wire: &serde_json::Value,
+) {
     let modelled: BTreeSet<_> = wire
         .as_object()
         .expect("a contract struct must serialize to a JSON object")
         .keys()
         .map(String::as_str)
         .collect();
-    let (props, required, patterns) = schema_fields(spec, schema);
+    let (props, required, patterns) = extract_schema_fields(schema_doc);
 
     let phantom: Vec<_> = modelled
         .iter()
         .copied()
         .filter(|field| {
-            !props.contains(field) && !patterns.iter().any(|pat| pattern_matches(pat, field))
+            !props.contains(field)
+                && !patterns.iter().any(|pat| pattern_matches(pat, field))
+                && !COMPAT_LEGACY_FIELDS
+                    .iter()
+                    .any(|(s, f, _)| *s == label && f == field)
         })
         .collect();
     assert!(
         phantom.is_empty(),
-        "{schema}: this client models {phantom:?}, which the spec does NOT have — a renamed \
+        "{label}: this client models {phantom:?}, which the spec does NOT have — a renamed \
          or removed field. The client is speaking a language the gateway no longer accepts."
     );
 
@@ -357,14 +421,22 @@ fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json
         .filter(|f| {
             !DELIBERATELY_UNRENDERED
                 .iter()
-                .any(|(s, field, _)| *s == schema && field == f)
+                .any(|(s, field, _)| *s == label && field == f)
         })
         .collect();
     assert!(
         ignored.is_empty(),
-        "{schema}: the spec marks {ignored:?} REQUIRED but this client does not model them. \
+        "{label}: the spec marks {ignored:?} REQUIRED but this client does not model them. \
          Either model them or record why not in DELIBERATELY_UNRENDERED."
     );
+}
+
+/// Compare the fields a struct serializes against one named component schema, in both directions.
+fn assert_fields_match(spec: &serde_json::Value, schema: &str, wire: &serde_json::Value) {
+    let schema_doc = spec
+        .pointer(&format!("/components/schemas/{schema}"))
+        .unwrap_or_else(|| panic!("schema {schema} is absent from the OpenAPI document"));
+    assert_schema_fields_match(schema_doc, schema, wire);
 }
 
 /// Exercise every advertised JSON type (including nullable alternatives) against the real
@@ -482,21 +554,32 @@ pub(super) fn schema_probes(
     }
 }
 
+fn assert_schema_matches<T: Serialize + DeserializeOwned>(
+    spec: &serde_json::Value,
+    schema_doc: &serde_json::Value,
+    label: &str,
+    instance: &T,
+) {
+    let wire = serde_json::to_value(instance).expect("a contract struct must serialize");
+    assert_schema_fields_match(schema_doc, label, &wire);
+    for value in schema_probes(spec, schema_doc, 0) {
+        let encoded = serde_json::to_vec(&value).expect("schema probe must serialize");
+        assert!(
+            serde_json::from_slice::<T>(&encoded).is_ok(),
+            "{label}: an advertised JSON type or nullable alternative cannot decode in this client"
+        );
+    }
+}
+
 fn assert_matches<T: Serialize + DeserializeOwned>(
     spec: &serde_json::Value,
     schema: &str,
     instance: &T,
 ) {
-    let wire = serde_json::to_value(instance).expect("a contract struct must serialize");
-    assert_fields_match(spec, schema, &wire);
-    let document = &spec["components"]["schemas"][schema];
-    for value in schema_probes(spec, document, 0) {
-        let encoded = serde_json::to_vec(&value).expect("schema probe must serialize");
-        assert!(
-            serde_json::from_slice::<T>(&encoded).is_ok(),
-            "{schema}: an advertised JSON type or nullable alternative cannot decode in this client"
-        );
-    }
+    let document = spec
+        .pointer(&format!("/components/schemas/{schema}"))
+        .unwrap_or_else(|| panic!("schema {schema} is absent from the OpenAPI document"));
+    assert_schema_matches(spec, document, schema, instance);
 }
 
 #[test]
@@ -561,16 +644,20 @@ fn info_shapes_match_the_spec() {
                 hook_plugins: vec![],
                 weighted_floor: false,
             },
-            uptime_seconds: None,
-            started_at: None,
+            uptime_seconds: Some(42),
+            started_at: Some(1_700_000_000),
             started_at_ms: Some(0),
-            process_boot_nonce: None,
+            process_boot_nonce: Some("legacy-nonce".into()),
             incarnation: Some("0123456789abcdef0123456789abcdef".into()),
             node_id: Some("node_1".into()),
             deployment_id: Some("dep_1".into()),
-            topology: None,
-            config_persistence: false,
-            config_version: 0,
+            topology: Some(TopologyInfo {
+                pools: 1,
+                models: 1,
+                providers: 1,
+            }),
+            config_persistence: Some(true),
+            config_version: Some(1),
             config_generation: Some(0),
             config_digest: Some("a".repeat(64)),
             readiness: Some(InfoReadiness {
@@ -586,6 +673,25 @@ fn info_shapes_match_the_spec() {
             auth_modules: vec![],
             hook_plugins: vec![],
             weighted_floor: false,
+        },
+    );
+    assert_matches(
+        spec,
+        "InfoReadiness",
+        &InfoReadiness {
+            ready: false,
+            reasons: vec![InfoReadinessReason {
+                code: "BUSBAR-0001".into(),
+                since_ms: 0,
+            }],
+        },
+    );
+    assert_matches(
+        spec,
+        "InfoReadinessReason",
+        &InfoReadinessReason {
+            code: "BUSBAR-0001".into(),
+            since_ms: 0,
         },
     );
 }
@@ -640,10 +746,52 @@ fn create_key_request_rejects_retired_issue_aws_credential_field() {
     );
 }
 
+fn sample_kind_row() -> KindRow {
+    KindRow {
+        kind: "llm".into(),
+        category: "plane".into(),
+        grant_field: Some("allowed_models".into()),
+        root_term: Some("models".into()),
+        served: Some(true),
+    }
+}
+
+fn assert_kind_row_fields_match(spec: &serde_json::Value) {
+    let item_schema = spec
+        .pointer("/components/schemas/KindsPage/properties/items/items")
+        .expect("KindsPage items.items schema");
+    assert_schema_matches(spec, item_schema, "KindRow", &sample_kind_row());
+}
+
+fn assert_issued_credential_fields_match(spec: &serde_json::Value) {
+    let item_schema = spec
+        .pointer("/components/schemas/CreatedKeyView/properties/issued/items")
+        .expect("CreatedKeyView issued.items schema");
+    assert_schema_matches(
+        spec,
+        item_schema,
+        "IssuedCredentialView",
+        &IssuedCredentialView {
+            kind: "sigv4".into(),
+            public_id: "AKIA1".into(),
+            secret: "sec".into(),
+        },
+    );
+}
+
 #[test]
 fn key_shapes_match_the_spec() {
     let spec = spec();
     assert_matches(spec, "KeyView", &sample_key_view());
+    assert_matches(
+        spec,
+        "KeyAdminView",
+        &KeyAdminView {
+            scope: "read-only".into(),
+            verbs: vec!["get_info".into()],
+            verbs_all: false,
+        },
+    );
     assert_matches(
         spec,
         "KeyPageView",
@@ -656,10 +804,12 @@ fn key_shapes_match_the_spec() {
         spec,
         "KindsPage",
         &KindsPage {
-            items: vec![],
+            items: vec![sample_kind_row()],
             next_cursor: None,
         },
     );
+    assert_kind_row_fields_match(spec);
+    assert_issued_credential_fields_match(spec);
     assert_create_key_request_matches(spec);
     assert_matches(
         spec,
@@ -673,11 +823,11 @@ fn key_shapes_match_the_spec() {
             enabled: true,
             created_at: 0,
             token: "bbk".into(),
-            expires_at: 0,
+            expires_at: Some(0),
             aud: Some("https://api.example".into()),
             group_provisioned: false,
-            aws_access_key_id: None,
-            aws_secret_access_key: None,
+            aws_access_key_id: Some("AKIA1".into()),
+            aws_secret_access_key: Some("sec".into()),
             issued: vec![IssuedCredentialView {
                 kind: "sigv4".into(),
                 public_id: "AKIA1".into(),
@@ -713,7 +863,21 @@ fn key_shapes_match_the_spec() {
                 verbs_all: true,
             }),
             allow_caller_credential: Some(vec!["*".into()]),
+            rotation: Some(KeyRotationView {
+                generation: "1".into(),
+                rotated_at: Some(1_700_000_000),
+                count: "1".into(),
+            }),
             grants: PlaneGrants::default(),
+        },
+    );
+    assert_matches(
+        spec,
+        "KeyRotationView",
+        &KeyRotationView {
+            generation: "1".into(),
+            rotated_at: Some(1_700_000_000),
+            count: "1".into(),
         },
     );
     assert_matches(
@@ -1042,7 +1206,7 @@ const CLIENT_OPERATIONS: &[ClientOperation] = &[
         resp_status: "200",
         resp_schema: Some("PluginSchemaView"),
         query_params: &[],
-        idempotency_key: false,
+        idempotency_key: true,
         if_match: false,
     },
     ClientOperation {
@@ -1553,4 +1717,346 @@ fn spec_contract_rejects_broken_config_apply_inline_body_and_missing_idempotency
     let err = check_client_operations(&no_if_match)
         .expect_err("removing If-Match from DELETE /keys/{id} must fail contract gate");
     assert!(err.contains("If-Match"), "{err}");
+}
+
+#[test]
+fn spec_contract_rejects_renamed_kind_row_grant_field() {
+    let mut mutated = spec().clone();
+    let props = mutated["components"]["schemas"]["KindsPage"]["properties"]["items"]["items"]
+        ["properties"]
+        .as_object_mut()
+        .expect("KindsPage item properties");
+    let schema = props.remove("grant_field").expect("grant_field property");
+    props.insert("grant_fields".into(), schema);
+    assert!(
+        std::panic::catch_unwind(|| assert_kind_row_fields_match(&mutated)).is_err(),
+        "renaming KindsPage item grant_field must fail the contract gate"
+    );
+}
+
+#[test]
+fn spec_contract_rejects_unmodeled_required_fields_on_inline_schemas() {
+    let mut mutated_kind = spec().clone();
+    mutated_kind["components"]["schemas"]["KindsPage"]["properties"]["items"]["items"]["required"]
+        .as_array_mut()
+        .expect("KindsPage item required")
+        .push(serde_json::json!("new_required_field"));
+    assert!(
+        std::panic::catch_unwind(|| assert_kind_row_fields_match(&mutated_kind)).is_err(),
+        "adding an unmodeled required field to KindsPage.items.items must fail the contract gate"
+    );
+
+    let mut mutated_issued = spec().clone();
+    mutated_issued["components"]["schemas"]["CreatedKeyView"]["properties"]["issued"]["items"]
+        ["required"]
+        .as_array_mut()
+        .expect("issued item required")
+        .push(serde_json::json!("expires_at"));
+    assert!(
+        std::panic::catch_unwind(|| assert_issued_credential_fields_match(&mutated_issued))
+            .is_err(),
+        "adding an unmodeled required field to CreatedKeyView.issued[] must fail the contract gate"
+    );
+}
+
+#[test]
+fn every_client_method_matches_its_client_operations_entry() {
+    use std::collections::BTreeMap;
+    use std::io::{Read as _, Write as _};
+
+    struct CapturedRequest {
+        method: String,
+        path: String,
+        query: String,
+        headers: BTreeMap<String, String>,
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        for _ in 0..16 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let head_str = String::from_utf8_lossy(&raw[..pos]);
+                                for line in head_str.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let head_end = header_end.expect("complete HTTP headers");
+            let head_str = String::from_utf8_lossy(&raw[..head_end - 4]);
+            let mut lines = head_str.lines();
+            let req_line = lines.next().expect("HTTP request line");
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().expect("method").to_string();
+            let target = parts.next().expect("target");
+            let (path, query) = target
+                .split_once('?')
+                .map_or((target.to_string(), String::new()), |(p, q)| {
+                    (p.to_string(), q.to_string())
+                });
+            let mut headers = BTreeMap::new();
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+
+            let (status, extra_headers, body) = match (method.as_str(), path.as_str()) {
+                ("GET", "/api/v1/admin/info") => {
+                    ("200 OK", "", r#"{"version":"1.6.0","build":{}}"#)
+                }
+                ("GET", "/api/v1/admin/keys") => ("200 OK", "", r#"{"items":[]}"#),
+                ("POST", "/api/v1/admin/keys") => (
+                    "201 Created",
+                    "",
+                    r#"{"id":"vk_1","name":"svc","token":"bbk_1"}"#,
+                ),
+                ("GET", "/api/v1/admin/keys/vk_1") => {
+                    ("200 OK", "", r#"{"id":"vk_1","name":"svc"}"#)
+                }
+                ("POST", "/api/v1/admin/keys/vk_1/rotate") => (
+                    "200 OK",
+                    "",
+                    r#"{"id":"vk_1","name":"svc","token":"bbk_2"}"#,
+                ),
+                ("POST", "/api/v1/admin/keys/vk_1/revoke") => {
+                    ("200 OK", "", r#"{"revoked":"vk_1"}"#)
+                }
+                ("DELETE", "/api/v1/admin/keys/vk_1") => ("204 No Content", "", ""),
+                ("GET", "/api/v1/admin/hooks") => ("200 OK", "", r#"{"items":[]}"#),
+                ("GET", "/api/v1/admin/plugins") => ("200 OK", "", r#"{"items":[]}"#),
+                ("POST", "/api/v1/admin/plugins") => {
+                    ("201 Created", "", r#"{"file":"p.tar.gz","name":"p"}"#)
+                }
+                ("POST", "/api/v1/admin/plugins/inspect") => {
+                    ("200 OK", "", r#"{"name":"p","trust":"trusted"}"#)
+                }
+                ("POST", "/api/v1/admin/plugins/reload") => ("200 OK", "", r#"{"plugins":[]}"#),
+                ("GET", "/api/v1/admin/kinds") => {
+                    ("200 OK", "", r#"{"items":[],"next_cursor":null}"#)
+                }
+                ("GET", "/api/v1/admin/config") => (
+                    "200 OK",
+                    "ETag: \"dep_0123456789abcdef0123456789abcdef.1\"\r\n",
+                    "{}",
+                ),
+                ("POST", "/api/v1/admin/config/apply") => {
+                    ("200 OK", "", r#"{"applied":true,"config_version":1}"#)
+                }
+                (m, p) => panic!("unexpected wire call: {m} {p}"),
+            };
+
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            captured.push(CapturedRequest {
+                method,
+                path,
+                query,
+                headers,
+            });
+        }
+        captured
+    });
+
+    let etag = "\"dep_0123456789abcdef0123456789abcdef.1\"";
+    let idem = "op-wire-1";
+    let keyed = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key(idem)
+        .unwrap();
+    let conditional = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_idempotency_key(idem)
+        .unwrap()
+        .with_if_match(etag)
+        .unwrap();
+
+    keyed.info().unwrap();
+    keyed.list_keys().unwrap();
+    keyed
+        .create_key(&CreateKeyReq {
+            name: "svc",
+            grants: Default::default(),
+            group: None,
+            parent: None,
+            expires_in: None,
+            expires_at: None,
+            labels: Default::default(),
+            issue: vec![],
+        })
+        .unwrap();
+    keyed.get_key("vk_1").unwrap();
+    keyed.rotate_key("vk_1").unwrap();
+    keyed.revoke_key("vk_1").unwrap();
+    conditional.delete_key("vk_1").unwrap();
+    keyed.list_hooks().unwrap();
+    keyed.list_plugins("store").unwrap();
+    keyed.install_plugin(b"{}".to_vec()).unwrap();
+    conditional.inspect_plugin(b"{}".to_vec()).unwrap();
+    keyed.reload_plugins().unwrap();
+    keyed.plane_grant_fields().unwrap();
+    conditional.config().unwrap();
+    assert_eq!(conditional.config_etag().unwrap(), etag);
+    conditional
+        .config_apply(br#"{"config":{}}"#.to_vec())
+        .unwrap();
+
+    let captured = worker.join().unwrap();
+    let mut matched_ops = BTreeSet::new();
+    for req in &captured {
+        let idx = CLIENT_OPERATIONS
+            .iter()
+            .position(|op| {
+                op.method.eq_ignore_ascii_case(&req.method)
+                    && op.path.replace("{id}", "vk_1") == req.path
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "captured wire request {} {} has no CLIENT_OPERATIONS entry",
+                    req.method, req.path
+                )
+            });
+        matched_ops.insert(idx);
+        let op = &CLIENT_OPERATIONS[idx];
+
+        let query_pairs: Vec<(&str, &str)> = if req.query.is_empty() {
+            Vec::new()
+        } else {
+            req.query
+                .split('&')
+                .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+                .collect()
+        };
+        for qp in op.query_params {
+            if qp.always_sent {
+                let val = query_pairs
+                    .iter()
+                    .find(|(k, _)| *k == qp.name)
+                    .map(|(_, v)| *v)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} {} missing query param {}",
+                            req.method, req.path, qp.name
+                        )
+                    });
+                assert!(
+                    qp.samples.contains(&val),
+                    "{} {} sent unexpected value {val:?} for query {}",
+                    req.method,
+                    req.path,
+                    qp.name
+                );
+            }
+        }
+        for (k, _) in &query_pairs {
+            assert!(
+                op.query_params.iter().any(|qp| qp.name == *k),
+                "{} {} sent undeclared query param {k:?}",
+                req.method,
+                req.path
+            );
+        }
+
+        let got_idem = req.headers.get("idempotency-key").map(String::as_str);
+        assert_eq!(
+            got_idem,
+            if op.idempotency_key { Some(idem) } else { None },
+            "{} {} Idempotency-Key mismatch",
+            req.method,
+            req.path
+        );
+        let got_if_match = req.headers.get("if-match").map(String::as_str);
+        assert_eq!(
+            got_if_match,
+            if op.if_match { Some(etag) } else { None },
+            "{} {} If-Match mismatch",
+            req.method,
+            req.path
+        );
+    }
+    assert_eq!(
+        matched_ops.len(),
+        CLIENT_OPERATIONS.len(),
+        "every CLIENT_OPERATIONS entry must be exercised by a Client method"
+    );
+}
+
+#[test]
+fn schema_accepts_enforces_required_object_properties_and_exclusive_one_of() {
+    let empty_doc = serde_json::json!({});
+    let obj_schema = serde_json::json!({
+        "type": "object",
+        "required": ["id", "generation"],
+        "properties": {
+            "id": {"type": "string"},
+            "generation": {"type": "string"}
+        }
+    });
+    assert!(
+        !schema_accepts(&empty_doc, &obj_schema, &serde_json::json!({})),
+        "empty object must fail when required properties are declared"
+    );
+    assert!(
+        !schema_accepts(&empty_doc, &obj_schema, &serde_json::json!({"id": "vk_1"})),
+        "object missing a required property must be rejected"
+    );
+    assert!(
+        schema_accepts(
+            &empty_doc,
+            &obj_schema,
+            &serde_json::json!({"id": "vk_1", "generation": "2"})
+        ),
+        "object with all required properties must pass"
+    );
+
+    let one_of_schema = serde_json::json!({
+        "oneOf": [
+            {"type": "string", "minLength": 1},
+            {"type": "string", "maxLength": 5}
+        ]
+    });
+    assert!(
+        !schema_accepts(&empty_doc, &one_of_schema, &serde_json::json!("abc")),
+        "overlapping oneOf alternatives must be rejected when more than one variant matches"
+    );
+    assert!(
+        schema_accepts(&empty_doc, &one_of_schema, &serde_json::json!("abcdef")),
+        "exactly one matching oneOf variant must pass"
+    );
+    assert!(
+        schema_accepts(&empty_doc, &one_of_schema, &serde_json::json!("")),
+        "exactly one matching oneOf variant for empty string must pass"
+    );
 }

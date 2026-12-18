@@ -342,8 +342,21 @@ mod tests {
         let (hybrid_group, component) = client.hybrid_component().unwrap();
         assert_eq!(hybrid_group, NamedGroup::secp384r1);
         assert_eq!(component, &client.pub_key()[..97]);
-        let (ours, theirs) = agree(SECP384R1MLKEM1024);
+        let (ecdh_share, mlkem_share) = client.pub_key().split_at(97);
+        let ecdh_server = kx_group::SECP384R1.start_and_complete(ecdh_share).unwrap();
+        let mlkem_server = kx_group::MLKEM1024.start_and_complete(mlkem_share).unwrap();
+        let server_share = [
+            ecdh_server.pub_key.as_slice(),
+            mlkem_server.pub_key.as_slice(),
+        ]
+        .concat();
+        let client_secret = client.complete(&server_share).unwrap();
+        let secret = client_secret.secret_bytes();
         // 48 bytes of ECDH P-384 secret, then 32 of ML-KEM-1024.
+        assert_eq!(secret.len(), 48 + 32);
+        assert_eq!(&secret[..48], ecdh_server.secret.secret_bytes());
+        assert_eq!(&secret[48..], mlkem_server.secret.secret_bytes());
+        let (ours, theirs) = agree(SECP384R1MLKEM1024);
         assert_eq!(ours.len(), 48 + 32);
         assert_eq!(ours, theirs);
     }

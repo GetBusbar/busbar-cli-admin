@@ -69,7 +69,7 @@ The TLS options mirror the Busbar [Terraform provider](https://github.com/GetBus
 
 ```sh
 export BUSBAR_ENDPOINT=https://busbar.example.com:8081
-export BUSBAR_ADMIN_TOKEN_FILE_UNUSED=   # prefer --token-file for production tokens
+busbar-admin --token-file /path/to/admin.token info
 ```
 
 For local development against a loopback gateway:
@@ -223,7 +223,7 @@ The CLI prepares the `--output-secret-to` target before it mints or rotates a ke
 
 **Allowed targets.** The CLI refuses symlinks and non-regular final paths. Inherited `/dev/fd/N` sinks are still supported and keep their existing access settings.
 
-**Shared sinks.** If an inherited sink is the same as stdout, the CLI skips the separate summary. If it is the same as stderr, optional warnings are suppressed so a successful run prints exactly one credential JSON document. Sinks are compared by device/inode pair, so the CLI can't always tell when two different device nodes feed the same terminal.
+**Shared sinks.** If an inherited sink is the same as stdout, the CLI skips the separate summary. If it is the same as stderr, optional warnings are suppressed so a successful run prints exactly one credential JSON document; if summary output fails after the credential has already been written to stderr, the CLI still emits a single fixed error line (`error: credential delivered to stderr; summary output failed`) and exits 1 so callers do not mistake the failure for a refused mint. Sinks are compared by device/inode pair, so the CLI can't always tell when two different device nodes feed the same terminal. On Windows, a timed-out stdout write on a stalled non-disk pipe cannot synchronously interrupt an in-flight `WriteFile`, so treat a timeout diagnostic as possibly delivered and inspect gateway state before retrying.
 
 **Directory handling.** On Unix, file operations are relative to the directory the CLI opened before sending the gateway request. Retargeting a parent symlink or renaming the directory therefore doesn't redirect publication or cleanup. The CLI uses search-only directory handles where available. Other platforms and older kernels may also need read permission on the directory. On non-Unix platforms, the parent is resolved once, and that directory and its ancestors must stay in place for the whole command.
 
@@ -245,7 +245,7 @@ To remove a leftover lock:
 ### Limits
 
 - **Input and response sizes:** responses and config inputs up to 32 MiB, plugin tarballs up to 128 MiB, each PEM input up to 1 MiB, token files up to 64 KiB.
-- **Timeouts:** standard requests use a 30 s connect/request timeout. Large JSON uploads (`plugins install`, `plugins inspect` and `config apply`) allow up to 600 s for the transfer.
+- **Timeouts:** standard requests use a 30 s connect/request timeout. Large JSON transfers (`plugins install`, `plugins inspect`, `config apply` and `config show`) allow up to 600 s for the transfer.
 - **Endpoints:** must be HTTPS, or plaintext HTTP on loopback addresses only (`localhost`, `127.0.0.0/8`, `::1`). They can't include userinfo, query strings or fragments.
 - **Tokens:** can't contain control characters.
 

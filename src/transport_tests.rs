@@ -28,6 +28,11 @@ fn endpoint_and_token_validation_never_echo_secrets() {
         "file:///secret",
         "http://gateway.example.com:8081",
         "http://10.0.0.5:8081",
+        // Near-miss `localhost` names resolve through DNS, so cleartext must be refused.
+        "http://localhost.example.com:8081",
+        "http://localhostx:8081",
+        "http://localhost.evil.test",
+        "http://xlocalhost:8081",
     ] {
         let error = Client::new(endpoint, "token", Tls::default())
             .err()
@@ -203,11 +208,13 @@ fn streamed_plugin_body_keeps_the_read_local_refusals() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A plain-`http` endpoint skips the root store only; `https` always loads it.
+/// Plain-`http` and `--insecure` endpoints skip loading the platform's root store; verified `https` loads it.
 #[test]
-fn only_plain_http_can_skip_the_root_store() {
-    assert!(!skip_built_in_roots("https"));
-    assert!(skip_built_in_roots("http"));
+fn only_plain_http_and_insecure_skip_the_root_store() {
+    assert!(!skip_built_in_roots("https", false));
+    assert!(skip_built_in_roots("https", true));
+    assert!(skip_built_in_roots("http", false));
+    assert!(skip_built_in_roots("http", true));
 }
 
 #[cfg(unix)]
@@ -334,13 +341,35 @@ fn client_hello_groups(hello: &[u8]) -> (Vec<u16>, Option<u16>) {
     (groups, first_share)
 }
 
+fn accept_within(listener: &std::net::TcpListener, timeout: Duration) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting {timeout:?} for client connection on {}",
+                    listener.local_addr().unwrap()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    }
+}
+
 /// The ClientHello the CLI sends to an `https` endpoint, read off the socket.
 fn captured_client_hello() -> Vec<u8> {
     use std::io::Read as _;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept_within(&listener, Duration::from_secs(10));
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -356,9 +385,16 @@ fn captured_client_hello() -> Vec<u8> {
         insecure: true,
         ..Tls::default()
     };
-    let client = Client::new(&format!("https://{address}"), "token", tls).unwrap();
-    assert!(client.info().is_err());
-    worker.join().unwrap()
+    let client = Client::new_no_proxy(&format!("https://{address}"), "token", tls).unwrap();
+    let err = client
+        .info()
+        .expect_err("truncated TLS handshake must fail");
+    let hello = worker.join().unwrap();
+    assert!(
+        !hello.is_empty(),
+        "listener received no ClientHello ({err:#})"
+    );
+    hello
 }
 
 /// Owner ruling (4 Dec 2026): the CLI uses Engine's crypto provider and policy (AWS-LC), so it
@@ -1682,7 +1718,7 @@ fn tls_handshake_error_reports_tls_failure_not_unreachable() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept_within(&listener, Duration::from_secs(10));
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         // Drain the full hybrid PQ ClientHello (~2.6 KiB) before replying so the kernel never
         // sends a TCP RST on close.
@@ -1693,7 +1729,8 @@ fn tls_handshake_error_reports_tls_failure_not_unreachable() {
         let _ = stream.flush();
         let _ = stream.read(&mut hello);
     });
-    let client = Client::new(&format!("https://{address}"), "token", Tls::default()).unwrap();
+    let client =
+        Client::new_no_proxy(&format!("https://{address}"), "token", Tls::default()).unwrap();
     let err = client
         .info()
         .expect_err("TLS alert on https endpoint must fail TLS handshake");
@@ -1774,6 +1811,17 @@ fn idempotency_key_validation_and_mutation_header_semantics() {
         assert!(err.to_string().contains("--idempotency-key"), "{err}");
     }
 
+    // Boundary lengths (1 and 128 characters) must be accepted.
+    let max_len = "a".repeat(128);
+    for good in ["a", max_len.as_str()] {
+        let base = Client::new("http://127.0.0.1:1", "token", Tls::default()).unwrap();
+        assert!(
+            base.with_idempotency_key(good).is_ok(),
+            "idempotency key of length {} must be accepted",
+            good.len()
+        );
+    }
+
     // Valid key must ride on mutating requests (POST /keys/{id}/rotate) and NOT on read-only
     // requests (GET /info, GET /kinds?category=plane), and an uncertain 5xx must advise replay
     // with the same --idempotency-key.
@@ -1791,9 +1839,38 @@ fn idempotency_key_validation_and_mutation_header_semantics() {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut buf = [0; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            seen.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&raw[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            seen.push(String::from_utf8_lossy(&raw).to_ascii_lowercase());
             stream.write_all(reply.as_bytes()).unwrap();
         }
         seen
@@ -1898,9 +1975,38 @@ fn if_match_and_interrupted_body_and_idempotency_conflict_semantics() {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let mut buf = [0; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            seen.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&raw[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            seen.push(String::from_utf8_lossy(&raw).to_ascii_lowercase());
             stream.write_all(reply.as_bytes()).unwrap();
         }
         seen
@@ -2013,14 +2119,22 @@ fn read_bounded_enforces_end_to_end_deadline_across_slow_chunks() {
 #[test]
 fn config_etag_rejects_wildcard_and_429_surfaces_retry_after() {
     use std::io::{Read as _, Write as _};
+    let in_flight = r#"{"code":"BUSBAR-0001","error":{"code":"conflict","reason":"idempotency_in_flight","message":"hidden","request_id":"req_1","retryable":true,"details":{}}}"#;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
         let responses = [
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"bogus\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
-            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"bogus\"\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]".to_string(),
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 12\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7200\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nRetry-After: 7200\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                in_flight.len(),
+                in_flight
+            ),
         ];
         for reply in responses {
             let (mut stream, _) = listener.accept().unwrap();
@@ -2057,5 +2171,769 @@ fn config_etag_rejects_wildcard_and_429_surfaces_retry_after() {
     let err = client.info().expect_err("429 must fail");
     assert!(err.to_string().contains("wait 12s"), "{err}");
 
+    let err = client.info().expect_err("429 Retry-After: 7200 must fail");
+    assert!(err.to_string().contains("wait 7200s"), "{err}");
+
+    let err = client.info().expect_err("429 Retry-After: 0 must fail");
+    assert!(err.to_string().contains("wait briefly"), "{err}");
+
+    let keyed = client.with_idempotency_key("op-retry-after-7200").unwrap();
+    let err = keyed
+        .rotate_key("vk_1")
+        .expect_err("409 idempotency_in_flight with Retry-After: 7200 must fail");
+    assert!(err.to_string().contains("wait 7200s"), "{err}");
+
     worker.join().unwrap();
+}
+
+#[test]
+fn loopback_pin_covers_localhost_variants_and_skips_non_matching_urls() {
+    for (raw, expected_host, expected_port) in [
+        ("http://localhost", "localhost", 80),
+        ("http://localhost:8081", "localhost", 8081),
+        ("http://LOCALHOST.:9090", "localhost.", 9090),
+    ] {
+        let parsed = reqwest::Url::parse(raw).unwrap();
+        let (host, addrs) = loopback_pin(&parsed).expect(raw);
+        assert_eq!(host, expected_host, "{raw}");
+        assert_eq!(
+            addrs,
+            [
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, expected_port)),
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, expected_port)),
+            ],
+            "{raw}"
+        );
+    }
+    for raw in [
+        "https://localhost:8081",
+        "http://127.0.0.1:8081",
+        "http://[::1]:8081",
+        "http://localhost.example.com:8081",
+    ] {
+        let parsed = reqwest::Url::parse(raw).unwrap();
+        assert!(loopback_pin(&parsed).is_none(), "{raw} must not be pinned");
+    }
+}
+
+#[test]
+fn client_new_applies_the_localhost_loopback_pin() {
+    for (raw, port) in [
+        ("http://localhost:8081", 8081),
+        ("http://LOCALHOST.:9090", 9090),
+        ("http://localhost", 80),
+    ] {
+        let client = Client::new(raw, "token", Tls::default()).unwrap();
+        assert_eq!(
+            client.loopback_pin,
+            Some([
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+            ]),
+            "{raw} must be pinned to loopback by Client::new"
+        );
+    }
+    for raw in [
+        "http://127.0.0.1:8081",
+        "http://[::1]:8081",
+        "https://localhost:8081",
+    ] {
+        let client = Client::new(raw, "token", Tls::default()).unwrap();
+        assert!(client.loopback_pin.is_none(), "{raw} must not be pinned");
+    }
+}
+
+#[test]
+fn config_read_uses_the_large_transfer_deadline_like_config_apply() {
+    let client = Client::new("http://127.0.0.1:1", "token", Tls::default()).unwrap();
+    let request = client.config_request().build().unwrap();
+    assert_eq!(request.method(), Method::GET);
+    assert!(request.url().as_str().ends_with("/api/v1/admin/config"));
+    assert_eq!(request.timeout(), Some(&LARGE_TRANSFER_TIMEOUT));
+}
+
+/// Serve `GET /kinds` pages produced by `page(n)` (n = 0-based request index) until the client
+/// stops connecting, returning the number of requests answered.
+fn serve_kinds_pages(
+    page: impl Fn(usize) -> String + Send + 'static,
+) -> (String, std::thread::JoinHandle<usize>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut served = 0usize;
+        let mut idle_since = std::time::Instant::now();
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut buf = [0; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = page(served);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(reply.as_bytes()).unwrap();
+                    served += 1;
+                    idle_since = std::time::Instant::now();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if idle_since.elapsed() > Duration::from_secs(2) {
+                        return served;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        }
+    });
+    (format!("http://{address}"), worker)
+}
+
+#[test]
+fn plane_grant_fields_stops_at_the_page_cap_on_endless_unique_cursors() {
+    let (endpoint, worker) = serve_kinds_pages(|n| {
+        format!(
+            r#"{{"items":[{{"kind":"llm","category":"plane","grant_field":"allowed_models"}}],"next_cursor":"c{n}"}}"#
+        )
+    });
+    let client = Client::new(&endpoint, "token", Tls::default()).unwrap();
+    let err = client
+        .plane_grant_fields()
+        .expect_err("endless unique cursors must hit the page cap");
+    assert!(
+        err.to_string().contains("exceeded 100 pages"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(worker.join().unwrap(), 100, "exactly 100 pages fetched");
+}
+
+#[test]
+fn plane_grant_fields_enforces_the_field_cap() {
+    let (endpoint, worker) = serve_kinds_pages(|_| {
+        let items: Vec<String> = (0..4097)
+            .map(|i| {
+                format!(r#"{{"kind":"k{i}","category":"plane","grant_field":"allowed_f{i}"}}"#)
+            })
+            .collect();
+        format!(r#"{{"items":[{}],"next_cursor":null}}"#, items.join(","))
+    });
+    let client = Client::new(&endpoint, "token", Tls::default()).unwrap();
+    let err = client
+        .plane_grant_fields()
+        .expect_err("4097 distinct grant fields must exceed the cap");
+    assert!(
+        err.to_string()
+            .contains("more than 4096 plane grant fields"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(worker.join().unwrap(), 1);
+}
+
+#[test]
+fn plane_grant_fields_enforces_the_cumulative_budget() {
+    // An exhausted budget fails before dispatching any request.
+    let client = Client::new("http://127.0.0.1:1", "token", Tls::default()).unwrap();
+    let err = client
+        .plane_grant_fields_within(Duration::ZERO)
+        .expect_err("exhausted budget must fail");
+    assert!(
+        err.to_string().contains("cumulative timeout"),
+        "unexpected error: {err}"
+    );
+
+    // A stalled page is cut off by the remaining budget, not the 30 s per-request default.
+    use std::io::Read as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut buf = [0; 4096];
+        // Never answer; return once the client gives up and closes the connection.
+        while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+    });
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let started = std::time::Instant::now();
+    let err = client
+        .plane_grant_fields_within(Duration::from_millis(500))
+        .expect_err("stalled page must exceed the budget");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "budget must bound the stalled page (took {elapsed:?}): {err:#}"
+    );
+    assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    worker.join().unwrap();
+}
+
+#[test]
+fn large_json_body_surfaces_connect_refused_and_early_401_without_uncertain() {
+    use std::io::{Read as _, Write as _};
+
+    // Payload > 8192 bytes so a streaming Reader body would have stalled on the second chunk and
+    // hidden the real connection/HTTP failure behind a body-channel error.
+    let payload = Zeroizing::new(
+        format!("{{\"config\":{{\"pad\":\"{}\"}}}}", "x".repeat(24 * 1024)).into_bytes(),
+    );
+
+    let closed_port = [1u16, 7, 9, 19]
+        .into_iter()
+        .find(|&port| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+                Duration::from_millis(200),
+            )
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
+        })
+        .expect("expected an unused reserved loopback port that refuses connections");
+    let refused_client = Client::new(
+        &format!("http://127.0.0.1:{closed_port}"),
+        "token",
+        Tls::default(),
+    )
+    .unwrap();
+    let err = refused_client
+        .config_apply(payload.clone())
+        .expect_err("connection refused on large config apply must fail");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("no gateway reachable"), "{rendered}");
+    assert!(!rendered.contains("uncertain"), "{rendered}");
+
+    // Early 401 followed by close before draining the >8 KiB body.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => head.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let _ = stream.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let err = client
+        .config_apply(payload)
+        .expect_err("early 401 on large config apply must fail");
+    worker.join().unwrap();
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("admin token rejected (401 Unauthorized)"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("uncertain"), "{rendered}");
+}
+
+#[test]
+fn bodiless_posts_send_content_length_zero() {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let replies = [
+            r#"{"id":"vk_1","name":"svc","token":"bbk_1"}"#,
+            r#"{"revoked":"vk_1"}"#,
+            r#"{"plugins":[]}"#,
+        ];
+        let mut heads = Vec::new();
+        for body in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            heads.push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+        heads
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    client.rotate_key("vk_1").unwrap();
+    client.revoke_key("vk_1").unwrap();
+    client.reload_plugins().unwrap();
+
+    let heads = worker.join().unwrap();
+    assert_eq!(heads.len(), 3);
+    assert!(heads[0].starts_with("post /api/v1/admin/keys/vk_1/rotate "));
+    assert!(heads[1].starts_with("post /api/v1/admin/keys/vk_1/revoke "));
+    assert!(heads[2].starts_with("post /api/v1/admin/plugins/reload "));
+    for head in &heads {
+        assert!(
+            head.contains("\r\ncontent-length: 0\r\n"),
+            "bodiless POST missing Content-Length: 0:\n{head}"
+        );
+    }
+}
+
+#[test]
+fn plane_grant_fields_merges_pages_and_sends_cursor() {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let pages = [
+            r#"{"items":[{"kind":"llm","category":"plane","grant_field":"allowed_models"},{"kind":"auth","category":"auth","grant_field":null}],"next_cursor":"page-2"}"#,
+            r#"{"items":[{"kind":"tools","category":"plane","grant_field":"allowed_tools"},{"kind":"llm2","category":"plane","grant_field":"allowed_models"}],"next_cursor":null}"#,
+        ];
+        let mut request_lines = Vec::new();
+        for body in pages {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head_str = String::from_utf8_lossy(&head);
+            request_lines.push(head_str.lines().next().unwrap_or("").to_string());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+        request_lines
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+    let fields = client.plane_grant_fields().unwrap();
+    let reqs = worker.join().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[0].starts_with("GET /api/v1/admin/kinds?category=plane "),
+        "{:?}",
+        reqs
+    );
+    assert!(
+        reqs[1].contains("category=plane") && reqs[1].contains("cursor=page-2"),
+        "{:?}",
+        reqs
+    );
+    assert_eq!(
+        fields,
+        vec!["allowed_models".to_string(), "allowed_tools".to_string()]
+    );
+}
+
+#[test]
+fn tls_verification_ca_cert_insecure_and_mtls_handshake() {
+    use rustls::pki_types::pem::PemObject as _;
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc;
+
+    const CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBeTCCAR6gAwIBAgIUBp8aLaNq7PlK6rZikM6BDkJnS8cwCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOYnVzYmFyLXRlc3QtY2EwIBcNMjYxMjE3MDk1MjI4WhgPMjEw\n\
+MDExMTkwOTUyMjhaMBkxFzAVBgNVBAMMDmJ1c2Jhci10ZXN0LWNhMFkwEwYHKoZI\n\
+zj0CAQYIKoZIzj0DAQcDQgAEqFYJ5wd1MzOyqdo0P5XfDep57MJaAs7ThjCOLTA2\n\
+Q1pTe4wC9byPUbxgjXsFBWWdDR5ENm369GYaNfQ5ytvDeaNCMEAwDwYDVR0TAQH/\n\
+BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFH0rwIni7hwSK6XnquS3\n\
+Xa0Sha2rMAoGCCqGSM49BAMCA0kAMEYCIQCkqD8kZ09/sCbqFMbjFtQe388NP1JI\n\
+1MmkNtHl4KrTWwIhAIaVtuGdhxM/ydT3NCWqfmuCm0aA6ve7pOctTZOt+jc2\n\
+-----END CERTIFICATE-----\n";
+
+    const SRV_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBgzCCASigAwIBAgIUGgLELXpJlyz3uyiRM/N9VomDXj4wCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOYnVzYmFyLXRlc3QtY2EwIBcNMjYxMjE3MDk1MjI4WhgPMjEw\n\
+MDExMTkwOTUyMjhaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG\n\
+CCqGSM49AwEHA0IABNylOAoNuREzg2JpkiKzSp80Hval9K4LhJd3eO3bWQZAYGRR\n\
+66WfcsgeK0B6IZm6dvQL3VzGSYMt5NHvaHKZ+6KjUTBPMAwGA1UdEwEB/wQCMAAw\n\
+DgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMBoGA1UdEQQTMBGC\n\
+CWxvY2FsaG9zdIcEfwAAATAKBggqhkjOPQQDAgNJADBGAiEAykDWSIDSrMmEugG7\n\
+mAQXzAx7xkaWjqj9lEmq17APcCoCIQDCnbZdyEQxTPrHRS41O/jo9MOLdXmF3sxg\n\
+OC9/OpI78w==\n\
+-----END CERTIFICATE-----\n";
+
+    const SRV_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgaoTwz7OAW18Is+9J\n\
+6YVJoXuG4vfIXDNkYKzzAx5qnrWhRANCAATcpTgKDbkRM4NiaZIis0qfNB72pfSu\n\
+C4SXd3jt21kGQGBkUeuln3LIHitAeiGZunb0C91cxkmDLeTR72hymfui\n\
+-----END PRIVATE KEY-----\n";
+
+    const CLI_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBiTCCAS+gAwIBAgIUGgLELXpJlyz3uyiRM/N9VomDXj8wCgYIKoZIzj0EAwIw\n\
+GTEXMBUGA1UEAwwOYnVzYmFyLXRlc3QtY2EwIBcNMjYxMjE3MDk1MjI4WhgPMjEw\n\
+MDExMTkwOTUyMjhaMB0xGzAZBgNVBAMMEmJ1c2Jhci10ZXN0LWNsaWVudDBZMBMG\n\
+ByqGSM49AgEGCCqGSM49AwEHA0IABDMvAX8ppNq+IYFYYQE1sTBFC8Z9z3/Pr7/x\n\
+LIFLdNv/nStUBbguuBQC6jNKSXqL6vYSDFBVrxWtBYVaTAWKM0CjTzBNMAwGA1Ud\n\
+EwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMCMBgG\n\
+A1UdEQQRMA+CDWJ1c2Jhci1jbGllbnQwCgYIKoZIzj0EAwIDSAAwRQIhAOz47yez\n\
+00ISFOqnXoQkg6gK2Y2/2My+NspfEFIsT3ggAiB5jTpP6bj5NIkP9shAZjqEoa0b\n\
+yzh1hFzUPPTK52jQbg==\n\
+-----END CERTIFICATE-----\n";
+
+    const CLI_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgb97lEGvOwIMqfARW\n\
+ENfR71Sr64CAVSRizy+asoduVEqhRANCAAQzLwF/KaTaviGBWGEBNbEwRQvGfc9/\n\
+z6+/8SyBS3Tb/50rVAW4LrgUAuozSkl6i+r2EgxQVa8VrQWFWkwFijNA\n\
+-----END PRIVATE KEY-----\n";
+
+    let dir = std::env::temp_dir().join(format!("busbar-tls-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_path = dir.join("ca.pem");
+    let cli_path = dir.join("cli.pem");
+    let cli_key_path = dir.join("cli.key");
+    std::fs::write(&ca_path, CA_PEM).unwrap();
+    std::fs::write(&cli_path, CLI_PEM).unwrap();
+    std::fs::write(&cli_key_path, CLI_KEY).unwrap();
+
+    let ca_der = rustls::pki_types::CertificateDer::from_pem_slice(CA_PEM.as_bytes()).unwrap();
+    let srv_der = rustls::pki_types::CertificateDer::from_pem_slice(SRV_PEM.as_bytes()).unwrap();
+    let cli_der = rustls::pki_types::CertificateDer::from_pem_slice(CLI_PEM.as_bytes()).unwrap();
+    let srv_key = rustls::pki_types::PrivateKeyDer::from_pem_slice(SRV_KEY.as_bytes()).unwrap();
+
+    let provider = Arc::new(crate::tls::provider());
+    let server_config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![srv_der.clone(), ca_der.clone()], srv_key.clone_key())
+            .unwrap(),
+    );
+    let mut client_roots = rustls::RootCertStore::empty();
+    client_roots.add(ca_der.clone()).unwrap();
+    let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        Arc::clone(&provider),
+    )
+    .build()
+    .unwrap();
+    let mtls_config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(vec![srv_der, ca_der], srv_key)
+            .unwrap(),
+    );
+
+    type AcceptedTlsClient = (
+        Vec<u8>,
+        Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
+    );
+
+    fn spawn_tls_once(
+        cfg: Arc<rustls::ServerConfig>,
+    ) -> (
+        std::net::SocketAddr,
+        std::thread::JoinHandle<AcceptedTlsClient>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let stream = accept_within(&listener, Duration::from_secs(10));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(cfg).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match tls.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let peer_certs = tls.conn.peer_certificates().map(|c| c.to_vec());
+            if !req.is_empty() {
+                let body = br#"{"version":"1.6.0","build":{}}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = tls.write_all(reply.as_bytes());
+                let _ = tls.write_all(body);
+                let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.conn.write_tls(&mut tls.sock);
+            }
+            (req, peer_certs)
+        });
+        (addr, handle)
+    }
+
+    // 1. Default client rejects untrusted server certificate before sending any HTTP bytes.
+    let (addr, server) = spawn_tls_once(Arc::clone(&server_config));
+    let default_client =
+        Client::new_no_proxy(&format!("https://{addr}"), "token", Tls::default()).unwrap();
+    let err = default_client
+        .info()
+        .expect_err("default client must reject untrusted server certificate");
+    let (req_bytes, _) = server.join().unwrap();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("TLS handshake with"), "{msg}");
+    assert!(!msg.contains("no gateway reachable"), "{msg}");
+    assert!(
+        req_bytes.is_empty(),
+        "default client must send zero HTTP bytes when cert verification fails"
+    );
+
+    // 2. --ca-cert trusts the fixture CA and completes the request.
+    let (addr, server) = spawn_tls_once(Arc::clone(&server_config));
+    let ca_client = Client::new_no_proxy(
+        &format!("https://{addr}"),
+        "token",
+        Tls {
+            insecure: false,
+            ca_cert: Some(&ca_path),
+            client_cert: None,
+            client_key: None,
+        },
+    )
+    .unwrap();
+    let info = ca_client.info().expect("--ca-cert client must succeed");
+    let (req_bytes, _) = server.join().unwrap();
+    assert_eq!(info.version, "1.6.0");
+    assert!(!req_bytes.is_empty());
+
+    // 3. --insecure skips verification and completes the request.
+    let (addr, server) = spawn_tls_once(server_config);
+    let insecure_client = Client::new_no_proxy(
+        &format!("https://{addr}"),
+        "token",
+        Tls {
+            insecure: true,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        },
+    )
+    .unwrap();
+    let info = insecure_client
+        .info()
+        .expect("--insecure client must succeed");
+    let (req_bytes, _) = server.join().unwrap();
+    assert_eq!(info.version, "1.6.0");
+    assert!(!req_bytes.is_empty());
+
+    // 4. mTLS: missing client cert is rejected; matching --client-cert + --client-key is presented.
+    let (addr, server) = spawn_tls_once(Arc::clone(&mtls_config));
+    let no_mtls_client = Client::new_no_proxy(
+        &format!("https://{addr}"),
+        "token",
+        Tls {
+            insecure: false,
+            ca_cert: Some(&ca_path),
+            client_cert: None,
+            client_key: None,
+        },
+    )
+    .unwrap();
+    let err = no_mtls_client
+        .info()
+        .expect_err("mTLS server must reject client without client certificate");
+    let (req_bytes, _) = server.join().unwrap();
+    assert!(req_bytes.is_empty(), "mTLS rejection must block HTTP bytes");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("TLS handshake with") || msg.contains("request to"),
+        "{msg}"
+    );
+
+    let (addr, server) = spawn_tls_once(mtls_config);
+    let mtls_client = Client::new_no_proxy(
+        &format!("https://{addr}"),
+        "token",
+        Tls {
+            insecure: false,
+            ca_cert: Some(&ca_path),
+            client_cert: Some(&cli_path),
+            client_key: Some(&cli_key_path),
+        },
+    )
+    .unwrap();
+    let info = mtls_client.info().expect("mTLS client must succeed");
+    let (req_bytes, peer_certs) = server.join().unwrap();
+    assert_eq!(info.version, "1.6.0");
+    assert!(!req_bytes.is_empty());
+    let presented = peer_certs.expect("server must receive client certificate for mTLS");
+    assert_eq!(
+        presented.first(),
+        Some(&cli_der),
+        "server must receive the configured --client-cert"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mutation_rejects_mismatched_key_id_missing_issued_kind_and_unexpected_2xx() {
+    use std::io::{Read as _, Write as _};
+
+    fn serve_raw_once(reply: String) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(reply.as_bytes());
+        });
+        format!("http://{address}")
+    }
+
+    // M1: get_key / revoke_key / rotate_key reject mismatched key id.
+    let mismatch_get = r#"{"id":"vk_other","name":"n"}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        mismatch_get.len(),
+        mismatch_get
+    ));
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .get_key("vk_1")
+        .unwrap_err();
+    assert!(err.to_string().contains("different key"), "{err}");
+
+    let mismatch_revoke = r#"{"revoked":"vk_other"}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        mismatch_revoke.len(),
+        mismatch_revoke
+    ));
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .revoke_key("vk_1")
+        .unwrap_err();
+    assert!(err.to_string().contains("mismatched key id"), "{err}");
+
+    let mismatch_rotate = r#"{"id":"vk_other","name":"n","token":"bbk_other_secret"}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        mismatch_rotate.len(),
+        mismatch_rotate
+    ));
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .rotate_key("vk_1")
+        .unwrap_err();
+    assert!(err.to_string().contains("mismatched key id"), "{err}");
+    assert!(
+        err.downcast_ref::<RecoveredMutationError>().is_some(),
+        "mismatched rotation must carry recovery payload for file preservation"
+    );
+
+    // M2: requested issued kind missing despite valid primary token fails partial-success with recovery.
+    let partial_create = r#"{"id":"vk_1","name":"n","token":"bbk_primary","issued":[]}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        partial_create.len(),
+        partial_create
+    ));
+    let req = CreateKeyReq {
+        name: "n",
+        grants: Default::default(),
+        group: None,
+        parent: None,
+        expires_in: None,
+        expires_at: None,
+        labels: Default::default(),
+        issue: vec!["sigv4"],
+    };
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .create_key(&req)
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("sigv4") && msg.contains("already occurred"),
+        "{msg}"
+    );
+    assert!(
+        err.downcast_ref::<RecoveredMutationError>()
+            .is_some_and(|r| r.partial_create),
+        "partial create must preserve minted primary token"
+    );
+
+    // M3: unexpected 202 Accepted on create_key / config_apply is classified as unconfirmed.
+    let accepted_create = r#"{"id":"vk_1","name":"n","token":"bbk_202_token"}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        accepted_create.len(),
+        accepted_create
+    ));
+    let req_no_issue = CreateKeyReq {
+        issue: vec![],
+        ..req
+    };
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .create_key(&req_no_issue)
+        .unwrap_err();
+    assert!(err.to_string().contains("202 Accepted"), "{err}");
+    assert!(
+        err.downcast_ref::<RecoveredMutationError>()
+            .is_some_and(|r| !r.partial_create),
+        "unexpected 202 with credential must carry recovery without marking confirmed"
+    );
+
+    let accepted_apply = r#"{"applied":true,"config_version":7}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        accepted_apply.len(),
+        accepted_apply
+    ));
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .config_apply(br#"{"config":{}}"#.to_vec())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("202 Accepted") && err.to_string().contains("not confirmed"),
+        "{err}"
+    );
 }

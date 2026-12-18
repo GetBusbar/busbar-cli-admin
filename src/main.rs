@@ -764,22 +764,23 @@ fn write_info(info: &InfoView, json: bool, out: &mut dyn Write) -> Result<()> {
     }
     if let Some(generation) = info.config_generation {
         write_terminal_line(out, format_args!("  config gen:       {generation}"))?;
-    } else {
-        write_terminal_line(
-            out,
-            format_args!("  config version:   {}", info.config_version),
-        )?;
-        write_terminal_line(
-            out,
-            format_args!(
-                "  config persist:   {}",
-                if info.config_persistence {
-                    "on (durable)"
-                } else {
-                    "off (mutations locked)"
-                }
-            ),
-        )?;
+    } else if info.config_version.is_some() || info.config_persistence.is_some() {
+        if let Some(version) = info.config_version {
+            write_terminal_line(out, format_args!("  config version:   {version}"))?;
+        }
+        if let Some(persistence) = info.config_persistence {
+            write_terminal_line(
+                out,
+                format_args!(
+                    "  config persist:   {}",
+                    if persistence {
+                        "on (durable)"
+                    } else {
+                        "off (mutations locked)"
+                    }
+                ),
+            )?;
+        }
     }
     if let Some(digest) = &info.config_digest {
         write_terminal_line(out, format_args!("  config digest:    {digest}"))?;
@@ -1052,8 +1053,41 @@ fn cmd_keys_create(
         // Advisory only: an unwritable or stalled stderr must not block the mint.
         let _ = write_stderr_bytes_bounded(Zeroizing::new(warning_buf));
     }
-    let created = c.create_key(&req)?;
     let has_idempotency_key = c.has_idempotency_key();
+    let created = match c.create_key(&req) {
+        Ok(created) => created,
+        Err(err) => {
+            if let Some(rec) = err.downcast_ref::<client::RecoveredMutationError>() {
+                if let client::MutationRecovery::Created(created) = &rec.recovery {
+                    if rec.partial_create {
+                        let saved = save_credential(created, sink.as_mut(), has_idempotency_key)?;
+                        if let Some(out) = summary_out {
+                            out.with_writer(|w| {
+                                write_created(created, json, saved, w)
+                                    .and_then(|()| w.flush().map_err(Into::into))
+                                    .map_err(|e| summary_failure(e, saved, has_idempotency_key))
+                            })?;
+                        }
+                        if let Some(path) = saved {
+                            anyhow::bail!(
+                                "{err}; already-minted primary credential was saved to {}",
+                                path.display()
+                            );
+                        }
+                        anyhow::bail!("{err}; already-minted primary credential was written above");
+                    } else if let Some(s) = sink.as_mut() {
+                        if let Some(recovery_path) = s.write_recovery(created, "unconfirmed")? {
+                            anyhow::bail!(
+                                "{err}; any response material was saved to private recovery file {}",
+                                recovery_path.display()
+                            );
+                        }
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
     let saved = save_credential(&created, sink.as_mut(), has_idempotency_key)?;
     match summary_out {
         None => Ok(()),
@@ -1187,21 +1221,35 @@ impl SinkDirectory {
         }
     }
 
-    fn remove(&self, name: &EntryName) {
+    fn remove_checked(&self, name: &EntryName) -> Result<()> {
         let name = name.as_path();
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd as _;
-            let _ = nix::unistd::unlinkat(
+            match nix::unistd::unlinkat(
                 Some(self.file.as_raw_fd()),
                 name,
                 nix::unistd::UnlinkatFlags::NoRemoveDir,
-            );
+            ) {
+                Ok(()) | Err(nix::errno::Errno::ENOENT) => Ok(()),
+                Err(e) => Err(std::io::Error::from(e))
+                    .with_context(|| format!("removing {}", self.path.join(name).display())),
+            }
         }
         #[cfg(not(unix))]
         {
-            let _ = std::fs::remove_file(self.path.join(name));
+            match std::fs::remove_file(self.path.join(name)) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => {
+                    Err(e).with_context(|| format!("removing {}", self.path.join(name).display()))
+                }
+            }
         }
+    }
+
+    fn remove(&self, name: &EntryName) {
+        let _ = self.remove_checked(name);
     }
 
     fn create(&self, entry: &EntryName) -> Result<(std::fs::File, SinkLock)> {
@@ -1254,6 +1302,16 @@ struct SinkLock {
     directory: SinkDirectory,
     name: Option<EntryName>,
 }
+
+impl SinkLock {
+    fn release(mut self) -> Result<()> {
+        if let Some(name) = self.name.take() {
+            self.directory.remove_checked(&name)?;
+        }
+        Ok(())
+    }
+}
+
 impl Drop for SinkLock {
     fn drop(&mut self) {
         if let Some(name) = &self.name {
@@ -1756,7 +1814,7 @@ impl<'a> SecretSink<'a> {
         if result.is_ok() && self.shares_stderr {
             SECRET_WRITTEN_TO_STDERR.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        match temporary {
+        let final_result = match temporary {
             Some(_) if published => result,
             Some(path) => result.with_context(|| {
                 #[cfg(unix)]
@@ -1817,8 +1875,146 @@ impl<'a> SecretSink<'a> {
                 }
             }),
             None => result,
+        };
+        self.release_lock_with_warning();
+        final_result
+    }
+
+    fn release_lock_with_warning(&mut self) {
+        if let Some(lock) = self._lock.take() {
+            if let Err(err) = lock.release() {
+                if !self.shares_stderr {
+                    let _ = write_stderr_line_bounded(format_args!(
+                        "warning: failed to remove credential lock file for {}: {err} (subsequent operations may be blocked until the lock file is removed)",
+                        self.path.display()
+                    ));
+                }
+            }
         }
     }
+
+    fn read_existing_rotated_metadata(&self) -> Option<(String, Option<u128>)> {
+        let directory = self.directory.as_ref()?;
+        let target = self.target.as_ref()?;
+        let file = {
+            #[cfg(unix)]
+            {
+                use nix::fcntl::{openat, OFlag};
+                use std::os::fd::AsRawFd as _;
+                let fd = openat(
+                    Some(directory.file.as_raw_fd()),
+                    target.as_path(),
+                    OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    nix::sys::stat::Mode::empty(),
+                )
+                .ok()?;
+                let dup = std::fs::OpenOptions::new()
+                    .read(true)
+                    .open("/dev/null")
+                    .ok()?;
+                duplicate_onto(fd, &dup).ok()?;
+                let _ = nix::unistd::close(fd);
+                dup
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .open(directory.path.join(target.as_path()))
+                    .ok()?
+            }
+        };
+        const MAX_EXISTING_BYTES: usize = 1024 * 1024;
+        let mut buf = Zeroizing::new(Vec::new());
+        if std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, MAX_EXISTING_BYTES as u64 + 1),
+            &mut buf,
+        )
+        .is_err()
+            || buf.len() > MAX_EXISTING_BYTES
+        {
+            return None;
+        }
+        #[derive(serde::Deserialize)]
+        struct ExistingRotated {
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
+            rotation: Option<client::KeyRotationView>,
+        }
+        let existing: ExistingRotated = serde_json::from_slice(&buf).ok()?;
+        let id = existing.id?;
+        let generation = existing
+            .rotation
+            .and_then(|rot| parse_decimal_u128(&rot.generation));
+        Some((id, generation))
+    }
+
+    fn write_recovery<T: serde::Serialize>(
+        &mut self,
+        view: &T,
+        tag: &str,
+    ) -> Result<Option<std::path::PathBuf>> {
+        let Some(directory) = self.directory.clone() else {
+            return Ok(None);
+        };
+        if let (Some(staging), Some(dir)) = (self.staging.take(), self.directory.as_ref()) {
+            let _ = dir.remove_checked(&staging);
+        }
+        self.temporary.take();
+        let pid = std::process::id();
+        static NEXT_RECOVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        const RECOVERY_ATTEMPTS: usize = 128;
+        let clean_tag: String = tag
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(32)
+            .collect();
+        for _ in 0..RECOVERY_ATTEMPTS {
+            let serial = NEXT_RECOVERY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let entry_name =
+                EntryName::new(format!(".busbar-recovery-{clean_tag}-{pid}-{serial}"))?;
+            let recovery_path = directory.path.join(entry_name.as_path());
+            match directory.create(&entry_name) {
+                Ok((mut file, mut entry_guard)) => {
+                    entry_guard.name.take();
+                    {
+                        let mut sanitized =
+                            JsonSanitizingWriter::new(ZeroizingBufWriter::new(&mut file));
+                        serde_json::to_writer_pretty(&mut sanitized, view)
+                            .context("writing recovery credential JSON")?;
+                        sanitized
+                            .write_all(b"\n")
+                            .context("writing recovery credential newline")?;
+                        sanitized
+                            .flush()
+                            .context("flushing recovery credential output")?;
+                    }
+                    file.sync_all()
+                        .context("syncing recovery credential output")?;
+                    self.release_lock_with_warning();
+                    return Ok(Some(recovery_path));
+                }
+                Err(e) if secret_entry_exists(&e) => continue,
+                Err(e) => return Err(e).context("preparing recovery credential file"),
+            }
+        }
+        anyhow::bail!("cannot allocate a private recovery credential file")
+    }
+}
+
+fn parse_decimal_u128(raw: &str) -> Option<u128> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u128>().ok()
 }
 
 impl Drop for SecretSink<'_> {
@@ -2031,6 +2227,275 @@ fn write_once_interruptible(
     })
 }
 
+#[cfg(unix)]
+struct InterruptibleWriteRequest {
+    data: Vec<u8>,
+    deadline: std::time::Instant,
+}
+
+#[cfg(unix)]
+struct InterruptibleWriteState {
+    tid: Option<nix::sys::pthread::Pthread>,
+    request: Option<InterruptibleWriteRequest>,
+    result: Option<std::io::Result<usize>>,
+    cancelled: bool,
+    shutdown: bool,
+    exited: bool,
+}
+
+#[cfg(unix)]
+struct InterruptibleWriteShared {
+    mutex: std::sync::Mutex<InterruptibleWriteState>,
+    cvar: std::sync::Condvar,
+}
+
+/// Persistent single-worker thread for bounded blocking writes on descriptors that lack a private
+/// `O_NONBLOCK` handle (e.g. macOS pipes/FIFOs). Reusing one worker across all chunks avoids
+/// spawning thousands of threads during large bounded writes.
+#[cfg(unix)]
+struct InterruptibleWriteWorker {
+    shared: std::sync::Arc<InterruptibleWriteShared>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl InterruptibleWriteWorker {
+    fn new(file: std::fs::File, label: &'static str) -> std::io::Result<Self> {
+        use nix::sys::pthread::pthread_self;
+        use nix::sys::signal::{pthread_sigmask, SigSet, SigmaskHow, Signal};
+        use std::os::fd::AsFd as _;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        install_sigusr2_interrupt_handler()?;
+        let shared = Arc::new(InterruptibleWriteShared {
+            mutex: Mutex::new(InterruptibleWriteState {
+                tid: None,
+                request: None,
+                result: None,
+                cancelled: false,
+                shutdown: false,
+                exited: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("busbar-admin-write".into())
+            .spawn(move || {
+                let mut usr2 = SigSet::empty();
+                usr2.add(Signal::SIGUSR2);
+                let _ = pthread_sigmask(SigmaskHow::SIG_UNBLOCK, Some(&usr2), None);
+                let timeout_err = || {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out writing {label}"),
+                    )
+                };
+                let mut st = worker_shared
+                    .mutex
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.tid = Some(pthread_self());
+                worker_shared.cvar.notify_all();
+                let fd = file.as_fd();
+                loop {
+                    while st.request.is_none() && !st.shutdown {
+                        st = worker_shared
+                            .cvar
+                            .wait(st)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    if st.shutdown {
+                        break;
+                    }
+                    let Some(mut req) = st.request.take() else {
+                        continue;
+                    };
+                    let res = if st.cancelled || std::time::Instant::now() >= req.deadline {
+                        Err(timeout_err())
+                    } else {
+                        drop(st);
+                        let write_res = loop {
+                            {
+                                let guard = worker_shared
+                                    .mutex
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if guard.cancelled || guard.shutdown {
+                                    break Err(timeout_err());
+                                }
+                            }
+                            match nix::unistd::write(fd, &req.data) {
+                                Ok(n) => {
+                                    let guard = worker_shared
+                                        .mutex
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if guard.cancelled || std::time::Instant::now() >= req.deadline
+                                    {
+                                        break Err(timeout_err());
+                                    }
+                                    break Ok(n);
+                                }
+                                Err(nix::errno::Errno::EINTR) => {
+                                    let guard = worker_shared
+                                        .mutex
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if guard.cancelled || std::time::Instant::now() >= req.deadline
+                                    {
+                                        break Err(timeout_err());
+                                    }
+                                }
+                                Err(e) => break Err(std::io::Error::from(e)),
+                            }
+                        };
+                        st = worker_shared
+                            .mutex
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        write_res
+                    };
+                    req.data.zeroize();
+                    st.result = Some(res);
+                    worker_shared.cvar.notify_all();
+                }
+                st.tid = None;
+                st.exited = true;
+                worker_shared.cvar.notify_all();
+            })?;
+        Ok(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    fn write_chunk(
+        &mut self,
+        data: &[u8],
+        deadline: std::time::Instant,
+        label: &'static str,
+    ) -> std::io::Result<usize> {
+        use nix::sys::pthread::pthread_kill;
+        use nix::sys::signal::Signal;
+        let timeout_err = || {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out writing {label}"),
+            )
+        };
+        if std::time::Instant::now() >= deadline {
+            self.shutdown_and_join();
+            return Err(timeout_err());
+        }
+        let mut st = self.shared.mutex.lock().unwrap_or_else(|e| e.into_inner());
+        while st.tid.is_none() && !st.exited {
+            let Some(rem) = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                st.cancelled = true;
+                st.shutdown = true;
+                self.shared.cvar.notify_all();
+                drop(st);
+                self.join_handle();
+                return Err(timeout_err());
+            };
+            let (guard, _) = self
+                .shared
+                .cvar
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        if st.exited {
+            drop(st);
+            self.join_handle();
+            return Err(std::io::Error::other(format!(
+                "{label} writer worker exited unexpectedly"
+            )));
+        }
+        st.cancelled = false;
+        st.result = None;
+        st.request = Some(InterruptibleWriteRequest {
+            data: data.to_vec(),
+            deadline,
+        });
+        self.shared.cvar.notify_all();
+
+        while st.result.is_none() && !st.exited {
+            let Some(remaining) = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                st.cancelled = true;
+                st.shutdown = true;
+                self.shared.cvar.notify_all();
+                while !st.exited {
+                    if let Some(tid) = st.tid {
+                        let _ = pthread_kill(tid, Signal::SIGUSR2);
+                    }
+                    let (guard, _) = self
+                        .shared
+                        .cvar
+                        .wait_timeout(st, std::time::Duration::from_millis(2))
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                }
+                drop(st);
+                self.join_handle();
+                return Err(timeout_err());
+            };
+            let (guard, _) = self
+                .shared
+                .cvar
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        if let Some(res) = st.result.take() {
+            drop(st);
+            if matches!(&res, Err(e) if e.kind() == std::io::ErrorKind::TimedOut) {
+                self.shutdown_and_join();
+            }
+            return res;
+        }
+        drop(st);
+        self.join_handle();
+        Err(std::io::Error::other(format!(
+            "{label} writer worker panicked"
+        )))
+    }
+
+    fn shutdown_and_join(&mut self) {
+        use nix::sys::pthread::pthread_kill;
+        use nix::sys::signal::Signal;
+        {
+            let mut st = self.shared.mutex.lock().unwrap_or_else(|e| e.into_inner());
+            st.cancelled = true;
+            st.shutdown = true;
+            self.shared.cvar.notify_all();
+            if let Some(tid) = st.tid {
+                let _ = pthread_kill(tid, Signal::SIGUSR2);
+            }
+        }
+        self.join_handle();
+    }
+
+    fn join_handle(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for InterruptibleWriteWorker {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
+    }
+}
+
 /// Synchronous `Write` wrapper for non-regular Unix descriptors (pipes, FIFOs, sockets, terminals)
 /// bounded by one cumulative wall-clock deadline.
 ///
@@ -2038,13 +2503,14 @@ fn write_once_interruptible(
 /// parallel processes sharing `stderr` or an inherited pipe never observe unexpected `EAGAIN` or
 /// flag-restoration races. On Linux, reopens an independent private `O_NONBLOCK` handle via
 /// `/proc/self/fd/<fd>` when supported; on macOS (or descriptors that cannot be reopened
-/// independently), issues each write through [`write_once_interruptible`] so a concurrent writer
-/// filling the pipe between `poll(POLLOUT)` and `write(2)` still aborts at the deadline with
-/// `TimedOut` and zero bytes emitted after timeout.
+/// independently), reuses a single interruptible worker thread across all writes so a concurrent
+/// writer filling the pipe between `poll(POLLOUT)` and `write(2)` still aborts at the deadline
+/// with `TimedOut` and zero bytes emitted after timeout.
 #[cfg(unix)]
 struct DeadlineWriter<'a> {
     file: &'a mut std::fs::File,
     private_nonblock: Option<std::fs::File>,
+    worker: Option<InterruptibleWriteWorker>,
     deadline: std::time::Instant,
     label: &'static str,
 }
@@ -2056,6 +2522,7 @@ impl<'a> DeadlineWriter<'a> {
         Self {
             file,
             private_nonblock,
+            worker: None,
             deadline,
             label,
         }
@@ -2125,7 +2592,28 @@ impl Write for DeadlineWriter<'_> {
             let write_result = match self.private_nonblock.as_mut() {
                 Some(nb) => nb.write(&buf[..chunk]),
                 None => {
-                    write_once_interruptible(self.file, &buf[..chunk], self.deadline, self.label)
+                    if self.worker.is_none() {
+                        self.worker = self
+                            .file
+                            .try_clone()
+                            .ok()
+                            .and_then(|f| InterruptibleWriteWorker::new(f, self.label).ok());
+                    }
+                    match self.worker.as_mut() {
+                        Some(worker) => {
+                            let res = worker.write_chunk(&buf[..chunk], self.deadline, self.label);
+                            if matches!(&res, Err(e) if e.kind() == std::io::ErrorKind::TimedOut) {
+                                self.worker = None;
+                            }
+                            res
+                        }
+                        None => write_once_interruptible(
+                            self.file,
+                            &buf[..chunk],
+                            self.deadline,
+                            self.label,
+                        ),
+                    }
                 }
             };
             match write_result {
@@ -2488,6 +2976,64 @@ fn save_credential<'a, T: serde::Serialize>(
     }
 }
 
+/// Save a rotated key to the secret sink, refusing to overwrite a newer rotation generation for
+/// the same key under the exclusive writer lock (H1). Stale replays are preserved in a separate
+/// private recovery file so the current credential is never clobbered.
+fn save_rotated_credential<'a>(
+    rotated: &client::RotatedKeyView,
+    secret_to: Option<&mut SecretSink<'a>>,
+    has_idempotency_key: bool,
+) -> Result<Option<&'a Path>> {
+    let Some(sink) = secret_to else {
+        return Ok(None);
+    };
+    let incoming_gen = rotated
+        .rotation
+        .as_ref()
+        .and_then(|rot| parse_decimal_u128(&rot.generation));
+    if let Some((existing_id, existing_gen_opt)) = sink.read_existing_rotated_metadata() {
+        if existing_id == rotated.id {
+            if let Some(existing_gen) = existing_gen_opt {
+                match incoming_gen {
+                    Some(new_gen) if new_gen < existing_gen => {
+                        let recovery =
+                            sink.write_recovery(rotated, &format!("stale-gen-{new_gen}"))?;
+                        let target_display = sink.path.display();
+                        if let Some(recovery_path) = recovery {
+                            anyhow::bail!(
+                                "refusing to overwrite newer rotation generation {existing_gen} for key {} at {target_display} with older replayed generation {new_gen}; preserved newer credential at {target_display} and wrote stale replay to {}",
+                                rotated.id,
+                                recovery_path.display()
+                            );
+                        }
+                        anyhow::bail!(
+                            "refusing to overwrite newer rotation generation {existing_gen} for key {} at {target_display} with older replayed generation {new_gen}",
+                            rotated.id
+                        );
+                    }
+                    None => {
+                        let recovery = sink.write_recovery(rotated, "stale-unknown-gen")?;
+                        let target_display = sink.path.display();
+                        if let Some(recovery_path) = recovery {
+                            anyhow::bail!(
+                                "refusing to overwrite rotation generation {existing_gen} for key {} at {target_display} with a response missing rotation generation; preserved newer credential at {target_display} and wrote replay to {}",
+                                rotated.id,
+                                recovery_path.display()
+                            );
+                        }
+                        anyhow::bail!(
+                            "refusing to overwrite rotation generation {existing_gen} for key {} at {target_display} with a response missing rotation generation",
+                            rotated.id
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    save_credential(rotated, Some(sink), has_idempotency_key)
+}
+
 /// Context for a failed summary: undelivered unless the credential was already saved.
 fn summary_failure(
     error: anyhow::Error,
@@ -2546,7 +3092,10 @@ fn write_created(
         };
         write_terminal_line(out, format_args!("  group: {g}{note}"))?;
     }
-    writeln!(out, "  expires_at: {} (unix seconds)", created.expires_at)?;
+    match created.expires_at {
+        Some(exp) => writeln!(out, "  expires_at: {exp} (unix seconds)")?,
+        None => writeln!(out, "  expires_at: unavailable (omitted by gateway)")?,
+    }
     writeln!(out)?;
     writeln!(
         out,
@@ -2693,9 +3242,26 @@ fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -
     } else {
         Some(BoundedStdout::prepare(sink.is_none())?)
     };
-    let rotated = c.rotate_key(id)?;
     let has_idempotency_key = c.has_idempotency_key();
-    let saved = save_credential(&rotated, sink.as_mut(), has_idempotency_key)?;
+    let rotated = match c.rotate_key(id) {
+        Ok(rotated) => rotated,
+        Err(err) => {
+            if let Some(rec) = err.downcast_ref::<client::RecoveredMutationError>() {
+                if let client::MutationRecovery::Rotated(rotated) = &rec.recovery {
+                    if let Some(s) = sink.as_mut() {
+                        if let Some(recovery_path) = s.write_recovery(rotated, "unconfirmed")? {
+                            anyhow::bail!(
+                                "{err}; recovered response written to private file {}",
+                                recovery_path.display()
+                            );
+                        }
+                    }
+                }
+            }
+            return Err(err);
+        }
+    };
+    let saved = save_rotated_credential(&rotated, sink.as_mut(), has_idempotency_key)?;
     match summary_out {
         None => Ok(()),
         Some(out) => out.with_writer(|w| {
@@ -2715,7 +3281,7 @@ fn render_rotated(
     out: &mut dyn Write,
 ) -> Result<()> {
     let shared = secret_to.as_ref().is_some_and(|s| s.shares_stdout);
-    let saved = save_credential(rotated, secret_to, false)?;
+    let saved = save_rotated_credential(rotated, secret_to, false)?;
     if shared {
         return Ok(());
     }
@@ -3027,8 +3593,8 @@ fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {
 }
 
 fn write_config_version(info: &InfoView, json: bool, out: &mut dyn Write) -> Result<()> {
-    if json {
-        if let Some(generation) = info.config_generation {
+    if let Some(generation) = info.config_generation {
+        if json {
             return write_json(
                 &serde_json::json!({
                     "config_generation": generation,
@@ -3037,33 +3603,38 @@ fn write_config_version(info: &InfoView, json: bool, out: &mut dyn Write) -> Res
                 out,
             );
         }
-        return write_json(
-            &serde_json::json!({
-                "config_version": info.config_version,
-                "config_persistence": info.config_persistence,
-            }),
-            out,
-        );
-    }
-    if let Some(generation) = info.config_generation {
         write_terminal_line(out, format_args!("config generation: {generation}"))?;
         if let Some(digest) = &info.config_digest {
             write_terminal_line(out, format_args!("config digest:     {digest}"))?;
         }
-    } else {
-        write_terminal_line(out, format_args!("config version: {}", info.config_version))?;
-        write_terminal_line(
-            out,
-            format_args!(
-                "persistence:    {}",
-                if info.config_persistence {
-                    "on (durable across restart)"
-                } else {
-                    "off (mutations locked)"
-                }
-            ),
-        )?;
+        return Ok(());
     }
+    let (Some(version), Some(persistence)) = (info.config_version, info.config_persistence) else {
+        anyhow::bail!(
+            "gateway /info response omitted both modern config_generation and legacy configuration metadata"
+        );
+    };
+    if json {
+        return write_json(
+            &serde_json::json!({
+                "config_version": version,
+                "config_persistence": persistence,
+            }),
+            out,
+        );
+    }
+    write_terminal_line(out, format_args!("config version: {version}"))?;
+    write_terminal_line(
+        out,
+        format_args!(
+            "persistence:    {}",
+            if persistence {
+                "on (durable across restart)"
+            } else {
+                "off (mutations locked)"
+            }
+        ),
+    )?;
     Ok(())
 }
 
@@ -3325,8 +3896,19 @@ fn cmd_config_apply(c: &Client, file: &std::path::Path, json: bool) -> Result<()
     serde_json::from_str::<serde::de::IgnoredAny>(text)
         .with_context(|| format!("parsing {} as JSON", file.display()))?;
     let summary_out = BoundedStdout::prepare(false)?;
-    let resp = c.config_apply(encoded)?;
-    deliver_config_apply(&resp, json, summary_out)
+    let outcome = c.config_apply_outcome(encoded)?;
+    let current_info = if outcome.idempotent_replayed.is_some() && outcome.view.applied {
+        c.info().ok()
+    } else {
+        None
+    };
+    deliver_config_apply_with_replay(
+        &outcome.view,
+        json,
+        outcome.idempotent_replayed.as_deref(),
+        current_info.as_ref(),
+        summary_out,
+    )
 }
 
 fn format_config_not_applied(resp: &client::ConfigApplyView) -> String {
@@ -3340,15 +3922,57 @@ fn format_config_not_applied(resp: &client::ConfigApplyView) -> String {
     }
 }
 
+#[cfg(test)]
 fn deliver_config_apply(
     resp: &client::ConfigApplyView,
     json: bool,
     summary_out: BoundedStdout,
 ) -> Result<()> {
+    deliver_config_apply_with_replay(resp, json, None, None, summary_out)
+}
+
+fn deliver_config_apply_with_replay(
+    resp: &client::ConfigApplyView,
+    json: bool,
+    replayed_header: Option<&str>,
+    current_info: Option<&client::InfoView>,
+    summary_out: BoundedStdout,
+) -> Result<()> {
     let not_applied = (!resp.applied).then(|| format_config_not_applied(resp));
+    let is_replayed = replayed_header.is_some();
     if json {
         summary_out
-            .with_writer(|out| write_json(resp, out))
+            .with_writer(|out| {
+                if !is_replayed {
+                    return write_json(resp, out);
+                }
+                let mut value = serde_json::to_value(resp)?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("idempotent_replayed".into(), serde_json::json!(true));
+                    if let Some(hdr) = replayed_header {
+                        obj.insert("idempotent_replayed_header".into(), serde_json::json!(hdr));
+                    }
+                    obj.insert(
+                        "historical_config_version".into(),
+                        serde_json::json!(resp.config_version),
+                    );
+                    if let Some(info) = current_info {
+                        if let Some(generation) = info.config_generation {
+                            obj.insert(
+                                "current_config_generation".into(),
+                                serde_json::json!(generation),
+                            );
+                        }
+                        if let Some(digest) = &info.config_digest {
+                            obj.insert("current_config_digest".into(), serde_json::json!(digest));
+                        }
+                        if let Some(ver) = info.config_version {
+                            obj.insert("current_config_version".into(), serde_json::json!(ver));
+                        }
+                    }
+                }
+                write_json(&value, out)
+            })
             .with_context(|| match &not_applied {
                 None => "the gateway applied the config, but its response could not be written; \
                          inspect gateway state before re-applying"
@@ -3367,10 +3991,46 @@ fn deliver_config_apply(
         }
         summary_out
             .with_writer(|out| {
-                write_terminal_line(
-                    out,
-                    format_args!("config applied — now at version {}", resp.config_version),
-                )?;
+                if is_replayed {
+                    write_terminal_line(
+                        out,
+                        format_args!(
+                            "config apply replayed (idempotent-replayed; no change applied by this retry) — original request recorded historical version {}",
+                            resp.config_version
+                        ),
+                    )?;
+                    if let Some(info) = current_info {
+                        if let Some(generation) = info.config_generation {
+                            write_terminal_line(
+                                out,
+                                format_args!("current config generation: {generation}"),
+                            )?;
+                            if let Some(digest) = &info.config_digest {
+                                write_terminal_line(
+                                    out,
+                                    format_args!("current config digest:     {digest}"),
+                                )?;
+                            }
+                        } else if let Some(ver) = info.config_version {
+                            write_terminal_line(
+                                out,
+                                format_args!("current config version:    {ver}"),
+                            )?;
+                        }
+                    } else {
+                        write_terminal_line(
+                            out,
+                            format_args!(
+                                "current config generation: unavailable (could not read GET /info)"
+                            ),
+                        )?;
+                    }
+                } else {
+                    write_terminal_line(
+                        out,
+                        format_args!("config applied — now at version {}", resp.config_version),
+                    )?;
+                }
                 if !resp.reload_to_apply.is_empty() {
                     write_terminal_line(
                         out,

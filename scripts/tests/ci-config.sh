@@ -31,7 +31,7 @@ ruby -rpsych -e '
     rules = Array(doc.dig("workflow", "rules"))
     tag_never_idx = rules.index do |r|
       r.is_a?(Hash) &&
-        r["if"] == "$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v[0-9]/" &&
+        r["if"] == "$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$/" &&
         r["when"] == "never"
     end
     branch_never_idx = rules.index do |r|

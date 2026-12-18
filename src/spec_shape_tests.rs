@@ -57,7 +57,7 @@ fn created_key_view_carries_signed_token_not_secret() {
     )
     .expect("token-shaped CreatedKeyView must decode");
     assert_eq!(c.token.expose(), "bbk_abc");
-    assert_eq!(c.expires_at, 1785772871_u64);
+    assert_eq!(c.expires_at, Some(1785772871_u64));
 }
 
 #[test]

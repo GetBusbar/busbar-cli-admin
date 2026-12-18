@@ -581,9 +581,7 @@ impl Client {
         Ok((resp, method, deadline))
     }
 
-    /// Execute a prepared request under a true end-to-end deadline, mapping transport + HTTP errors
-    /// onto helpful messages.
-    fn execute(
+    fn execute_allowing_unexpected_status(
         &self,
         req: RequestBuilder,
         mutation: bool,
@@ -603,6 +601,17 @@ impl Client {
                 }
             })?;
         Ok((resp, deadline))
+    }
+
+    /// Execute a prepared request under a true end-to-end deadline, mapping transport + HTTP errors
+    /// onto helpful messages.
+    fn execute(
+        &self,
+        req: RequestBuilder,
+        mutation: bool,
+        rel: &str,
+    ) -> Result<(Response, std::time::Instant)> {
+        self.execute_allowing_unexpected_status(req, mutation, rel)
     }
 
     /// Turn a reqwest transport error into an actionable message (connection refused, DNS, TLS…).
@@ -830,25 +839,85 @@ impl Client {
         }
     }
 
-    /// Classify a well-formed Busbar `Error` 409 (catalog `code` `BUSBAR-NNNN`, `error.code` and
-    /// `error.reason` other than `mutation_applied`) on `DELETE /keys/{id}` or
-    /// `POST /keys/{id}/rotate` as a definite no-effect refusal (e.g. `conflict`: governance is not
-    /// enabled). The contract's 409 there is `anyOf [Error, MutationAppliedError]`; only the latter
-    /// (or an `Error` with reason `mutation_applied`, or an unrecognizable body) can follow a
-    /// committed mutation. All text rendered to the operator is fixed, never server-supplied.
+    /// Classify a well-formed Busbar `Error` 409 (catalog `code` `BUSBAR-NNNN`, complete `error`
+    /// object, and a recognized no-effect reason) on `DELETE /keys/{id}` or
+    /// `POST /keys/{id}/rotate` as a definite no-effect refusal (e.g. `governance_off` /
+    /// `governance_disabled`). Incomplete error envelopes or unrecognized reasons fall through to
+    /// uncertain-mutation handling. All text rendered to the operator is fixed, never server-supplied.
     fn definite_conflict_refusal(body: &[u8]) -> Option<&'static str> {
+        struct JsonObjectOnly;
+        impl<'de> serde::Deserialize<'de> for JsonObjectOnly {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                struct Visitor;
+                impl<'de> serde::de::Visitor<'de> for Visitor {
+                    type Value = JsonObjectOnly;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a JSON object")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> std::result::Result<Self::Value, A::Error> {
+                        while map.next_entry::<Secret, serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(JsonObjectOnly)
+                    }
+                }
+                deserializer.deserialize_map(Visitor)
+            }
+        }
+        #[derive(Deserialize)]
+        struct CompleteErrorBody {
+            code: Secret,
+            reason: Secret,
+            #[serde(rename = "message")]
+            _message: Secret,
+            #[serde(rename = "request_id")]
+            _request_id: Secret,
+            #[serde(rename = "retryable")]
+            _retryable: bool,
+            #[serde(rename = "details")]
+            _details: JsonObjectOnly,
+        }
         #[derive(Deserialize)]
         struct Refusal {
             code: Secret,
-            error: ConflictErrorBody,
+            error: CompleteErrorBody,
         }
         let value: Refusal = serde_json::from_slice(body).ok()?;
         let catalog = value.code.expose().strip_prefix("BUSBAR-")?;
+        let error_code = value.error.code.expose();
+        let reason = value.error.reason.expose();
         if catalog.len() != 4
             || !catalog.bytes().all(|b| b.is_ascii_digit())
-            || value.error.code.expose() == "mutation_applied"
-            || value.error.reason.as_ref().map(Secret::expose) == Some("mutation_applied")
+            || error_code.trim().is_empty()
+            || error_code == "mutation_applied"
+            || error_code == "internal"
+            || error_code == "unavailable"
         {
+            return None;
+        }
+        if !matches!(
+            reason,
+            "governance_off"
+                | "governance_disabled"
+                | "state_conflict"
+                | "stale_if_match"
+                | "idempotency_mismatch"
+                | "idempotency_in_flight"
+                | "action_in_flight"
+                | "bound_keys"
+                | "still_parent"
+                | "still_referenced"
+                | "config_locked"
+                | "at_key_cap"
+                | "name_collision"
+                | "outcome_not_applied"
+                | "lockout_self"
+                | "key_revoked"
+                | "conflict"
+        ) {
             return None;
         }
         Some("gateway refused the request (409 Conflict, for example because governance is not enabled on this server); nothing changed — response body withheld because it may contain credentials")
@@ -895,13 +964,30 @@ impl Client {
         Self::decode(resp, deadline)
     }
 
-    /// Send a request with a JSON body (or none) and decode into `T`.
-    fn send<B: Serialize, T: DeserializeOwned>(
+    /// Send a mutation request expecting `expected_status`, returning the raw response status,
+    /// decoded value (or `None` when unexpected status had a non-matching body), and headers.
+    fn send_expected<B: Serialize, T: DeserializeOwned>(
         &self,
         method: Method,
         rel: &str,
         body: Option<&B>,
+        expected_status: StatusCode,
     ) -> Result<T> {
+        match self.send_expected_raw::<B, T>(method, rel, body, expected_status)? {
+            ExpectedOutcome::Confirmed(value) => Ok(value),
+            ExpectedOutcome::UnexpectedStatus { status, .. } => Err(anyhow!(
+                "gateway returned {status}; mutation not confirmed (expected {expected_status}); inspect gateway state before retrying; do not retry blindly"
+            )),
+        }
+    }
+
+    fn send_expected_raw<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        rel: &str,
+        body: Option<&B>,
+        expected_status: StatusCode,
+    ) -> Result<ExpectedOutcome<T>> {
         let is_post = method == Method::POST;
         let mut req = self.http.request(method, self.url(rel));
         if let Some(b) = body {
@@ -909,19 +995,27 @@ impl Client {
         } else if is_post {
             req = req.header(CONTENT_LENGTH, HeaderValue::from_static("0"));
         }
-        let (resp, deadline) = self.execute(req, true, rel)?;
-        Self::decode(resp, deadline).context(self.undecodable_mutation_context())
+        let (resp, deadline) = self.execute_allowing_unexpected_status(req, true, rel)?;
+        let status = resp.status();
+        if status == expected_status {
+            let value =
+                Self::decode(resp, deadline).context(self.undecodable_mutation_context())?;
+            Ok(ExpectedOutcome::Confirmed(value))
+        } else {
+            let decoded = Self::decode(resp, deadline).ok();
+            Ok(ExpectedOutcome::UnexpectedStatus { status, decoded })
+        }
     }
 
-    /// Send an already-encoded JSON body and decode into `T`. The request is the one
-    /// `RequestBuilder::json` would build (same `Content-Type`, same bytes) minus its re-encode.
-    fn send_json_body<T: DeserializeOwned>(
+    /// Send an already-encoded JSON body expecting `expected_status` and decode into `T`.
+    fn send_json_body_expected<T: DeserializeOwned>(
         &self,
         method: Method,
         rel: &str,
         body: Zeroizing<Vec<u8>>,
         mutation: bool,
-    ) -> Result<T> {
+        expected_status: StatusCode,
+    ) -> Result<(T, HeaderMap)> {
         let req = self
             .http
             .request(method, self.url(rel))
@@ -930,13 +1024,21 @@ impl Client {
             .body(reqwest::blocking::Body::from(bytes::Bytes::from_owner(
                 body,
             )));
-        let (resp, deadline) = self.execute(req, mutation, rel)?;
-        let decoded = Self::decode(resp, deadline);
-        if !mutation {
-            decoded
-        } else {
-            decoded.context(self.undecodable_mutation_context())
+        let (resp, deadline) = self.execute_allowing_unexpected_status(req, mutation, rel)?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if status != expected_status {
+            anyhow::bail!(
+                "gateway returned {status}; mutation not confirmed (expected {expected_status}); inspect gateway state before retrying; do not retry blindly"
+            );
         }
+        let decoded = Self::decode(resp, deadline);
+        let value = if !mutation {
+            decoded?
+        } else {
+            decoded.context(self.undecodable_mutation_context())?
+        };
+        Ok((value, headers))
     }
 
     /// Send a request expecting NO body back (204). Returns Ok(()) on success.
@@ -1003,24 +1105,91 @@ impl Client {
 
     /// `POST /api/v1/admin/keys` — mint a key. Returns the once-shown secret.
     pub fn create_key(&self, req: &CreateKeyReq<'_>) -> Result<CreatedKeyView> {
-        let view: CreatedKeyView = self.send(Method::POST, "/keys", Some(req))?;
-        // Keep a usable secondary credential recoverable even if the primary token is absent.
-        let usable_aws = view
-            .aws_access_key_id
+        let view = match self.send_expected_raw::<_, CreatedKeyView>(
+            Method::POST,
+            "/keys",
+            Some(req),
+            StatusCode::CREATED,
+        )? {
+            ExpectedOutcome::Confirmed(view) => view,
+            ExpectedOutcome::UnexpectedStatus { status, decoded } => {
+                let message = format!(
+                    "gateway returned {status}; key creation not confirmed (expected 201 Created); inspect gateway state before retrying; do not retry blindly"
+                );
+                if let Some(view) = decoded.filter(Self::created_view_has_usable_credential) {
+                    return Err(anyhow::Error::new(RecoveredMutationError::unconfirmed(
+                        message,
+                        MutationRecovery::Created(view),
+                    )));
+                }
+                anyhow::bail!("{message}");
+            }
+        };
+        let usable_aws = Self::created_view_has_usable_aws(&view);
+        let has_any_usable = Self::created_view_has_usable_credential(&view);
+        let missing_issued: Vec<&str> = req
+            .issue
+            .iter()
+            .copied()
+            .filter(|&kind| {
+                let in_issued = view.issued.iter().any(|cred| {
+                    cred.kind == kind
+                        && !cred.public_id.trim().is_empty()
+                        && !cred.secret.expose().trim().is_empty()
+                });
+                let in_legacy_aws = kind == "sigv4" && usable_aws;
+                !in_issued && !in_legacy_aws
+            })
+            .collect();
+        if !missing_issued.is_empty() {
+            if has_any_usable {
+                let message = format!(
+                    "gateway created the key, but requested issued credential(s) ({}) were missing or unusable; key creation already occurred — inspect or delete the created key before retrying; do not retry blindly",
+                    missing_issued.join(", ")
+                );
+                return Err(anyhow::Error::new(RecoveredMutationError::partial_create(
+                    message, view,
+                )));
+            }
+            anyhow::bail!(
+                "gateway acknowledged key creation without returning requested issued credential(s) ({}) or any usable credential; inspect gateway state before retrying; do not retry blindly",
+                missing_issued.join(", ")
+            );
+        }
+        anyhow::ensure!(
+            has_any_usable,
+            "gateway acknowledged key creation but returned no usable credential; inspect gateway state before retrying; do not retry blindly"
+        );
+        Ok(view)
+    }
+
+    fn created_view_has_usable_aws(view: &CreatedKeyView) -> bool {
+        view.aws_access_key_id
             .as_ref()
             .is_some_and(|id| !id.trim().is_empty())
             && view
                 .aws_secret_access_key
                 .as_ref()
-                .is_some_and(|secret| !secret.expose().trim().is_empty());
+                .is_some_and(|secret| !secret.expose().trim().is_empty())
+    }
+
+    fn created_view_has_usable_credential(view: &CreatedKeyView) -> bool {
         let usable_issued = view.issued.iter().any(|cred| {
             !cred.public_id.trim().is_empty() && !cred.secret.expose().trim().is_empty()
         });
-        anyhow::ensure!(
-            !view.token.expose().trim().is_empty() || usable_aws || usable_issued,
-            "gateway acknowledged key creation but returned no usable credential; inspect gateway state before retrying; do not retry blindly"
-        );
-        Ok(view)
+        !view.token.expose().trim().is_empty()
+            || Self::created_view_has_usable_aws(view)
+            || usable_issued
+    }
+
+    fn rotated_view_has_usable_credential(view: &RotatedKeyView) -> bool {
+        view.token
+            .as_ref()
+            .is_some_and(|token| !token.expose().trim().is_empty())
+            || view
+                .secret
+                .as_ref()
+                .is_some_and(|secret| !secret.expose().trim().is_empty())
     }
 
     fn key_path(id: &str, suffix: &str) -> Result<String> {
@@ -1038,28 +1207,67 @@ impl Client {
 
     /// `GET /api/v1/admin/keys/{id}` — one key's metadata (never the secret).
     pub fn get_key(&self, id: &str) -> Result<KeyView> {
-        self.get(&Self::key_path(id, "")?)
+        let view: KeyView = self.get(&Self::key_path(id, "")?)?;
+        anyhow::ensure!(
+            view.id == id,
+            "gateway returned metadata for a different key than requested on GET /keys/{id}; inspect gateway state"
+        );
+        Ok(view)
     }
 
     /// `POST /api/v1/admin/keys/{id}/revoke` — durably denylist a key WITHOUT deleting the
     /// binding (the record stays visible for audit/usage attribution). Idempotent.
     pub fn revoke_key(&self, id: &str) -> Result<RevokeView> {
-        self.send(Method::POST, &Self::key_path(id, "/revoke")?, None::<&()>)
+        let view: RevokeView = self.send_expected(
+            Method::POST,
+            &Self::key_path(id, "/revoke")?,
+            None::<&()>,
+            StatusCode::OK,
+        )?;
+        anyhow::ensure!(
+            view.revoked == id,
+            "gateway returned a mismatched key id on key revocation; revocation is unconfirmed; inspect gateway state before retrying; do not retry blindly"
+        );
+        Ok(view)
     }
 
     /// `POST /api/v1/admin/keys/{id}/rotate` — mint a fresh credential in place (same id,
     /// budgets, usage). The new token/secret is shown once.
     pub fn rotate_key(&self, id: &str) -> Result<RotatedKeyView> {
-        let view: RotatedKeyView =
-            self.send(Method::POST, &Self::key_path(id, "/rotate")?, None::<&()>)?;
+        let view = match self.send_expected_raw::<_, RotatedKeyView>(
+            Method::POST,
+            &Self::key_path(id, "/rotate")?,
+            None::<&()>,
+            StatusCode::OK,
+        )? {
+            ExpectedOutcome::Confirmed(view) => view,
+            ExpectedOutcome::UnexpectedStatus { status, decoded } => {
+                let message = format!(
+                    "gateway returned {status}; key rotation not confirmed (expected 200 OK); inspect gateway state before retrying; do not retry blindly"
+                );
+                if let Some(view) = decoded.filter(Self::rotated_view_has_usable_credential) {
+                    return Err(anyhow::Error::new(RecoveredMutationError::unconfirmed(
+                        message,
+                        MutationRecovery::Rotated(view),
+                    )));
+                }
+                anyhow::bail!("{message}");
+            }
+        };
+        if view.id != id {
+            let message = format!(
+                "gateway returned a mismatched key id when rotating key {id}; rotation is unconfirmed and destination credentials were not overwritten; inspect gateway state before retrying; do not retry blindly"
+            );
+            if Self::rotated_view_has_usable_credential(&view) {
+                return Err(anyhow::Error::new(RecoveredMutationError::unconfirmed(
+                    message,
+                    MutationRecovery::Rotated(view),
+                )));
+            }
+            anyhow::bail!("{message}");
+        }
         anyhow::ensure!(
-            view.token
-                .as_ref()
-                .is_some_and(|token| !token.expose().trim().is_empty())
-                || view
-                    .secret
-                    .as_ref()
-                    .is_some_and(|secret| !secret.expose().trim().is_empty()),
+            Self::rotated_view_has_usable_credential(&view),
             "gateway acknowledged key rotation but returned no usable credential; the previous credential may already be invalid; inspect gateway state before retrying; do not retry blindly"
         );
         Ok(view)
@@ -1086,7 +1294,14 @@ impl Client {
     /// `POST /api/v1/admin/plugins` — install a signed plugin tarball (bytes ride as base64;
     /// the engine re-verifies the signed manifest server-side).
     pub fn install_plugin(&self, body: Vec<u8>) -> Result<PluginInstallView> {
-        self.send_json_body(Method::POST, "/plugins", Zeroizing::new(body), true)
+        let (view, _) = self.send_json_body_expected(
+            Method::POST,
+            "/plugins",
+            Zeroizing::new(body),
+            true,
+            StatusCode::CREATED,
+        )?;
+        Ok(view)
     }
 
     /// `POST /api/v1/admin/plugins/inspect` — STATELESS preview of a candidate plugin tarball
@@ -1111,7 +1326,7 @@ impl Client {
     /// `POST /api/v1/admin/plugins/reload` — re-scan the plugins directory and return the
     /// reconciled dynamic-library inventory.
     pub fn reload_plugins(&self) -> Result<PluginReloadView> {
-        self.send(Method::POST, "/plugins/reload", None::<&()>)
+        self.send_expected(Method::POST, "/plugins/reload", None::<&()>, StatusCode::OK)
     }
 
     /// `GET /api/v1/admin/hooks` — the hook registry (a `{items, next_cursor}` page).
@@ -1243,9 +1458,92 @@ impl Client {
     }
 
     /// `POST /api/v1/admin/config/apply` — apply a full config carried in the body.
+    #[cfg(test)]
     pub fn config_apply(&self, body: impl Into<Zeroizing<Vec<u8>>>) -> Result<ConfigApplyView> {
-        self.send_json_body(Method::POST, "/config/apply", body.into(), true)
+        Ok(self.config_apply_outcome(body)?.view)
     }
+
+    pub(crate) fn config_apply_outcome(
+        &self,
+        body: impl Into<Zeroizing<Vec<u8>>>,
+    ) -> Result<ConfigApplyOutcome> {
+        let (view, headers) = self.send_json_body_expected(
+            Method::POST,
+            "/config/apply",
+            body.into(),
+            true,
+            StatusCode::OK,
+        )?;
+        let idempotent_replayed = headers
+            .get("idempotent-replayed")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("false") && *v != "0")
+            .map(str::to_owned);
+        Ok(ConfigApplyOutcome {
+            view,
+            idempotent_replayed,
+        })
+    }
+}
+
+enum ExpectedOutcome<T> {
+    Confirmed(T),
+    UnexpectedStatus {
+        status: StatusCode,
+        decoded: Option<T>,
+    },
+}
+
+pub(crate) enum MutationRecovery {
+    Created(CreatedKeyView),
+    Rotated(RotatedKeyView),
+}
+
+pub(crate) struct RecoveredMutationError {
+    pub(crate) message: String,
+    pub(crate) partial_create: bool,
+    pub(crate) recovery: MutationRecovery,
+}
+
+impl RecoveredMutationError {
+    fn unconfirmed(message: String, recovery: MutationRecovery) -> Self {
+        Self {
+            message,
+            partial_create: false,
+            recovery,
+        }
+    }
+
+    fn partial_create(message: String, created: CreatedKeyView) -> Self {
+        Self {
+            message,
+            partial_create: true,
+            recovery: MutationRecovery::Created(created),
+        }
+    }
+}
+
+impl std::fmt::Debug for RecoveredMutationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveredMutationError")
+            .field("message", &self.message)
+            .field("partial_create", &self.partial_create)
+            .finish()
+    }
+}
+
+impl std::fmt::Display for RecoveredMutationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RecoveredMutationError {}
+
+pub(crate) struct ConfigApplyOutcome {
+    pub(crate) view: ConfigApplyView,
+    pub(crate) idempotent_replayed: Option<String>,
 }
 
 enum ConflictBody {
@@ -1315,10 +1613,6 @@ impl From<&str> for Secret {
     }
 }
 
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
 /// `GET /info` — mirrors `contract::InfoView` (supports both Busbar 1.6.0 and 1.5.x shapes).
 #[derive(Debug, Deserialize, Serialize)]
 pub struct InfoView {
@@ -1349,10 +1643,10 @@ pub struct InfoView {
     /// 1.5.x topology counts; removed in Busbar 1.6.0 (`GET /kinds` reports counts instead).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<TopologyInfo>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub config_persistence: bool,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub config_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_persistence: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<u64>,
     /// Store-backed durable config generation (Busbar 1.6.0; monotonic across restarts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_generation: Option<u64>,
@@ -1628,8 +1922,8 @@ pub struct CreatedKeyView {
     #[serde(default)]
     pub token: Secret,
     /// Unix-seconds expiry of the signed token.
-    #[serde(default)]
-    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     /// Optional protected-resource audience bound to every token of this key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aud: Option<String>,
@@ -1651,6 +1945,16 @@ pub struct CreatedKeyView {
     pub allow_caller_credential: Option<Vec<String>>,
     #[serde(flatten)]
     pub grants: PlaneGrants,
+}
+
+/// `RotatedKeyView.rotation` (`KeyRotationView` in OpenAPI): monotonic generation & count as
+/// decimal strings plus optional timestamp.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct KeyRotationView {
+    pub generation: String,
+    #[serde(default)]
+    pub rotated_at: Option<u64>,
+    pub count: String,
 }
 
 /// `POST /keys/{id}/rotate` response: metadata + the once-shown fresh credential — exactly one
@@ -1684,6 +1988,9 @@ pub struct RotatedKeyView {
     /// Passthrough caller-credential grants (`["*"]` = all, `[]`/absent = none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_caller_credential: Option<Vec<String>>,
+    /// Gateway-reported rotation generation (`KeyRotationView`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<KeyRotationView>,
     #[serde(flatten)]
     pub grants: PlaneGrants,
 }

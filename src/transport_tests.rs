@@ -2807,3 +2807,133 @@ z6+/8SyBS3Tb/50rVAW4LrgUAuozSkl6i+r2EgxQVa8VrQWFWkwFijNA\n\
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn mutation_rejects_mismatched_key_id_missing_issued_kind_and_unexpected_2xx() {
+    use std::io::{Read as _, Write as _};
+
+    fn serve_raw_once(reply: String) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(reply.as_bytes());
+        });
+        format!("http://{address}")
+    }
+
+    // M1: get_key / revoke_key / rotate_key reject mismatched key id.
+    let mismatch_get = r#"{"id":"vk_other","name":"n"}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        mismatch_get.len(),
+        mismatch_get
+    ));
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .get_key("vk_1")
+        .unwrap_err();
+    assert!(err.to_string().contains("different key"), "{err}");
+
+    let mismatch_revoke = r#"{"revoked":"vk_other"}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        mismatch_revoke.len(),
+        mismatch_revoke
+    ));
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .revoke_key("vk_1")
+        .unwrap_err();
+    assert!(err.to_string().contains("mismatched key id"), "{err}");
+
+    let mismatch_rotate = r#"{"id":"vk_other","name":"n","token":"bbk_other_secret"}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        mismatch_rotate.len(),
+        mismatch_rotate
+    ));
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .rotate_key("vk_1")
+        .unwrap_err();
+    assert!(err.to_string().contains("mismatched key id"), "{err}");
+    assert!(
+        err.downcast_ref::<RecoveredMutationError>().is_some(),
+        "mismatched rotation must carry recovery payload for file preservation"
+    );
+
+    // M2: requested issued kind missing despite valid primary token fails partial-success with recovery.
+    let partial_create = r#"{"id":"vk_1","name":"n","token":"bbk_primary","issued":[]}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        partial_create.len(),
+        partial_create
+    ));
+    let req = CreateKeyReq {
+        name: "n",
+        grants: Default::default(),
+        group: None,
+        parent: None,
+        expires_in: None,
+        expires_at: None,
+        labels: Default::default(),
+        issue: vec!["sigv4"],
+    };
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .create_key(&req)
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("sigv4") && msg.contains("already occurred"),
+        "{msg}"
+    );
+    assert!(
+        err.downcast_ref::<RecoveredMutationError>()
+            .is_some_and(|r| r.partial_create),
+        "partial create must preserve minted primary token"
+    );
+
+    // M3: unexpected 202 Accepted on create_key / config_apply is classified as unconfirmed.
+    let accepted_create = r#"{"id":"vk_1","name":"n","token":"bbk_202_token"}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        accepted_create.len(),
+        accepted_create
+    ));
+    let req_no_issue = CreateKeyReq {
+        issue: vec![],
+        ..req
+    };
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .create_key(&req_no_issue)
+        .unwrap_err();
+    assert!(err.to_string().contains("202 Accepted"), "{err}");
+    assert!(
+        err.downcast_ref::<RecoveredMutationError>()
+            .is_some_and(|r| !r.partial_create),
+        "unexpected 202 with credential must carry recovery without marking confirmed"
+    );
+
+    let accepted_apply = r#"{"applied":true,"config_version":7}"#;
+    let ep = serve_raw_once(format!(
+        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        accepted_apply.len(),
+        accepted_apply
+    ));
+    let err = Client::new(&ep, "token", Tls::default())
+        .unwrap()
+        .config_apply(br#"{"config":{}}"#.to_vec())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("202 Accepted") && err.to_string().contains("not confirmed"),
+        "{err}"
+    );
+}

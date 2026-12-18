@@ -3,11 +3,13 @@ use std::net::TcpListener;
 use std::process::Command;
 use std::time::Duration;
 
-fn spawn_http_sequence(replies: Vec<&'static str>) -> (String, std::thread::JoinHandle<()>) {
+fn spawn_http_sequence_status(
+    replies: Vec<(&'static str, &'static str)>,
+) -> (String, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
-        for body in replies {
+        for (status, body) in replies {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -44,7 +46,7 @@ fn spawn_http_sequence(replies: Vec<&'static str>) -> (String, std::thread::Join
                 }
             }
             let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -54,15 +56,28 @@ fn spawn_http_sequence(replies: Vec<&'static str>) -> (String, std::thread::Join
     (format!("http://{addr}"), handle)
 }
 
+fn spawn_http_sequence(replies: Vec<&'static str>) -> (String, std::thread::JoinHandle<()>) {
+    spawn_http_sequence_status(replies.into_iter().map(|body| ("200 OK", body)).collect())
+}
+
 #[cfg(unix)]
 #[test]
 fn shared_fd1_and_fd2_secret_sinks_behave_as_documented() {
     use std::process::Stdio;
 
-    let (endpoint, server) = spawn_http_sequence(vec![
-        r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_shared_1","expires_at":7}"#,
-        r#"{"id":"vk_2","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_shared_2","expires_at":7}"#,
-        r#"{"id":"vk_3","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_shared_3","expires_at":7}"#,
+    let (endpoint, server) = spawn_http_sequence_status(vec![
+        (
+            "201 Created",
+            r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_shared_1","expires_at":7}"#,
+        ),
+        (
+            "201 Created",
+            r#"{"id":"vk_2","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_shared_2","expires_at":7}"#,
+        ),
+        (
+            "201 Created",
+            r#"{"id":"vk_3","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_shared_3","expires_at":7}"#,
+        ),
     ]);
 
     // 1. --json --output-secret-to /dev/fd/1: exactly one JSON document on stdout, empty stderr.

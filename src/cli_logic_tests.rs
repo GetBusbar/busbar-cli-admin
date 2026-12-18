@@ -2708,3 +2708,192 @@ fn config_apply_json_stdout_failure_preserves_applied_false_and_note() {
         "{rendered}"
     );
 }
+
+#[test]
+fn stale_rotation_replay_never_overwrites_newer_generation_and_saves_recovery_h1() {
+    let path = tmp("rotate-generation-guard.json");
+    let _ = std::fs::remove_file(&path);
+    let gen2: RotatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_gen_2_current","expires_at":200,"rotation":{"generation":"2","rotated_at":200,"count":"2"}}"#,
+    )
+    .unwrap();
+    let gen1: RotatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_gen_1_stale","expires_at":100,"rotation":{"generation":"1","rotated_at":100,"count":"1"}}"#,
+    )
+    .unwrap();
+
+    let mut sink2 = SecretSink::open(&path).unwrap();
+    save_rotated_credential(&gen2, Some(&mut sink2), false).unwrap();
+
+    let mut sink1 = SecretSink::open(&path).unwrap();
+    let err = save_rotated_credential(&gen1, Some(&mut sink1), true)
+        .expect_err("older replayed rotation generation must not overwrite newer credential");
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains("refusing to overwrite newer rotation generation 2"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(".busbar-recovery-stale-gen-1-"),
+        "{rendered}"
+    );
+
+    let retained: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(retained["token"], "bbk_gen_2_current");
+    assert_eq!(retained["rotation"]["generation"], "2");
+
+    // Verify stale replay was preserved in the recovery file.
+    let recovery_dir = path.parent().unwrap();
+    let recovery_entry = std::fs::read_dir(recovery_dir)
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".busbar-recovery-stale-gen-1-")
+        })
+        .expect("stale replay recovery file must exist");
+    let recovered: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(recovery_entry.path()).unwrap()).unwrap();
+    assert_eq!(recovered["token"], "bbk_gen_1_stale");
+    assert_eq!(recovered["rotation"]["generation"], "1");
+}
+
+#[test]
+fn missing_config_metadata_fails_instead_of_fabricating_zero_m6() {
+    let minimal: InfoView = serde_json::from_str(r#"{"version":"1.6.0","build":{}}"#).unwrap();
+    assert_eq!(minimal.config_generation, None);
+    assert_eq!(minimal.config_version, None);
+    assert_eq!(minimal.config_persistence, None);
+
+    let mut out = Vec::new();
+    let err = write_config_version(&minimal, true, &mut out)
+        .expect_err("omitted generation and legacy metadata must fail");
+    assert!(err.to_string().contains("omitted"), "{err}");
+
+    let mut info_out = Vec::new();
+    write_info(&minimal, false, &mut info_out).unwrap();
+    let info_text = String::from_utf8(info_out).unwrap();
+    assert!(
+        !info_text.contains("config version:   0"),
+        "info must not fabricate version 0: {info_text}"
+    );
+    assert!(
+        !info_text.contains("off (mutations locked)"),
+        "info must not fabricate disabled persistence: {info_text}"
+    );
+}
+
+#[test]
+fn created_key_absent_expires_at_does_not_fabricate_zero_l3() {
+    let view: CreatedKeyView =
+        serde_json::from_str(r#"{"id":"vk_1","name":"svc","token":"bbk_no_exp"}"#).unwrap();
+    assert_eq!(view.expires_at, None);
+
+    let mut text_out = Vec::new();
+    render_created(&view, false, None, &mut text_out).unwrap();
+    let text = String::from_utf8(text_out).unwrap();
+    assert!(
+        text.contains("expires_at: unavailable (omitted by gateway)"),
+        "{text}"
+    );
+    assert!(text.contains("token: bbk_no_exp"), "{text}");
+
+    let mut json_out = Vec::new();
+    render_created(&view, true, None, &mut json_out).unwrap();
+    let json_val: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+    assert!(
+        json_val.get("expires_at").is_none(),
+        "omitted expires_at must not serialize as 0: {json_val}"
+    );
+    assert_eq!(json_val["token"], "bbk_no_exp");
+}
+
+#[test]
+fn sink_lock_release_returns_cleanup_error_l1() {
+    let dir = tmp("sink-lock-release");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sdir = SinkDirectory::open(&dir).unwrap();
+    let lock_name = EntryName::new(".cred.json.busbar-lock").unwrap();
+    let (_, lock) = sdir.create(&lock_name).unwrap();
+    // Replacing the lock file entry with a non-empty directory causes unlinkat(..., NoRemoveDir) to fail.
+    std::fs::remove_file(dir.join(".cred.json.busbar-lock")).unwrap();
+    std::fs::create_dir_all(dir.join(".cred.json.busbar-lock/nested")).unwrap();
+    let err = lock
+        .release()
+        .expect_err("SinkLock::release must return lock cleanup failure");
+    assert!(err.to_string().contains("removing"), "{err}");
+    std::fs::remove_dir_all(dir.join(".cred.json.busbar-lock")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn deadline_writer_reuses_worker_across_large_pipe_write_l2() {
+    use std::io::Read as _;
+    let fifo = tmp("worker-reuse.fifo");
+    nix::unistd::mkfifo(&*fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let read_path = fifo.to_path_buf();
+    let reader_handle = std::thread::spawn(move || {
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&read_path)
+            .unwrap();
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        received
+    });
+    let mut writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let payload = vec![b'x'; 128 * 1024];
+    {
+        let mut bounded = DeadlineWriter::new(
+            &mut writer,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            "large pipe write",
+        );
+        bounded.write_all(&payload).unwrap();
+    }
+    drop(writer);
+    let received = reader_handle.join().unwrap();
+    assert_eq!(received.len(), payload.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn config_apply_replay_renders_historical_notice_and_current_state_m5() {
+    use std::os::fd::AsFd as _;
+    for json in [false, true] {
+        let (read_fd, write_fd) = nix::unistd::pipe().unwrap();
+        let mut reader = std::fs::File::from(read_fd);
+        let bounded = BoundedStdout::prepare_fd(write_fd.as_fd(), false).unwrap();
+        drop(write_fd);
+        let resp = client::ConfigApplyView {
+            applied: true,
+            reload_to_apply: vec![],
+            config_version: 2,
+            note: String::new(),
+        };
+        let current: InfoView = serde_json::from_value(serde_json::json!({
+            "version": "1.6.0",
+            "build": { "auth_modules": ["keys"], "hook_plugins": [], "weighted_floor": false },
+            "config_generation": 15_u64,
+            "config_digest": "beef"
+        }))
+        .unwrap();
+        deliver_config_apply_with_replay(&resp, json, Some("true"), Some(&current), bounded)
+            .unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut out).unwrap();
+        if json {
+            let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(doc["idempotent_replayed"], true);
+            assert_eq!(doc["historical_config_version"], 2);
+            assert_eq!(doc["current_config_generation"], 15);
+            assert_eq!(doc["current_config_digest"], "beef");
+        } else {
+            assert!(out.contains("idempotent-replayed"), "{out}");
+            assert!(out.contains("historical version 2"), "{out}");
+            assert!(out.contains("current config generation: 15"), "{out}");
+        }
+    }
+}

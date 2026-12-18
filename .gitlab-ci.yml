@@ -1,6 +1,6 @@
 workflow:
   rules:
-    - if: '$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v[0-9]/' # owner directive #50: release tags only (archive/* and every other tag never)
+    - if: '$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/' # owner directive #50: exact release semver tags only (archive/*, v1-experiment, and every other tag never)
       when: never
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\/.+)$/' # owner directive #50: branch pushes only on dev, qa, main and the merge train
       when: never

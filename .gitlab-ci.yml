@@ -25,8 +25,8 @@ variables:
 .tag-linux:
   tags: ["linux"]
 
-.tag-nix:
-  tags: ["nix"]
+.tag-native:
+  tags: ["native"]
 
 rust-check:
   variables:
@@ -76,20 +76,20 @@ rust-fips-check:
     - cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings
     - cargo test --locked --no-default-features --features fips
 
-# All jobs use clean base runner tags (native, linux, nix).
+# All jobs use clean base runner tags (native, linux).
 ci-pool-tags:
   stage: check
-  extends: .tag-nix
+  extends: .tag-native
   interruptible: true
   script:
     - |
       awk '
-        /^\.tag-nix:/ { tmpl = 1; next }
+        /^\.tag-native:/ { tmpl = 1; next }
         /^[^[:space:]#]/ { tmpl = 0 }
-        tmpl && /^  tags: \["nix"\]/ { tmpl_ok = 1 }
+        tmpl && /^  tags: \["native"\]/ { tmpl_ok = 1 }
         /^ci-pool-tags:/ { guard = 1; next }
-        guard && /^  extends: \.tag-nix$/ { uses = 1 }
-        END { if (!tmpl_ok || !uses) { print "ci-pool-tags requires the Unix pool"; exit 1 } }
+        guard && /^  extends: \.tag-native$/ { uses = 1 }
+        END { if (!tmpl_ok || !uses) { print "ci-pool-tags requires the native pool"; exit 1 } }
       ' .gitlab-ci.yml
     - bash scripts/ci/check-pool-tags.sh .gitlab-ci.yml
 

@@ -57,8 +57,7 @@ fn assert_no_canary(what: &str, e: &anyhow::Error) {
 
 #[test]
 fn a_mint_body_that_fails_to_decode_never_echoes_the_token() {
-    // Version skew: the token decodes fine but a sibling field has the wrong type. The error
-    // used to carry the WHOLE body, minted token included.
+    // Version skew: token decodes, sibling field has wrong type; error must not echo body.
     let ep = serve_status(
         "201 Created",
         r#"{"id":"vk_1","name":"n","token":"bbk_CANARY_9f3c1e_do_not_print","expires_at":"soon"}"#,
@@ -276,9 +275,8 @@ fn conflicts_require_every_committed_discriminator_to_match() {
 
 #[test]
 fn governance_disabled_conflict_on_rotate_and_delete_is_a_definite_refusal() {
-    // Contract: the 409 on DELETE /keys/{id} and POST /keys/{id}/rotate is
-    // `anyOf [Error, MutationAppliedError]`; a well-formed `Error` (`conflict`: governance is not
-    // enabled) changed nothing and must never send the operator into reconciliation.
+    // 409 on DELETE/rotate is `anyOf [Error, MutationAppliedError]`; a well-formed `Error`
+    // changed nothing and must not trigger reconciliation guidance.
     let refusal = serde_json::json!({
         "code": "BUSBAR-0409",
         "error": {
@@ -674,7 +672,7 @@ fn truncated_or_oversized_409_warns_uncertain_for_every_mutating_endpoint() {
         "complete non-committed 409 on create_key must not warn uncertain: {rendered}"
     );
 
-    // Incomplete or unrecognized 409 bodies on rotate_key/delete_key must NEVER assert "nothing changed" (M4).
+    // Incomplete or unrecognized 409 bodies on rotate_key/delete_key must never assert "nothing changed".
     let incomplete_missing_fields = serde_json::json!({
         "code": "BUSBAR-0409",
         "error": {

@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #![forbid(unsafe_code)]
 
-//! Compile-time FIPS & zero-shadow-crypto gate for `busbar-admin`.
-//!
-//! Ensures `fips` and `non-fips` are never active simultaneously and that no banned shadow-crypto
-//! crates appear as direct dependencies in `Cargo.toml` (checked by true package identity via
-//! structured `cargo metadata --no-deps` across every dependency table, target section,
-//! per-dependency table, and rename alias).
+//! Compile-time FIPS and zero-shadow-crypto gate: forbids simultaneous `fips`+`non-fips`
+//! and bans direct shadow-crypto dependencies by package identity via `cargo metadata`.
 
 use std::collections::BTreeMap;
 use std::env;

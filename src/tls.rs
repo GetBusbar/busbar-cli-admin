@@ -1,16 +1,5 @@
-//! TLS: Engine's crypto provider and policy (owner ruling, 4 Dec 2026).
-//!
-//! The CLI's TLS is rustls on AWS-LC (aws-lc-rs), as Engine's is; ring is in no build (it has no
-//! ML-KEM). The default build is Engine's software policy; the `fips` feature builds AWS-LC FIPS in
-//! FIPS mode with only approved suites and groups, as Engine's FIPS backend does. Both offer hybrid
-//! post-quantum key exchange first, in Engine's order (the same list as Engine's
-//! `busbar-crypto-backend` `tls_provider()` and the FIPS backend's; keep the three in step):
-//!
-//! - default: X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, then X25519, P-256, P-384, P-521
-//! - `fips`: SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519MLKEM768, then P-384, P-256
-//!
-//! reqwest is built with no provider of its own (`rustls-tls-native-roots-no-provider`): it builds
-//! every TLS config from the process provider, which [`install`] makes this one.
+//! rustls AWS-LC TLS provider matching Engine's software and `fips` key-exchange policies
+//! (hybrid PQ first; keep group orders aligned with `busbar-crypto-backend`).
 
 #[cfg(all(feature = "fips", feature = "non-fips"))]
 compile_error!(
@@ -29,12 +18,8 @@ use rustls::crypto::{
 };
 use rustls::{NamedGroup, PeerMisbehaved, ProtocolVersion};
 
-/// The rustls provider: AWS-LC's, with the post-quantum hybrids first and the classical groups
-/// after them as the fallback.
-///
-/// X25519MLKEM768 first is the most compatible hybrid: almost every PQ-capable server takes its key
-/// share with no HelloRetryRequest. rustls also sends a plain X25519 share alongside it (the
-/// hybrid's component share), so a classical X25519 server needs no extra round trip either.
+/// AWS-LC rustls provider with PQ hybrids first (X25519MLKEM768 primary, with its X25519
+/// component share alongside) and classical curves as fallback.
 #[cfg(all(feature = "non-fips", not(feature = "fips")))]
 #[must_use]
 pub(crate) fn provider() -> CryptoProvider {
@@ -51,9 +36,8 @@ pub(crate) fn provider() -> CryptoProvider {
     provider
 }
 
-/// The rustls provider: AWS-LC FIPS with approved suites and groups only (no ChaCha20, no plain
-/// X25519), SecP256r1MLKEM768 first. Its first key share is approved through its ECDH P-256 element
-/// (SP 800-56C rev2 section 2: the first element of a hybrid secret controls approval).
+/// AWS-LC FIPS rustls provider with approved suites/groups only; SecP256r1MLKEM768 is first
+/// so the P-256 ECDH component governs hybrid approval (NIST SP 800-56C rev2 section 2).
 #[cfg(all(feature = "fips", not(feature = "non-fips")))]
 #[must_use]
 pub(crate) fn provider() -> CryptoProvider {
@@ -69,9 +53,8 @@ pub(crate) fn provider() -> CryptoProvider {
     provider
 }
 
-/// Makes [`provider`] the process's rustls provider, which reqwest builds every TLS config from.
-/// Call it before building any HTTP client. A `fips` build refuses to go on unless the provider in
-/// force is wholly FIPS (AWS-LC in FIPS mode, every suite and group approved).
+/// Installs [`provider`] as the process-wide rustls provider before building any HTTP client.
+/// Under `fips`, fails closed unless the active provider is wholly FIPS-approved.
 pub(crate) fn install() -> anyhow::Result<()> {
     if CryptoProvider::get_default().is_none() {
         // Two threads may race here; the first install wins and both are this provider.
@@ -85,9 +68,8 @@ pub(crate) fn install() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// SecP384r1MLKEM1024 (codepoint 0x11ED): ECDH P-384 and ML-KEM-1024, the classical element first
-/// in both key shares and in the shared secret. rustls ships no such group, so it is composed from
-/// rustls's own aws-lc-rs P-384 and ML-KEM-1024 groups, as Engine composes it.
+/// SecP384r1MLKEM1024 (codepoint 0x11ED): composed from aws-lc-rs P-384 and ML-KEM-1024 with
+/// ECDH first in shares and shared secret (not built into rustls).
 static SECP384R1MLKEM1024: &dyn SupportedKxGroup = &EcdhMlKem {
     classical: kx_group::SECP384R1,
     post_quantum: kx_group::MLKEM1024,
@@ -97,9 +79,7 @@ static SECP384R1MLKEM1024: &dyn SupportedKxGroup = &EcdhMlKem {
     post_quantum_server_len: 1568,
 };
 
-/// A hybrid group with the ECDH element first (the SecP*MLKEM* layout): the client share is the
-/// ECDH point then the ML-KEM encapsulation key, the server share the ECDH point then the ML-KEM
-/// ciphertext, and the shared secret the ECDH secret then the ML-KEM secret.
+/// Hybrid group with ECDH first: client/server shares and shared secret are `ECDH || ML-KEM`.
 #[derive(Debug)]
 struct EcdhMlKem {
     classical: &'static dyn SupportedKxGroup,
@@ -223,8 +203,7 @@ impl ActiveKeyExchange for EcdhMlKemExchange {
     }
 }
 
-/// Ephemeral ECDH on secp521r1 over AWS-LC (rustls's aws-lc-rs provider has P-256 and P-384 only),
-/// as Engine's software backend offers it. Not in the `fips` order (owner ruling, 4 Dec 2026).
+/// Ephemeral secp521r1 ECDH over AWS-LC (rustls omits P-521); software builds only.
 #[cfg(all(feature = "non-fips", not(feature = "fips")))]
 static SECP521R1: &dyn SupportedKxGroup = &P521;
 

@@ -397,11 +397,8 @@ fn captured_client_hello() -> Vec<u8> {
     hello
 }
 
-/// Owner ruling (4 Dec 2026): the CLI uses Engine's crypto provider and policy (AWS-LC), so it
-/// offers Engine's hybrid post-quantum key exchange first: X25519MLKEM768, SecP256r1MLKEM768,
-/// SecP384r1MLKEM1024, then the classical X25519, P-256, P-384 and P-521. Its first key share is
-/// X25519MLKEM768, so a PQ-capable gateway or proxy negotiates ML-KEM with no extra round trip. A
-/// `fips` build offers SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519MLKEM768, P-384 and P-256.
+/// Verifies ClientHello offers Engine's hybrid PQ groups in policy order
+/// (default: X25519MLKEM768 first; `fips`: SecP256r1MLKEM768 first).
 #[test]
 fn the_client_hello_offers_hybrid_post_quantum_key_exchange_first() {
     #[cfg(not(feature = "fips"))]
@@ -413,10 +410,8 @@ fn the_client_hello_offers_hybrid_post_quantum_key_exchange_first() {
     assert_eq!(first_share, Some(expected[0]), "the first key share");
 }
 
-/// ring has no ML-KEM (rustls deprecates its provider for that), and it is not Engine's provider:
-/// it must be in no build of the CLI, on any target, with any feature. Cargo.lock may still list it
-/// (a weak `ring?/...` feature of rustls-webpki keeps it there, rust-lang/cargo#10801), so this asks
-/// cargo for the build graph itself.
+/// Ensures `ring` never enters the compiled build graph (Cargo.lock may retain an inactive weak
+/// feature entry via rustls-webpki, rust-lang/cargo#10801).
 #[test]
 fn ring_is_in_no_build_of_the_cli() {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -1258,11 +1253,8 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
         }
     }
 
-    // Evaluate [sources], [licenses], [bans].deny/wrappers/features/multiple-versions on the
-    // exact compiled dependency graph (via `cargo tree --edges normal,build,dev`, covering
-    // workspace dev-dependencies compiled by `cargo test` while excluding unactivated weak
-    // optional deps such as `rustls-webpki`'s `ring?/alloc`) paired with `cargo metadata --locked`
-    // for BOTH default and FIPS-only feature sets.
+    // Evaluate [sources], [licenses], and [bans] against the compiled graph (`cargo tree` +
+    // `cargo metadata --locked`) for both default and FIPS-only feature sets.
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let feature_sets: &[&[&str]] = &[&[], &["--no-default-features", "--features", "fips"]];
     for extra in feature_sets {
@@ -1768,7 +1760,7 @@ fn plane_grant_fields_stops_on_repeated_cursor() {
             body.len(),
             body
         );
-        // Accept up to 2 requests — the client must abort on the 2nd response without looping.
+        // Accept up to 2 requests: the client must abort on the 2nd response without looping.
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
             requests_bg.fetch_add(1, Ordering::SeqCst);
@@ -1822,9 +1814,7 @@ fn idempotency_key_validation_and_mutation_header_semantics() {
         );
     }
 
-    // Valid key must ride on mutating requests (POST /keys/{id}/rotate) and NOT on read-only
-    // requests (GET /info, GET /kinds?category=plane), and an uncertain 5xx must advise replay
-    // with the same --idempotency-key.
+    // Valid key rides on mutations only (not GETs); uncertain 5xx advises same-key replay.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
@@ -2827,7 +2817,7 @@ fn mutation_rejects_mismatched_key_id_missing_issued_kind_and_unexpected_2xx() {
         format!("http://{address}")
     }
 
-    // M1: get_key / revoke_key / rotate_key reject mismatched key id.
+    // get_key / revoke_key / rotate_key reject mismatched key id.
     let mismatch_get = r#"{"id":"vk_other","name":"n"}"#;
     let ep = serve_raw_once(format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2868,7 +2858,7 @@ fn mutation_rejects_mismatched_key_id_missing_issued_kind_and_unexpected_2xx() {
         "mismatched rotation must carry recovery payload for file preservation"
     );
 
-    // M2: requested issued kind missing despite valid primary token fails partial-success with recovery.
+    // Missing requested issued kind with valid primary token fails partial-success with recovery.
     let partial_create = r#"{"id":"vk_1","name":"n","token":"bbk_primary","issued":[]}"#;
     let ep = serve_raw_once(format!(
         "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2900,7 +2890,7 @@ fn mutation_rejects_mismatched_key_id_missing_issued_kind_and_unexpected_2xx() {
         "partial create must preserve minted primary token"
     );
 
-    // M3: unexpected 202 Accepted on create_key / config_apply is classified as unconfirmed.
+    // Unexpected 202 Accepted on create_key / config_apply is classified as unconfirmed.
     let accepted_create = r#"{"id":"vk_1","name":"n","token":"bbk_202_token"}"#;
     let ep = serve_raw_once(format!(
         "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

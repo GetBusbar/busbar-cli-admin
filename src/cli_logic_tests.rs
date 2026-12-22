@@ -127,6 +127,30 @@ fn key_readback_renders_absent_and_null_grants_as_none_never_all() {
     let rendered = String::from_utf8(out).unwrap();
     assert!(rendered.contains("allowed_models: * (all)"), "{rendered}");
     assert_eq!(grants_summary(&wildcard.grants).to_string(), "models:*");
+
+    // An explicit `null` grant is no access, exactly like an absent field.
+    let null_grant: KeyView = serde_json::from_str(
+        r#"{"id":"vk_3","name":"null","allowed_models":null,"state":"active","enabled":true,"created_at":3}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_key_view(&null_grant, false, &mut out).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains("allowed_models: (none)"), "{rendered}");
+    assert!(!rendered.contains("(all)"), "{rendered}");
+    assert_eq!(key_grants_summary(&null_grant).to_string(), "(none)");
+
+    let mixed: KeyView = serde_json::from_str(
+        r#"{"id":"vk_4","name":"mixed","allowed_models":null,"allowed_tools":["t1"],"state":"active","enabled":true,"created_at":4}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_key_view(&mixed, false, &mut out).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains("allowed_models: (none)"), "{rendered}");
+    assert!(rendered.contains("allowed_tools: t1"), "{rendered}");
+    assert!(!rendered.contains("(all)"), "{rendered}");
+    assert_eq!(key_grants_summary(&mixed).to_string(), "tools:t1");
 }
 
 // ── credential output (CREDENTIAL-LOCKDOWN H11) ──────────────────────────────────────────
@@ -2983,6 +3007,24 @@ fn replayed_create_refuses_any_superseding_credential_for_the_same_key() {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), existing);
     }
+}
+
+#[test]
+fn create_still_writes_missing_identical_and_other_key_targets() {
+    let path = tmp("create-replay-allowed.json");
+    save_create_response(&path, CREATE_VK_1).expect("a missing target must be written");
+    save_create_response(&path, CREATE_VK_1).expect("an identical replay must succeed");
+    assert_eq!(saved_json(&path)["token"], "bbk_original");
+    save_create_response(
+        &path,
+        r#"{"id":"vk_2","name":"other","token":"bbk_other","expires_at":100}"#,
+    )
+    .expect("a different key must replace the previous one");
+    assert_eq!(saved_json(&path)["token"], "bbk_other");
+
+    let issued = r#"{"id":"vk_3","name":"svc","token":"bbk_t","aws_access_key_id":"AKIA1","aws_secret_access_key":"bbk_aws","issued":[{"kind":"sigv4","public_id":"AKIA1","secret":"bbk_issued"}]}"#;
+    save_create_response(&path, issued).unwrap();
+    save_create_response(&path, issued).expect("an identical issued-credential replay succeeds");
 }
 
 /// Occupy every recovery file name this process could pick, so that writing one always fails.

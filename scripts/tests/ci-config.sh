@@ -114,8 +114,8 @@ ruby -rpsych -e '
       return "#{name}.retry.when must be a nonempty list" if when_list.empty?
 
       when_list.each do |reason|
-        if !reason.is_a?(String) || reason == "always" || reason == "stuck_or_timeout_failure"
-          return "#{name}.retry.when includes disallowed reason #{reason.inspect} (hangs must never be retried)"
+        unless %w[runner_system_failure scheduler_failure].include?(reason)
+          return "#{name}.retry.when includes disallowed reason #{reason.inspect} (only infrastructure failures are retried, never hangs)"
         end
       end
     end

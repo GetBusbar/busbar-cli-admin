@@ -135,6 +135,30 @@ fn error_responses_never_echo_credentials_or_terminal_controls() {
         assert_no_canary("HTTP error", &error);
         assert!(error.to_string().contains("502"));
     }
+    let raw = format!("\u{1b}]52;c;AAAA\u{7}\u{1b}[2J\u{9b}31m{CANARY}");
+    let envelope = format!(
+        r#"{{"error":{{"code":"\u001b]52;c;AAAA\u0007{CANARY}","message":"\u001b[2J\u009b31m{CANARY}"}}}}"#
+    );
+    for body in [raw, envelope] {
+        let endpoint = serve_status("502 Bad Gateway", body.clone());
+        let read_error = client(&endpoint).info().unwrap_err();
+        assert!(read_error.to_string().contains("502"));
+        // A mutating 409 parses the body to classify the conflict.
+        let endpoint = serve_status("409 Conflict", body);
+        let conflict = client(&endpoint).create_key(&mint_request()).unwrap_err();
+        assert!(conflict.to_string().contains("409"), "{conflict:#}");
+        for error in [read_error, conflict] {
+            assert_no_canary("HTTP error with terminal controls", &error);
+            for rendered in [format!("{error}"), format!("{error:#}")] {
+                assert!(!rendered.contains(char::is_control), "{rendered:?}");
+            }
+            let debug = format!("{error:?}");
+            assert!(
+                !debug.contains(|c: char| c.is_control() && c != '\n'),
+                "{debug:?}"
+            );
+        }
+    }
 }
 
 fn mint_request() -> CreateKeyReq<'static> {

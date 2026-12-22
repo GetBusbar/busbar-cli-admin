@@ -2060,3 +2060,141 @@ fn schema_accepts_enforces_required_object_properties_and_exclusive_one_of() {
         "exactly one matching oneOf variant for empty string must pass"
     );
 }
+
+fn operations(spec: &serde_json::Value) -> std::collections::BTreeMap<&str, &serde_json::Value> {
+    spec["paths"]
+        .as_object()
+        .expect("paths object")
+        .values()
+        .filter_map(serde_json::Value::as_object)
+        .flat_map(|item| item.values())
+        .filter_map(|op| Some((op.get("operationId")?.as_str()?, op)))
+        .collect()
+}
+
+fn text<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+}
+
+fn parameter<'a>(op: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    op.get("parameters")?
+        .as_array()?
+        .iter()
+        .find(|p| text(p, "name") == name)
+}
+
+fn declares_header(op: &serde_json::Value, status: &str, header: &str) -> bool {
+    op["responses"][status]["headers"].get(header).is_some()
+}
+
+#[test]
+fn spec_three_state_key_fields_declare_no_default() {
+    let properties = &spec()["components"]["schemas"]["UpdateKeyReq"]["properties"];
+    for field in ["expires_at", "group"] {
+        assert!(
+            properties[field].is_object(),
+            "UpdateKeyReq.{field} missing"
+        );
+        assert!(
+            properties[field].get("default").is_none(),
+            "UpdateKeyReq.{field} declares a default, but null clears it and absent keeps it"
+        );
+    }
+}
+
+#[test]
+fn spec_money_and_pricing_text_matches_the_schemas() {
+    let spec = spec();
+    let ops = operations(spec);
+    let view = &spec["components"]["schemas"]["GroupUsageView"];
+    let usage = ops["GetGroupsNameUsage"];
+    for described in [
+        text(view, "description"),
+        text(usage, "summary"),
+        text(usage, "description"),
+    ] {
+        assert!(!described.contains("CURRENT rate card"), "{described}");
+    }
+    let money = text(&spec["info"]["x-busbar-marks"], "money");
+    assert!(!money.is_empty(), "money mark missing");
+    assert!(
+        !money.contains("spend_cents and spend_micros are JSON integers"),
+        "UnitRecord.spend_micros is a decimal string: {money}"
+    );
+}
+
+#[test]
+fn spec_refusal_statuses_do_not_contradict_each_other() {
+    for (id, op) in operations(spec()) {
+        let forbidden = text(&op["responses"]["403"], "description");
+        for clause in ["rate class is exhausted", "still in flight"] {
+            assert!(!forbidden.contains(clause), "{id} 403: {forbidden}");
+        }
+    }
+}
+
+#[test]
+fn spec_operations_declare_the_inputs_and_headers_they_describe() {
+    let ops = operations(spec());
+    for (id, op) in &ops {
+        let bad_request = text(&op["responses"]["400"], "description");
+        let conflict = text(&op["responses"]["409"], "description");
+        if bad_request.contains("If-Match") || conflict.contains("If-Match") {
+            assert!(parameter(op, "If-Match").is_some(), "{id}: no If-Match");
+        }
+        if bad_request.contains("expires_in") || bad_request.contains("expires_at") {
+            assert!(op.get("requestBody").is_some(), "{id}: no requestBody");
+        }
+        for param in op["parameters"].as_array().into_iter().flatten() {
+            if text(param, "in") == "query" && text(param, "description").contains("repeatable") {
+                let name = text(param, "name");
+                assert_eq!(param["schema"]["type"], "array", "{id}: {name}");
+                assert_eq!(param["explode"], true, "{id}: {name}");
+            }
+        }
+        if text(op, "description").contains("classifies every answer") {
+            for status in op["responses"].as_object().expect("responses").keys() {
+                assert!(
+                    declares_header(op, status, "x-busbar-trust-effect"),
+                    "{id} {status}: no x-busbar-trust-effect"
+                );
+            }
+        }
+    }
+
+    let tree = ops["GetConfigTree"];
+    assert!(
+        tree["responses"]["403"].is_object(),
+        "GetConfigTree: no 403"
+    );
+    assert!(
+        declares_header(tree, "200", "ETag"),
+        "GetConfigTree: no ETag"
+    );
+    for id in [
+        "PutHooksNameAttachmentsTarget",
+        "DeleteHooksNameAttachmentsTarget",
+    ] {
+        assert!(declares_header(ops[id], "200", "ETag"), "{id}: no ETag");
+    }
+    let group_body = &ops["PostGroups"]["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!(group_body["additionalProperties"], false);
+
+    for id in ["PostGroups", "DeleteGroupsName", "PostKeysIdRevoke"] {
+        let op = ops[id];
+        let key = parameter(op, "Idempotency-Key").expect(id);
+        if text(key, "description").contains("idempotency_in_flight") {
+            let conflict = text(&op["responses"]["409"], "description");
+            for reason in ["idempotency_mismatch", "idempotency_in_flight"] {
+                assert!(conflict.contains(reason), "{id} 409: {conflict}");
+            }
+            assert!(
+                declares_header(op, "409", "Retry-After"),
+                "{id} 409: no Retry-After"
+            );
+        }
+    }
+}

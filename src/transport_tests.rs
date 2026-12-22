@@ -664,6 +664,8 @@ type TomlTable = std::collections::BTreeMap<String, TomlVal>;
 struct TomlParser<'a> {
     src: &'a [u8],
     pos: usize,
+    /// Every assignment `parse_document` read, under its full key path with quoted dots kept.
+    entries: Vec<(Vec<String>, TomlVal)>,
 }
 
 impl<'a> TomlParser<'a> {
@@ -671,6 +673,7 @@ impl<'a> TomlParser<'a> {
         Self {
             src: input.as_bytes(),
             pos: 0,
+            entries: Vec::new(),
         }
     }
 
@@ -910,6 +913,7 @@ impl<'a> TomlParser<'a> {
         let mut sections: std::collections::BTreeMap<String, TomlTable> =
             std::collections::BTreeMap::new();
         let mut current = String::new();
+        let mut current_path: Vec<String> = Vec::new();
         let mut aot_seq = 0usize;
         loop {
             self.skip_ws_and_comments();
@@ -932,6 +936,7 @@ impl<'a> TomlParser<'a> {
                 } else {
                     current = parts.join(".");
                 }
+                current_path = parts;
                 sections.entry(current.clone()).or_default();
                 self.skip_inline_ws();
                 if matches!(self.peek(), Some(b'#')) {
@@ -948,6 +953,8 @@ impl<'a> TomlParser<'a> {
                 self.skip_inline_ws();
                 self.expect(b'=')?;
                 let val = self.parse_value()?;
+                let path = current_path.iter().cloned().chain(parts).collect();
+                self.entries.push((path, val.clone()));
                 let table = sections.entry(current.clone()).or_default();
                 if table.insert(key.clone(), val).is_some() {
                     return Err(format!("duplicate TOML key `{current}.{key}`"));
@@ -1175,41 +1182,46 @@ fn check_source_allowed(source: Option<&str>, policy: &DenyPolicy) -> bool {
     false
 }
 
-fn manifest_has_wildcard_dependency(raw: &str) -> Result<bool, String> {
-    let sections = TomlParser::new(raw).parse_document()?;
-    let is_star = |v: &TomlVal| matches!(v, TomlVal::Str(s) if s.trim() == "*");
-    for (sec, table) in &sections {
-        let is_dotted_dep = sec.contains("dependencies.")
-            || sec.contains("dev-dependencies.")
-            || sec.contains("build-dependencies.");
-        let is_dep_section = is_dotted_dep
-            || sec == "dependencies"
-            || sec == "dev-dependencies"
-            || sec == "build-dependencies"
-            || sec.ends_with(".dependencies")
-            || sec.ends_with(".dev-dependencies")
-            || sec.ends_with(".build-dependencies");
-        if !is_dep_section {
-            continue;
-        }
-        if is_dotted_dep {
-            if table.get("version").is_some_and(is_star) {
-                return Ok(true);
-            }
-            continue;
-        }
-        for (key, val) in table {
-            if is_star(val) && (!key.contains('.') || key.ends_with(".version")) {
-                return Ok(true);
-            }
-            if let TomlVal::Table(inner) = val {
-                if inner.get("version").is_some_and(is_star) {
-                    return Ok(true);
-                }
-            }
-        }
+/// Whether `path` is where Cargo reads a dependency's version requirement: `<table>.<name>` or
+/// `<table>.<name>.version`, at the root, under `target.<spec>` or under `workspace`.
+fn is_dependency_version(path: &[&str]) -> bool {
+    let table = match path {
+        ["target", _, rest @ ..] | ["workspace", rest @ ..] => rest,
+        root => root,
+    };
+    matches!(
+        table,
+        [
+            "dependencies" | "dev-dependencies" | "build-dependencies",
+            _
+        ] | [
+            "dependencies" | "dev-dependencies" | "build-dependencies",
+            _,
+            "version"
+        ]
+    )
+}
+
+fn holds_wildcard_dependency<'v>(path: &mut Vec<&'v str>, val: &'v TomlVal) -> bool {
+    match val {
+        TomlVal::Str(s) => s.trim() == "*" && is_dependency_version(path),
+        TomlVal::Table(inner) => inner.iter().any(|(key, val)| {
+            path.push(key);
+            let found = holds_wildcard_dependency(path, val);
+            path.pop();
+            found
+        }),
+        _ => false,
     }
-    Ok(false)
+}
+
+fn manifest_has_wildcard_dependency(raw: &str) -> Result<bool, String> {
+    let mut parser = TomlParser::new(raw);
+    parser.parse_document()?;
+    Ok(parser.entries.iter().any(|(path, val)| {
+        let mut path = path.iter().map(String::as_str).collect();
+        holds_wildcard_dependency(&mut path, val)
+    }))
 }
 
 /// Enforces every section of `deny.toml` (`[licenses]`, `[bans]`, `[sources]`) directly during
@@ -1343,6 +1355,17 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
             .collect();
         let resolve = &meta["resolve"];
         let root_id = resolve["root"].as_str().expect("resolve.root");
+        // [bans].wildcards again, on the requirements Cargo itself resolved.
+        for dep in packages[root_id]["dependencies"]
+            .as_array()
+            .expect("root package dependencies")
+        {
+            assert!(
+                !dep["source"].is_string() || dep["req"] != "*",
+                "wildcard dependency requirement: {}",
+                dep["name"]
+            );
+        }
         let nodes: std::collections::BTreeMap<&str, &serde_json::Value> = resolve["nodes"]
             .as_array()
             .expect("resolve.nodes")
@@ -1568,6 +1591,36 @@ allow-git=[]
         "[dependencies]\nfoo = \"1\"\nbar = { version = \"2.0\" }\n"
     )
     .unwrap());
+
+    // Dependency tables written as dotted keys or inline tables, at any legal position.
+    for (version, wildcard) in [("*", true), ("1", false)] {
+        for manifest in [
+            "dependencies.foo = \"V\"\n",
+            "dependencies = { foo = \"V\" }\n",
+            "dependencies = { foo = { version = \"V\" } }\n",
+            "dependencies.foo.version = \"V\"\n",
+            "dependencies.\"foo.bar\" = \"V\"\n",
+            "[target.'cfg(unix)']\ndependencies.foo = \"V\"\n",
+            "[target.'cfg(unix)']\nbuild-dependencies = { foo = \"V\" }\n",
+            "[workspace]\ndependencies.foo = \"V\"\n",
+            "[workspace.dependencies]\nfoo = \"V\"\n",
+        ] {
+            let manifest = manifest.replace('V', version);
+            assert_eq!(
+                manifest_has_wildcard_dependency(&manifest),
+                Ok(wildcard),
+                "{manifest}"
+            );
+        }
+    }
+    assert_eq!(
+        manifest_has_wildcard_dependency("[package.metadata]\nfoo = \"*\"\n"),
+        Ok(false)
+    );
+    assert_eq!(
+        manifest_has_wildcard_dependency("[package.metadata.dependencies]\nfoo = \"*\"\n"),
+        Ok(false)
+    );
 }
 
 #[test]

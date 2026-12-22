@@ -135,6 +135,30 @@ fn error_responses_never_echo_credentials_or_terminal_controls() {
         assert_no_canary("HTTP error", &error);
         assert!(error.to_string().contains("502"));
     }
+    let raw = format!("\u{1b}]52;c;AAAA\u{7}\u{1b}[2J\u{9b}31m{CANARY}");
+    let envelope = format!(
+        r#"{{"error":{{"code":"\u001b]52;c;AAAA\u0007{CANARY}","message":"\u001b[2J\u009b31m{CANARY}"}}}}"#
+    );
+    for body in [raw, envelope] {
+        let endpoint = serve_status("502 Bad Gateway", body.clone());
+        let read_error = client(&endpoint).info().unwrap_err();
+        assert!(read_error.to_string().contains("502"));
+        // A mutating 409 parses the body to classify the conflict.
+        let endpoint = serve_status("409 Conflict", body);
+        let conflict = client(&endpoint).create_key(&mint_request()).unwrap_err();
+        assert!(conflict.to_string().contains("409"), "{conflict:#}");
+        for error in [read_error, conflict] {
+            assert_no_canary("HTTP error with terminal controls", &error);
+            for rendered in [format!("{error}"), format!("{error:#}")] {
+                assert!(!rendered.contains(char::is_control), "{rendered:?}");
+            }
+            let debug = format!("{error:?}");
+            assert!(
+                !debug.contains(|c: char| c.is_control() && c != '\n'),
+                "{debug:?}"
+            );
+        }
+    }
 }
 
 fn mint_request() -> CreateKeyReq<'static> {
@@ -714,4 +738,60 @@ fn truncated_or_oversized_409_warns_uncertain_for_every_mutating_endpoint() {
         );
         assert!(!rendered.contains("nothing changed"), "{rendered}");
     }
+}
+
+#[test]
+fn replayed_secret_conflict_is_reported_as_already_applied() {
+    // Applied before a gateway restart: the once-shown secret cannot be answered again.
+    let replayed = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict", "reason": "idempotency_replayed", "message": CANARY,
+            "request_id": "req_1", "retryable": false, "details": {}
+        }
+    });
+    for (rotate, committed) in [
+        (false, "committed key creation"),
+        (true, "committed key rotation"),
+    ] {
+        let endpoint = serve_status("409 Conflict", replayed.to_string());
+        let client = client(&endpoint).with_idempotency_key("op-1").unwrap();
+        let error = if rotate {
+            client.rotate_key("vk_1").unwrap_err()
+        } else {
+            client.create_key(&mint_request()).unwrap_err()
+        };
+        assert_no_canary("replayed secret conflict", &error);
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains(committed), "{rendered}");
+        assert!(rendered.contains("unrecoverable"), "{rendered}");
+        assert!(!rendered.contains("uncertain"), "{rendered}");
+        assert!(!rendered.contains("same --idempotency-key"), "{rendered}");
+    }
+}
+
+#[test]
+fn uncertain_revoke_and_delete_never_promise_a_replay() {
+    for (status, body) in [("503 Service Unavailable", ""), ("200 OK", "{")] {
+        let endpoint = serve_status(status, body);
+        let revoke = client(&endpoint)
+            .with_idempotency_key("op-1")
+            .unwrap()
+            .revoke_key("vk_1")
+            .unwrap_err();
+        let rendered = format!("{revoke:#}");
+        assert!(!rendered.contains("replay the original"), "{rendered}");
+        assert!(rendered.contains("a revoke is idempotent"), "{rendered}");
+    }
+
+    let endpoint = serve_status("503 Service Unavailable", "");
+    let delete = client(&endpoint)
+        .with_idempotency_key("op-1")
+        .unwrap()
+        .delete_key("vk_1")
+        .unwrap_err();
+    let rendered = format!("{delete:#}");
+    assert!(rendered.contains("outcome is uncertain"), "{rendered}");
+    assert!(!rendered.contains("replay the original"), "{rendered}");
+    assert!(rendered.contains("--if-match"), "{rendered}");
 }

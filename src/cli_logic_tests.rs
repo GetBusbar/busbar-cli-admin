@@ -127,6 +127,30 @@ fn key_readback_renders_absent_and_null_grants_as_none_never_all() {
     let rendered = String::from_utf8(out).unwrap();
     assert!(rendered.contains("allowed_models: * (all)"), "{rendered}");
     assert_eq!(grants_summary(&wildcard.grants).to_string(), "models:*");
+
+    // An explicit `null` grant is no access, exactly like an absent field.
+    let null_grant: KeyView = serde_json::from_str(
+        r#"{"id":"vk_3","name":"null","allowed_models":null,"state":"active","enabled":true,"created_at":3}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_key_view(&null_grant, false, &mut out).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains("allowed_models: (none)"), "{rendered}");
+    assert!(!rendered.contains("(all)"), "{rendered}");
+    assert_eq!(key_grants_summary(&null_grant).to_string(), "(none)");
+
+    let mixed: KeyView = serde_json::from_str(
+        r#"{"id":"vk_4","name":"mixed","allowed_models":null,"allowed_tools":["t1"],"state":"active","enabled":true,"created_at":4}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    write_key_view(&mixed, false, &mut out).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains("allowed_models: (none)"), "{rendered}");
+    assert!(rendered.contains("allowed_tools: t1"), "{rendered}");
+    assert!(!rendered.contains("(all)"), "{rendered}");
+    assert_eq!(key_grants_summary(&mixed).to_string(), "tools:t1");
 }
 
 // ── credential output (CREDENTIAL-LOCKDOWN H11) ──────────────────────────────────────────
@@ -1003,6 +1027,10 @@ fn render_created_and_rotated_flush_failure_reports_undelivered_credential() {
 
 /// Answer one request with a 200 JSON `body`, draining the full request headers and body before replying.
 fn serve_json_once(body: &'static str) -> String {
+    serve_status_json_once("200 OK", body)
+}
+
+fn serve_status_json_once(status: &'static str, body: &'static str) -> String {
     use std::io::Read as _;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -1042,7 +1070,7 @@ fn serve_json_once(body: &'static str) -> String {
             }
             let _ = write!(
                 socket,
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = socket.shutdown(std::net::Shutdown::Write);
@@ -2895,5 +2923,189 @@ fn config_apply_replay_renders_historical_notice_and_current_state_m5() {
             assert!(out.contains("historical version 2"), "{out}");
             assert!(out.contains("current config generation: 15"), "{out}");
         }
+    }
+}
+
+fn bare_create_args() -> KeyCreateArgs {
+    KeyCreateArgs {
+        name: "svc".into(),
+        group: None,
+        parent: None,
+        expires_in: None,
+        expires_at: None,
+        labels: Vec::new(),
+        grants: Vec::new(),
+        allowed_pools: Vec::new(),
+        allow_all: false,
+        no_pools: false,
+        issue: Vec::new(),
+        issue_aws_credential: false,
+    }
+}
+
+fn save_create_response(path: &std::path::Path, body: &str) -> Result<()> {
+    let created: CreatedKeyView = serde_json::from_str(body).unwrap();
+    let mut sink = SecretSink::open(path).unwrap();
+    render_created(&created, false, Some(&mut sink), &mut std::io::sink())
+}
+
+fn saved_json(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+const CREATE_VK_1: &str = r#"{"id":"vk_1","name":"svc","token":"bbk_original","expires_at":100}"#;
+
+#[test]
+fn replayed_create_never_overwrites_a_rotated_credential_and_saves_recovery() {
+    let path = tmp("create-replay-after-rotate.json");
+    let rotated: RotatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"svc","token":"bbk_rotated","expires_at":200,"rotation":{"generation":"1","rotated_at":200,"count":"1"}}"#,
+    )
+    .unwrap();
+    let mut sink = SecretSink::open(&path).unwrap();
+    save_rotated_credential(&rotated, Some(&mut sink), false).unwrap();
+    drop(sink);
+
+    let err = save_create_response(&path, CREATE_VK_1)
+        .expect_err("a replayed create must not replace the rotated credential");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("refusing to overwrite"), "{rendered}");
+    assert!(
+        rendered.contains(".busbar-recovery-stale-create-"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("bbk_"), "{rendered}");
+    assert_eq!(saved_json(&path)["token"], "bbk_rotated");
+
+    let recovery = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".busbar-recovery-stale-create-")
+        })
+        .expect("the replayed response must be kept in a recovery file");
+    assert_eq!(saved_json(&recovery.path())["token"], "bbk_original");
+}
+
+#[test]
+fn replayed_create_refuses_any_superseding_credential_for_the_same_key() {
+    for existing in [
+        // A rotation object is enough, even when its generation does not parse.
+        r#"{"id":"vk_1","name":"svc","token":"bbk_original","rotation":{"generation":"unknown"}}"#,
+        // Gateways that report no rotation object still return a different credential.
+        r#"{"id":"vk_1","name":"svc","token":"bbk_rotated"}"#,
+        r#"{"id":"vk_1","name":"svc","token":null,"secret":"bbk_rotated"}"#,
+    ] {
+        let path = tmp("create-replay-superseded.json");
+        std::fs::write(&path, existing).unwrap();
+        let err = save_create_response(&path, CREATE_VK_1).expect_err(existing);
+        assert!(
+            format!("{err:#}").contains("refusing to overwrite"),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), existing);
+    }
+}
+
+#[test]
+fn create_still_writes_missing_identical_and_other_key_targets() {
+    let path = tmp("create-replay-allowed.json");
+    save_create_response(&path, CREATE_VK_1).expect("a missing target must be written");
+    save_create_response(&path, CREATE_VK_1).expect("an identical replay must succeed");
+    assert_eq!(saved_json(&path)["token"], "bbk_original");
+    save_create_response(
+        &path,
+        r#"{"id":"vk_2","name":"other","token":"bbk_other","expires_at":100}"#,
+    )
+    .expect("a different key must replace the previous one");
+    assert_eq!(saved_json(&path)["token"], "bbk_other");
+
+    let issued = r#"{"id":"vk_3","name":"svc","token":"bbk_t","aws_access_key_id":"AKIA1","aws_secret_access_key":"bbk_aws","issued":[{"kind":"sigv4","public_id":"AKIA1","secret":"bbk_issued"}]}"#;
+    save_create_response(&path, issued).unwrap();
+    save_create_response(&path, issued).expect("an identical issued-credential replay succeeds");
+}
+
+/// Occupy every recovery file name this process could pick, so that writing one always fails.
+fn exhaust_recovery_names(target: &std::path::Path, tag: &str) {
+    let directory = target.parent().unwrap();
+    let pid = std::process::id();
+    for serial in 0..1024 {
+        std::fs::write(
+            directory.join(format!(".busbar-recovery-{tag}-{pid}-{serial}")),
+            "",
+        )
+        .unwrap();
+    }
+}
+
+fn assert_keeps_primary_and_recovery_failure(error: &anyhow::Error, primary: &[&str]) {
+    let rendered = format!("{error:#}");
+    for part in primary {
+        assert!(rendered.contains(part), "missing {part:?}: {rendered}");
+    }
+    assert!(
+        rendered.contains("cannot allocate a private recovery credential file"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("bbk_"), "{rendered}");
+}
+
+#[test]
+fn failed_recovery_write_keeps_the_unconfirmed_mutation_error() {
+    let path = tmp("rotate-recovery-fails.json");
+    exhaust_recovery_names(&path, "unconfirmed");
+    let endpoint = serve_status_json_once(
+        "202 Accepted",
+        r#"{"id":"vk_1","name":"svc","token":"bbk_unconfirmed","expires_at":7}"#,
+    );
+    let client = Client::new(&endpoint, "token", Tls::default()).unwrap();
+    let err = cmd_keys_rotate(&client, "vk_1", true, Some(&path)).unwrap_err();
+    assert_keeps_primary_and_recovery_failure(
+        &err,
+        &["key rotation not confirmed", "do not retry blindly"],
+    );
+
+    let path = tmp("create-recovery-fails.json");
+    exhaust_recovery_names(&path, "unconfirmed");
+    let endpoint = serve_json_once(CREATE_VK_1);
+    let client = Client::new(&endpoint, "token", Tls::default()).unwrap();
+    let err = cmd_keys_create(&client, &bare_create_args(), true, Some(&path)).unwrap_err();
+    assert_keeps_primary_and_recovery_failure(
+        &err,
+        &["key creation not confirmed", "do not retry blindly"],
+    );
+}
+
+#[test]
+fn failed_recovery_write_keeps_the_stale_rotation_refusal() {
+    let current: RotatedKeyView = serde_json::from_str(
+        r#"{"id":"vk_1","name":"svc","token":"bbk_current","rotation":{"generation":"2","count":"2"}}"#,
+    )
+    .unwrap();
+    for (tag, stale) in [
+        (
+            "stale-gen-1",
+            r#"{"id":"vk_1","name":"svc","token":"bbk_stale","rotation":{"generation":"1","count":"1"}}"#,
+        ),
+        (
+            "stale-unknown-gen",
+            r#"{"id":"vk_1","name":"svc","token":"bbk_stale"}"#,
+        ),
+    ] {
+        let path = tmp("stale-recovery-fails.json");
+        let mut sink = SecretSink::open(&path).unwrap();
+        save_rotated_credential(&current, Some(&mut sink), false).unwrap();
+        drop(sink);
+        exhaust_recovery_names(&path, tag);
+        let stale: RotatedKeyView = serde_json::from_str(stale).unwrap();
+        let mut sink = SecretSink::open(&path).unwrap();
+        let err = save_rotated_credential(&stale, Some(&mut sink), true).unwrap_err();
+        assert_keeps_primary_and_recovery_failure(
+            &err,
+            &["refusing to overwrite", "preserved newer credential"],
+        );
+        assert_eq!(saved_json(&path)["token"], "bbk_current");
     }
 }

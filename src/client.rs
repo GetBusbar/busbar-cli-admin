@@ -493,7 +493,7 @@ impl Client {
     /// Attach a caller-supplied `Idempotency-Key` header to mutating requests (and `plugins
     /// inspect`) so uncertain mutations (including `keys create` and `keys rotate`) can be safely
     /// replayed with identical request bytes to recover the original response within the gateway's
-    /// replay window.
+    /// replay window. Key revoke and delete accept the header but are never replayed.
     pub fn with_idempotency_key(mut self, key: &str) -> Result<Self> {
         anyhow::ensure!(
             is_valid_idempotency_key(key),
@@ -523,19 +523,31 @@ impl Client {
         Ok(self)
     }
 
-    fn uncertain_mutation_context(&self) -> &'static str {
-        if self.idempotency_key.is_some() {
-            "mutation outcome is uncertain; retry with the same --idempotency-key and identical request bytes to replay the original response within the gateway's replay window, or inspect gateway state first"
-        } else {
-            "mutation outcome is uncertain; inspect gateway state before retrying; do not retry blindly"
-        }
+    fn uncertain_mutation_context(&self, method: &Method, rel: &str) -> String {
+        format!(
+            "mutation outcome is uncertain; {}",
+            self.retry_guidance(method, rel)
+        )
     }
 
-    fn undecodable_mutation_context(&self) -> &'static str {
-        if self.idempotency_key.is_some() {
-            "gateway acknowledged the operation, but its response could not be decoded; retry with the same --idempotency-key and identical request bytes to replay the original response within the gateway's replay window, or inspect gateway state first"
+    fn undecodable_mutation_context(&self, method: &Method, rel: &str) -> String {
+        format!(
+            "gateway acknowledged the operation, but its response could not be decoded; {}",
+            self.retry_guidance(method, rel)
+        )
+    }
+
+    /// The gateway accepts an `Idempotency-Key` on key revoke and delete but keeps no replay
+    /// receipt for either, so only the other mutations may promise the original response.
+    fn retry_guidance(&self, method: &Method, rel: &str) -> &'static str {
+        if self.idempotency_key.is_none() {
+            "inspect gateway state before retrying; do not retry blindly"
+        } else if method == Method::DELETE {
+            "a delete is not replayed by --idempotency-key; reread the key first, and guard any retry with --if-match"
+        } else if rel.ends_with("/revoke") {
+            "a revoke is not replayed by --idempotency-key, but a revoke is idempotent; repeat it, or reread the key to confirm"
         } else {
-            "gateway acknowledged the operation, but its response could not be decoded; inspect gateway state before retrying; do not retry blindly"
+            "retry with the same --idempotency-key and identical request bytes to replay the original response within the gateway's replay window, or inspect gateway state first"
         }
     }
 
@@ -553,6 +565,7 @@ impl Client {
         &self,
         mut req: RequestBuilder,
         mutation: bool,
+        rel: &str,
     ) -> Result<(Response, Method, std::time::Instant)> {
         if mutation {
             if let Some(key) = &self.idempotency_key {
@@ -573,7 +586,7 @@ impl Client {
             let uncertain = mutation && !e.is_connect() && !e.is_builder();
             let error = self.transport_error(e);
             if uncertain {
-                error.context(self.uncertain_mutation_context())
+                error.context(self.uncertain_mutation_context(&method, rel))
             } else {
                 error
             }
@@ -587,7 +600,7 @@ impl Client {
         mutation: bool,
         rel: &str,
     ) -> Result<(Response, std::time::Instant)> {
-        let (resp, method, deadline) = self.execute_raw(req, mutation)?;
+        let (resp, method, deadline) = self.execute_raw(req, mutation, rel)?;
         let status = resp.status();
         let resp = self
             .check_status(resp, &method, rel, mutation, deadline)
@@ -595,7 +608,7 @@ impl Client {
                 // A 5xx (often a proxy's 502/504) can follow a mutation the gateway already
                 // committed; only a 4xx is a definite refusal.
                 if mutation && status.is_server_error() {
-                    error.context(self.uncertain_mutation_context())
+                    error.context(self.uncertain_mutation_context(&method, rel))
                 } else {
                     error
                 }
@@ -689,7 +702,7 @@ impl Client {
                     if committed_conflict_op {
                         return Err(anyhow!(
                             "gateway returned {status}; response body withheld because it may contain credentials; {}",
-                            self.uncertain_mutation_context()
+                            self.uncertain_mutation_context(method, rel)
                         ));
                     }
                 }
@@ -697,7 +710,7 @@ impl Client {
                     if mutation || committed_conflict_op {
                         return Err(anyhow!(
                             "gateway returned {status}; response body withheld because it may contain credentials; {}",
-                            self.uncertain_mutation_context()
+                            self.uncertain_mutation_context(method, rel)
                         ));
                     }
                 }
@@ -798,8 +811,9 @@ impl Client {
     }
 
     /// Classify a 409 `Error` envelope carrying `mutation_applied` (by `error.reason`, or by
-    /// `error.code` when not carrying `MutationAppliedError` discriminator fields) as a committed
-    /// mutation across mutating endpoints. All text rendered to the operator is fixed.
+    /// `error.code` when not carrying `MutationAppliedError` discriminator fields) or the reason
+    /// `idempotency_replayed` as a committed mutation across mutating endpoints. All text rendered
+    /// to the operator is fixed.
     fn committed_reason_conflict(body: &[u8], method: &Method, rel: &str) -> Option<&'static str> {
         #[derive(Deserialize)]
         struct ReasonEnvelope {
@@ -823,7 +837,8 @@ impl Client {
             || value.resource.is_some()
             || value.recovery.is_some()
             || value.credential_recoverable.is_some();
-        let is_committed = reason == Some("mutation_applied")
+        // `idempotency_replayed`: applied before a restart, and its one-time secret is gone.
+        let is_committed = matches!(reason, Some("mutation_applied" | "idempotency_replayed"))
             || (code == "mutation_applied" && !has_applied_envelope_fields);
         if !is_committed {
             return None;
@@ -989,7 +1004,7 @@ impl Client {
         expected_status: StatusCode,
     ) -> Result<ExpectedOutcome<T>> {
         let is_post = method == Method::POST;
-        let mut req = self.http.request(method, self.url(rel));
+        let mut req = self.http.request(method.clone(), self.url(rel));
         if let Some(b) = body {
             req = req.json(b);
         } else if is_post {
@@ -998,8 +1013,8 @@ impl Client {
         let (resp, deadline) = self.execute_allowing_unexpected_status(req, true, rel)?;
         let status = resp.status();
         if status == expected_status {
-            let value =
-                Self::decode(resp, deadline).context(self.undecodable_mutation_context())?;
+            let value = Self::decode(resp, deadline)
+                .with_context(|| self.undecodable_mutation_context(&method, rel))?;
             Ok(ExpectedOutcome::Confirmed(value))
         } else {
             let decoded = Self::decode(resp, deadline).ok();
@@ -1018,7 +1033,7 @@ impl Client {
     ) -> Result<(T, HeaderMap)> {
         let req = self
             .http
-            .request(method, self.url(rel))
+            .request(method.clone(), self.url(rel))
             .timeout(LARGE_TRANSFER_TIMEOUT)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(reqwest::blocking::Body::from(bytes::Bytes::from_owner(
@@ -1036,7 +1051,7 @@ impl Client {
         let value = if !mutation {
             decoded?
         } else {
-            decoded.context(self.undecodable_mutation_context())?
+            decoded.with_context(|| self.undecodable_mutation_context(&method, rel))?
         };
         Ok((value, headers))
     }

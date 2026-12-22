@@ -420,7 +420,9 @@ static SECRET_WRITTEN_TO_STDERR: std::sync::atomic::AtomicBool =
 
 fn main() {
     if let Err(e) = run() {
-        if SECRET_WRITTEN_TO_STDERR.load(std::sync::atomic::Ordering::SeqCst) {
+        if SECRET_WRITTEN_TO_STDERR.load(std::sync::atomic::Ordering::SeqCst)
+            && e.downcast_ref::<SummaryOutputFailed>().is_some()
+        {
             let _ = write_stderr_line_bounded(format_args!(
                 "error: credential delivered to stderr; summary output failed"
             ));
@@ -1060,27 +1062,49 @@ fn cmd_keys_create(
             if let Some(rec) = err.downcast_ref::<client::RecoveredMutationError>() {
                 if let client::MutationRecovery::Created(created) = &rec.recovery {
                     if rec.partial_create {
-                        let saved = save_credential(created, sink.as_mut(), has_idempotency_key)?;
-                        if let Some(out) = summary_out {
-                            out.with_writer(|w| {
+                        // The key exists: every outcome below keeps the partial-create error.
+                        let saved = match save_created_credential(
+                            created,
+                            sink.as_mut(),
+                            has_idempotency_key,
+                        ) {
+                            Ok(saved) => saved,
+                            Err(e) => anyhow::bail!(
+                                "{err}; saving the already-minted primary credential failed: {e:#}"
+                            ),
+                        };
+                        let summary = match summary_out {
+                            None => Ok(()),
+                            Some(out) => out.with_writer(|w| {
                                 write_created(created, json, saved, w)
                                     .and_then(|()| w.flush().map_err(Into::into))
-                                    .map_err(|e| summary_failure(e, saved, has_idempotency_key))
-                            })?;
-                        }
-                        if let Some(path) = saved {
-                            anyhow::bail!(
+                            }),
+                        };
+                        match (saved, summary) {
+                            (Some(path), Ok(())) => anyhow::bail!(
                                 "{err}; already-minted primary credential was saved to {}",
                                 path.display()
-                            );
+                            ),
+                            (Some(path), Err(e)) => anyhow::bail!(
+                                "{err}; already-minted primary credential was saved to {}; the summary could not be written: {e:#}",
+                                path.display()
+                            ),
+                            (None, Ok(())) => anyhow::bail!(
+                                "{err}; already-minted primary credential was written above"
+                            ),
+                            (None, Err(e)) => anyhow::bail!(
+                                "{err}; {:#}",
+                                summary_failure(e, None, has_idempotency_key)
+                            ),
                         }
-                        anyhow::bail!("{err}; already-minted primary credential was written above");
                     } else if let Some(s) = sink.as_mut() {
-                        if let Some(recovery_path) = s.write_recovery(created, "unconfirmed")? {
-                            anyhow::bail!(
+                        match s.write_recovery(created, "unconfirmed") {
+                            Ok(Some(recovery_path)) => anyhow::bail!(
                                 "{err}; any response material was saved to private recovery file {}",
                                 recovery_path.display()
-                            );
+                            ),
+                            Ok(None) => {}
+                            Err(e) => anyhow::bail!("{err}; {RECOVERY_WRITE_FAILED}: {e:#}"),
                         }
                     }
                 }
@@ -1088,16 +1112,20 @@ fn cmd_keys_create(
             return Err(err);
         }
     };
-    let saved = save_credential(&created, sink.as_mut(), has_idempotency_key)?;
+    let saved = save_created_credential(&created, sink.as_mut(), has_idempotency_key)?;
     match summary_out {
         None => Ok(()),
-        Some(out) => out.with_writer(|w| {
-            write_created(&created, json, saved, w)
-                .and_then(|()| w.flush().map_err(Into::into))
-                .map_err(|e| summary_failure(e, saved, has_idempotency_key))
-        }),
+        Some(out) => out
+            .with_writer(|w| {
+                write_created(&created, json, saved, w).and_then(|()| w.flush().map_err(Into::into))
+            })
+            .map_err(|e| summary_failure(e, saved, has_idempotency_key)),
     }
 }
+
+/// Introduces a failed recovery write; always follows the error it must not replace.
+const RECOVERY_WRITE_FAILED: &str =
+    "saving the response material to a private recovery file also failed";
 
 /// Context for a failure to deliver a credential the gateway has already minted or rotated:
 /// the mutation is committed, so the error must say so rather than look like a refusal.
@@ -1893,7 +1921,8 @@ impl<'a> SecretSink<'a> {
         }
     }
 
-    fn read_existing_rotated_metadata(&self) -> Option<(String, Option<u128>)> {
+    /// The credential document already at the target, or `None` when there is no readable one.
+    fn read_existing_credential(&self) -> Option<CredentialDocument> {
         let directory = self.directory.as_ref()?;
         let target = self.target.as_ref()?;
         let file = {
@@ -1935,19 +1964,7 @@ impl<'a> SecretSink<'a> {
         {
             return None;
         }
-        #[derive(serde::Deserialize)]
-        struct ExistingRotated {
-            #[serde(default)]
-            id: Option<String>,
-            #[serde(default)]
-            rotation: Option<client::KeyRotationView>,
-        }
-        let existing: ExistingRotated = serde_json::from_slice(&buf).ok()?;
-        let id = existing.id?;
-        let generation = existing
-            .rotation
-            .and_then(|rot| parse_decimal_u128(&rot.generation));
-        Some((id, generation))
+        serde_json::from_slice(&buf).ok().map(CredentialDocument)
     }
 
     fn write_recovery<T: serde::Serialize>(
@@ -2960,6 +2977,97 @@ fn write_credential_line(
     }
 }
 
+/// A parsed mint or rotate view whose strings are wiped on drop.
+struct CredentialDocument(serde_json::Value);
+
+impl Drop for CredentialDocument {
+    fn drop(&mut self) {
+        wipe_json(&mut self.0);
+    }
+}
+
+impl CredentialDocument {
+    fn id(&self) -> Option<&str> {
+        self.0.get("id")?.as_str()
+    }
+
+    fn is_rotated(&self) -> bool {
+        self.0.get("rotation").is_some_and(|r| !r.is_null())
+    }
+
+    fn generation(&self) -> Option<u128> {
+        parse_decimal_u128(self.0.get("rotation")?.get("generation")?.as_str()?)
+    }
+
+    /// The named credential field; the views spell "none" as absent, `null`, `""` or `[]`.
+    fn credential(&self, field: &str) -> Option<&serde_json::Value> {
+        self.0.get(field).filter(|value| match value {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => !s.is_empty(),
+            serde_json::Value::Array(items) => !items.is_empty(),
+            _ => true,
+        })
+    }
+
+    fn holds_same_credentials(&self, other: &Self) -> bool {
+        SECRET_FIELDS
+            .iter()
+            .all(|field| self.credential(field) == other.credential(field))
+    }
+}
+
+/// Refuse to replace the credential at the target: the incoming response goes to a private
+/// recovery file, and a failure to write that file is reported after the refusal.
+fn refuse_overwrite<T: serde::Serialize>(
+    sink: &mut SecretSink<'_>,
+    view: &T,
+    tag: &str,
+    refusal: &str,
+) -> anyhow::Error {
+    let target = sink.path;
+    match sink.write_recovery(view, tag) {
+        Ok(Some(recovery_path)) => anyhow::anyhow!(
+            "{refusal}; preserved newer credential at {} and wrote stale replay to {}",
+            target.display(),
+            recovery_path.display()
+        ),
+        Ok(None) => anyhow::anyhow!("{refusal}"),
+        Err(e) => anyhow::anyhow!(
+            "{refusal}; preserved newer credential at {}; {RECOVERY_WRITE_FAILED}: {e:#}",
+            target.display()
+        ),
+    }
+}
+
+/// Save a minted key to the secret sink. A mint is the first credential a key id ever has, so a
+/// target already holding a rotated or different credential for the same id is newer than this
+/// replayed response and is kept.
+fn save_created_credential<'a>(
+    created: &CreatedKeyView,
+    secret_to: Option<&mut SecretSink<'a>>,
+    has_idempotency_key: bool,
+) -> Result<Option<&'a Path>> {
+    let Some(sink) = secret_to else {
+        return Ok(None);
+    };
+    if let Some(existing) = sink.read_existing_credential() {
+        if existing.id() == Some(created.id.as_str()) {
+            let incoming = serde_json::to_value(created)
+                .map(CredentialDocument)
+                .context(undelivered_credential_context(has_idempotency_key))?;
+            if existing.is_rotated() || !existing.holds_same_credentials(&incoming) {
+                let refusal = format!(
+                    "refusing to overwrite the credential for key {} at {} with a replayed key creation response",
+                    created.id,
+                    sink.path.display()
+                );
+                return Err(refuse_overwrite(sink, created, "stale-create", &refusal));
+            }
+        }
+    }
+    save_credential(created, Some(sink), has_idempotency_key)
+}
+
 /// Save `view` to the secret sink, if any. A failure says the change is already committed.
 fn save_credential<'a, T: serde::Serialize>(
     view: &T,
@@ -2991,40 +3099,25 @@ fn save_rotated_credential<'a>(
         .rotation
         .as_ref()
         .and_then(|rot| parse_decimal_u128(&rot.generation));
-    if let Some((existing_id, existing_gen_opt)) = sink.read_existing_rotated_metadata() {
-        if existing_id == rotated.id {
-            if let Some(existing_gen) = existing_gen_opt {
+    if let Some(existing) = sink.read_existing_credential() {
+        if existing.id() == Some(rotated.id.as_str()) {
+            if let Some(existing_gen) = existing.generation() {
+                let id = &rotated.id;
+                let target = sink.path.display();
                 match incoming_gen {
                     Some(new_gen) if new_gen < existing_gen => {
-                        let recovery =
-                            sink.write_recovery(rotated, &format!("stale-gen-{new_gen}"))?;
-                        let target_display = sink.path.display();
-                        if let Some(recovery_path) = recovery {
-                            anyhow::bail!(
-                                "refusing to overwrite newer rotation generation {existing_gen} for key {} at {target_display} with older replayed generation {new_gen}; preserved newer credential at {target_display} and wrote stale replay to {}",
-                                rotated.id,
-                                recovery_path.display()
-                            );
-                        }
-                        anyhow::bail!(
-                            "refusing to overwrite newer rotation generation {existing_gen} for key {} at {target_display} with older replayed generation {new_gen}",
-                            rotated.id
+                        let refusal = format!(
+                            "refusing to overwrite newer rotation generation {existing_gen} for key {id} at {target} with older replayed generation {new_gen}"
                         );
+                        let tag = format!("stale-gen-{new_gen}");
+                        return Err(refuse_overwrite(sink, rotated, &tag, &refusal));
                     }
                     None => {
-                        let recovery = sink.write_recovery(rotated, "stale-unknown-gen")?;
-                        let target_display = sink.path.display();
-                        if let Some(recovery_path) = recovery {
-                            anyhow::bail!(
-                                "refusing to overwrite rotation generation {existing_gen} for key {} at {target_display} with a response missing rotation generation; preserved newer credential at {target_display} and wrote replay to {}",
-                                rotated.id,
-                                recovery_path.display()
-                            );
-                        }
-                        anyhow::bail!(
-                            "refusing to overwrite rotation generation {existing_gen} for key {} at {target_display} with a response missing rotation generation",
-                            rotated.id
+                        let refusal = format!(
+                            "refusing to overwrite rotation generation {existing_gen} for key {id} at {target} with a response missing rotation generation"
                         );
+                        let tag = "stale-unknown-gen";
+                        return Err(refuse_overwrite(sink, rotated, tag, &refusal));
                     }
                     _ => {}
                 }
@@ -3042,11 +3135,22 @@ fn summary_failure(
 ) -> anyhow::Error {
     match saved {
         None => error.context(undelivered_credential_context(has_idempotency_key)),
-        Some(path) => error.context(format!(
+        Some(path) => error.context(SummaryOutputFailed(path.to_path_buf())),
+    }
+}
+
+/// Marks an error where the credential was delivered and only the summary was lost.
+#[derive(Debug)]
+struct SummaryOutputFailed(std::path::PathBuf);
+
+impl std::fmt::Display for SummaryOutputFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
             "the gateway committed the change and the credential was written to {}; only the \
              summary output failed",
-            path.display()
-        )),
+            self.0.display()
+        )
     }
 }
 
@@ -3059,7 +3163,7 @@ fn render_created(
     out: &mut dyn Write,
 ) -> Result<()> {
     let shared = secret_to.as_ref().is_some_and(|s| s.shares_stdout);
-    let saved = save_credential(created, secret_to, false)?;
+    let saved = save_created_credential(created, secret_to, false)?;
     if shared {
         return Ok(());
     }
@@ -3249,11 +3353,13 @@ fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -
             if let Some(rec) = err.downcast_ref::<client::RecoveredMutationError>() {
                 if let client::MutationRecovery::Rotated(rotated) = &rec.recovery {
                     if let Some(s) = sink.as_mut() {
-                        if let Some(recovery_path) = s.write_recovery(rotated, "unconfirmed")? {
-                            anyhow::bail!(
+                        match s.write_recovery(rotated, "unconfirmed") {
+                            Ok(Some(recovery_path)) => anyhow::bail!(
                                 "{err}; recovered response written to private file {}",
                                 recovery_path.display()
-                            );
+                            ),
+                            Ok(None) => {}
+                            Err(e) => anyhow::bail!("{err}; {RECOVERY_WRITE_FAILED}: {e:#}"),
                         }
                     }
                 }
@@ -3264,11 +3370,11 @@ fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -
     let saved = save_rotated_credential(&rotated, sink.as_mut(), has_idempotency_key)?;
     match summary_out {
         None => Ok(()),
-        Some(out) => out.with_writer(|w| {
-            write_rotated(&rotated, json, saved, w)
-                .and_then(|()| w.flush().map_err(Into::into))
-                .map_err(|e| summary_failure(e, saved, has_idempotency_key))
-        }),
+        Some(out) => out
+            .with_writer(|w| {
+                write_rotated(&rotated, json, saved, w).and_then(|()| w.flush().map_err(Into::into))
+            })
+            .map_err(|e| summary_failure(e, saved, has_idempotency_key)),
     }
 }
 

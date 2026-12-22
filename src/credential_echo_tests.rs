@@ -715,3 +715,59 @@ fn truncated_or_oversized_409_warns_uncertain_for_every_mutating_endpoint() {
         assert!(!rendered.contains("nothing changed"), "{rendered}");
     }
 }
+
+#[test]
+fn replayed_secret_conflict_is_reported_as_already_applied() {
+    // Applied before a gateway restart: the once-shown secret cannot be answered again.
+    let replayed = serde_json::json!({
+        "code": "BUSBAR-0409",
+        "error": {
+            "code": "conflict", "reason": "idempotency_replayed", "message": CANARY,
+            "request_id": "req_1", "retryable": false, "details": {}
+        }
+    });
+    for (rotate, committed) in [
+        (false, "committed key creation"),
+        (true, "committed key rotation"),
+    ] {
+        let endpoint = serve_status("409 Conflict", replayed.to_string());
+        let client = client(&endpoint).with_idempotency_key("op-1").unwrap();
+        let error = if rotate {
+            client.rotate_key("vk_1").unwrap_err()
+        } else {
+            client.create_key(&mint_request()).unwrap_err()
+        };
+        assert_no_canary("replayed secret conflict", &error);
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains(committed), "{rendered}");
+        assert!(rendered.contains("unrecoverable"), "{rendered}");
+        assert!(!rendered.contains("uncertain"), "{rendered}");
+        assert!(!rendered.contains("same --idempotency-key"), "{rendered}");
+    }
+}
+
+#[test]
+fn uncertain_revoke_and_delete_never_promise_a_replay() {
+    for (status, body) in [("503 Service Unavailable", ""), ("200 OK", "{")] {
+        let endpoint = serve_status(status, body);
+        let revoke = client(&endpoint)
+            .with_idempotency_key("op-1")
+            .unwrap()
+            .revoke_key("vk_1")
+            .unwrap_err();
+        let rendered = format!("{revoke:#}");
+        assert!(!rendered.contains("replay the original"), "{rendered}");
+        assert!(rendered.contains("a revoke is idempotent"), "{rendered}");
+    }
+
+    let endpoint = serve_status("503 Service Unavailable", "");
+    let delete = client(&endpoint)
+        .with_idempotency_key("op-1")
+        .unwrap()
+        .delete_key("vk_1")
+        .unwrap_err();
+    let rendered = format!("{delete:#}");
+    assert!(rendered.contains("outcome is uncertain"), "{rendered}");
+    assert!(!rendered.contains("replay the original"), "{rendered}");
+    assert!(rendered.contains("--if-match"), "{rendered}");
+}

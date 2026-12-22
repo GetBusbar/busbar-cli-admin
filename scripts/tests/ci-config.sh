@@ -61,6 +61,20 @@ ruby -rpsych -e '
     nil
   end
 
+  # The public mirror publishes: it must wait for every check job, and none of them may fail softly.
+  check_mirror = lambda do |doc|
+    mirror = doc["mirror"]
+    return "mirror job missing" unless mirror.is_a?(Hash)
+    needs = mirror["needs"].is_a?(Array) ? mirror["needs"] : []
+    awaited = needs.map { |n| n.is_a?(Hash) ? (n["optional"] ? nil : n["job"]) : n }
+    %w[rust-check rust-fips-check ci-pool-tags].each do |job|
+      return "mirror does not wait for #{job} (needs: #{mirror["needs"].inspect})" unless awaited.include?(job)
+      return "#{job} job missing" unless doc[job].is_a?(Hash)
+      return "#{job} sets allow_failure, so mirror would run after it fails" if doc[job]["allow_failure"]
+    end
+    nil
+  end
+
   expected_cache_paths = [
     ".cargo-home/registry/index/",
     ".cargo-home/registry/cache/",
@@ -119,6 +133,30 @@ ruby -rpsych -e '
     abort "FAIL: #{err}"
   end
 
+  if (err = check_mirror.call(doc))
+    abort "FAIL: #{err}"
+  end
+
+  # Negative controls: mirror with no needs, with one check job missing or optional, or behind a
+  # check job that may fail must be rejected.
+  no_needs = Psych.safe_load(File.read(ARGV[0]))
+  no_needs["mirror"]["needs"] = []
+  abort "FAIL: mirror guard failed to reject empty needs" unless check_mirror.call(no_needs)
+
+  %w[rust-check rust-fips-check ci-pool-tags].each do |job|
+    missing_need = Psych.safe_load(File.read(ARGV[0]))
+    missing_need["mirror"]["needs"].delete(job)
+    abort "FAIL: mirror guard failed to reject needs without #{job}" unless check_mirror.call(missing_need)
+
+    optional_need = Psych.safe_load(File.read(ARGV[0]))
+    optional_need["mirror"]["needs"].map! { |n| n == job ? { "job" => job, "optional" => true } : n }
+    abort "FAIL: mirror guard failed to reject optional #{job}" unless check_mirror.call(optional_need)
+  end
+
+  soft_check = Psych.safe_load(File.read(ARGV[0]))
+  soft_check["rust-check"]["allow_failure"] = true
+  abort "FAIL: mirror guard failed to reject allow_failure on rust-check" unless check_mirror.call(soft_check)
+
   # Negative controls: deleting rust-check cache or altering rust-fips-check cache key/paths must fail.
   no_rust_cache = Psych.safe_load(File.read(ARGV[0]))
   no_rust_cache["rust-check"].delete("cache")
@@ -165,7 +203,21 @@ ruby -rpsych -e '
 
   block_timeout_retry = Psych.safe_load("---\ndefault:\n  retry:\n    max: 2\n    when:\n      - runner_system_failure\n      - stuck_or_timeout_failure\n")
   abort "FAIL: retry guard failed to reject block-style stuck_or_timeout_failure" unless check_retry.call(block_timeout_retry)
+
+  {
+    "default" => ["job_execution_timeout"],
+    "rust-check" => "job_execution_timeout",
+    "rust-fips-check" => ["runner_system_failure", "job_execution_timeout"],
+    "ci-pool-tags" => ["script_failure"]
+  }.each do |name, reasons|
+    disallowed_retry = Psych.safe_load(File.read(ARGV[0]))
+    disallowed_retry[name]["retry"] = { "max" => 2, "when" => reasons }
+    abort "FAIL: retry guard failed to reject #{name} retry on #{reasons.inspect}" unless check_retry.call(disallowed_retry)
+  end
 ' "$CI" || fail=1
+
+# The committed release trust list says only what it enrolls.
+bash "$ROOT/scripts/tests/allowed-signers.sh" "$ROOT/release/allowed_signers" || refuse "release/allowed_signers is inconsistent"
 
 # FIPS positive gate: CI must compile and test the real FIPS-only feature set.
 grep -Fq -- "cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings" "$CI" || refuse "CI does not run clippy on the FIPS-only feature set"

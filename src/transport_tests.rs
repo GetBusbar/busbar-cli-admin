@@ -1568,6 +1568,36 @@ allow-git=[]
         "[dependencies]\nfoo = \"1\"\nbar = { version = \"2.0\" }\n"
     )
     .unwrap());
+
+    // Dependency tables written as dotted keys or inline tables, at any legal position.
+    for (version, wildcard) in [("*", true), ("1", false)] {
+        for manifest in [
+            "dependencies.foo = \"V\"\n",
+            "dependencies = { foo = \"V\" }\n",
+            "dependencies = { foo = { version = \"V\" } }\n",
+            "dependencies.foo.version = \"V\"\n",
+            "dependencies.\"foo.bar\" = \"V\"\n",
+            "[target.'cfg(unix)']\ndependencies.foo = \"V\"\n",
+            "[target.'cfg(unix)']\nbuild-dependencies = { foo = \"V\" }\n",
+            "[workspace]\ndependencies.foo = \"V\"\n",
+            "[workspace.dependencies]\nfoo = \"V\"\n",
+        ] {
+            let manifest = manifest.replace('V', version);
+            assert_eq!(
+                manifest_has_wildcard_dependency(&manifest),
+                Ok(wildcard),
+                "{manifest}"
+            );
+        }
+    }
+    assert_eq!(
+        manifest_has_wildcard_dependency("[package.metadata]\nfoo = \"*\"\n"),
+        Ok(false)
+    );
+    assert_eq!(
+        manifest_has_wildcard_dependency("[package.metadata.dependencies]\nfoo = \"*\"\n"),
+        Ok(false)
+    );
 }
 
 #[test]

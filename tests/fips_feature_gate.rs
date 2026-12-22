@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #![forbid(unsafe_code)]
 
-//! NC-4a negative control: proves that enabling both `fips` and `non-fips` features fails at
-//! compile time with the mutual-exclusion `compile_error!`, and that enabling neither also fails.
-//!
-//! Runs completely offline in `CARGO_TARGET_TMPDIR` against `src/tls.rs`'s real feature gate
-//! (included verbatim into a minimal scratch crate) so it never compiles `aws-lc-fips-sys` or
-//! touches the network, while also asserting the real `Cargo.toml` feature table wires `default`,
-//! `non-fips`, and `fips` cleanly without unconditional `rustls/aws_lc_rs`.
+//! Offline compile-time gate tests for `fips` / `non-fips` mutual exclusion in `src/tls.rs`,
+//! `build.rs`, and `Cargo.toml` feature wiring (runs in `CARGO_TARGET_TMPDIR` via `rustc`).
 
 use std::fs;
 use std::path::Path;
@@ -86,7 +81,7 @@ fn nc4a_fips_and_non_fips_are_mutually_exclusive_at_compile_time() {
         );
     }
 
-    // Negative control NC-4a: both `fips` and `non-fips` MUST fail with `mutually exclusive`.
+    // Enabling both `fips` and `non-fips` must fail with `mutually exclusive`.
     let both = run_rustc(&["feature=\"fips\"", "feature=\"non-fips\""]);
     let both_err = String::from_utf8_lossy(&both.stderr);
     assert!(
@@ -156,8 +151,8 @@ fn nc4a_fips_and_non_fips_are_mutually_exclusive_at_compile_time() {
         );
     }
 
-    // M2 negative controls: renamed dependencies and per-dependency tables (normal, target, build)
-    // must all be caught by package identity rather than manifest spelling.
+    // Renamed dependencies and per-dependency tables (normal, target, build) must be caught
+    // by package identity rather than manifest spelling.
     let cases = [
         (
             "renamed-inline",

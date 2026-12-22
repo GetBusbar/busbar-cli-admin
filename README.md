@@ -186,9 +186,11 @@ If the gateway returns HTTP 200 with `"applied": false`, the command exits with 
 
 These commands accept `--idempotency-key <KEY>` (`1..=128` characters from `[A-Za-z0-9._:-]`): `keys create`, `keys rotate`, `keys revoke`, `keys delete`, `config apply`, `plugins install`, `plugins inspect` and `plugins reload`.
 
-A transport interruption, a truncated body or a `5xx` response can leave a mutation's outcome uncertain. This matters most for `keys create` and `keys rotate`, whose credentials are shown only once. To recover, re-run the command with the same `--idempotency-key` and **identical request bytes**. The gateway then replays the original settled response, as long as it is still in the replay window (about 10 minutes; secret replay is process-local). If the original attempt never settled, there is no response to replay.
+A transport interruption, a truncated body or a `5xx` response can leave a mutation's outcome uncertain. This matters most for `keys create` and `keys rotate`, whose credentials are shown only once. To recover, re-run the command with the same `--idempotency-key` and **identical request bytes**. The gateway then replays the original settled response, as long as it is still in the replay window (about 10 minutes; secret replay is process-local). If the original attempt never settled, there is no response to replay. If the gateway restarted after it applied a `keys create` or `keys rotate`, a replay gets `409` because the secret can't be shown again. The CLI then reports the change as committed.
 
+- **`keys revoke` and `keys delete`:** the gateway accepts the key but never replays these commands. A revoke is idempotent, so you can repeat it. Before you repeat a delete, check the key with `keys get` and pass its `etag` as `--if-match`.
 - **`config apply`:** keep the input file unchanged across retries.
+- **`keys create` with `--output-secret-to`:** if the file already holds a rotated or different credential for the same key, a replayed `keys create` keeps that file, saves the replayed response to a private `.busbar-recovery-stale-create-*` file next to it, and exits `1`.
 - **`keys create`:** with `--idempotency-key`, use deterministic grant flags only. That means no grant flags (zero plane access) or explicit `--grant FIELD=ITEM` flags. The CLI refuses the discovery-based shorthands (`--allow-all`, `--no-pools`, `--allowed-pool`) before sending anything. This way, replay never depends on `GET /kinds` being available or the plane catalog staying the same.
 
 ### JSON output
@@ -223,7 +225,7 @@ The CLI prepares the `--output-secret-to` target before it mints or rotates a ke
 
 **Allowed targets.** The CLI refuses symlinks and non-regular final paths. Inherited `/dev/fd/N` sinks are still supported and keep their existing access settings.
 
-**Shared sinks.** If an inherited sink is the same as stdout, the CLI skips the separate summary. If it is the same as stderr, optional warnings are suppressed so a successful run prints exactly one credential JSON document; if summary output fails after the credential has already been written to stderr, the CLI still emits a single fixed error line (`error: credential delivered to stderr; summary output failed`) and exits 1 so callers do not mistake the failure for a refused mint. Sinks are compared by device/inode pair, so the CLI can't always tell when two different device nodes feed the same terminal. On Windows, a timed-out stdout write on a stalled non-disk pipe cannot synchronously interrupt an in-flight `WriteFile`, so treat a timeout diagnostic as possibly delivered and inspect gateway state before retrying.
+**Shared sinks.** If an inherited sink is the same as stdout, the CLI skips the separate summary. If it is the same as stderr, optional warnings are suppressed so a successful run prints exactly one credential JSON document; if summary output fails after the credential has already been written to stderr, the CLI still emits a single fixed error line (`error: credential delivered to stderr; summary output failed`) and exits 1 so callers do not mistake the failure for a refused mint. Any other error, such as a mint that is missing a requested issued credential, is printed in full after the credential JSON. Sinks are compared by device/inode pair, so the CLI can't always tell when two different device nodes feed the same terminal. On Windows, a timed-out stdout write on a stalled non-disk pipe cannot synchronously interrupt an in-flight `WriteFile`, so treat a timeout diagnostic as possibly delivered and inspect gateway state before retrying.
 
 **Directory handling.** On Unix, file operations are relative to the directory the CLI opened before sending the gateway request. Retargeting a parent symlink or renaming the directory therefore doesn't redirect publication or cleanup. The CLI uses search-only directory handles where available. Other platforms and older kernels may also need read permission on the directory. On non-Unix platforms, the parent is resolved once, and that directory and its ancestors must stay in place for the whole command.
 
@@ -240,7 +242,7 @@ To remove a leftover lock:
 2. Keep those writers from restarting until removal is complete.
 3. Remove the lock. A recorded PID is only a hint about who held it.
 
-**Recovery files.** A crash can leave a `.busbar-secret-PID-N` staging file behind. If writing the output fails, the CLI keeps the recovery file and reports where it is. If the directory moved, it reports the directory's original identity instead. A failed write can leave the file incomplete, so check it before you use the credential.
+**Recovery files.** A crash can leave a `.busbar-secret-PID-N` staging file behind. If writing the output fails, the CLI keeps the recovery file and reports where it is. If the directory moved, it reports the directory's original identity instead. A failed write can leave the file incomplete, so check it before you use the credential. Responses the CLI could not confirm, and stale replays, go to `.busbar-recovery-*` files; if that write fails too, the error reports both failures.
 
 ### Limits
 

@@ -397,11 +397,8 @@ fn captured_client_hello() -> Vec<u8> {
     hello
 }
 
-/// Owner ruling (4 Dec 2026): the CLI uses Engine's crypto provider and policy (AWS-LC), so it
-/// offers Engine's hybrid post-quantum key exchange first: X25519MLKEM768, SecP256r1MLKEM768,
-/// SecP384r1MLKEM1024, then the classical X25519, P-256, P-384 and P-521. Its first key share is
-/// X25519MLKEM768, so a PQ-capable gateway or proxy negotiates ML-KEM with no extra round trip. A
-/// `fips` build offers SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519MLKEM768, P-384 and P-256.
+/// Verifies ClientHello offers Engine's hybrid PQ groups in policy order
+/// (default: X25519MLKEM768 first; `fips`: SecP256r1MLKEM768 first).
 #[test]
 fn the_client_hello_offers_hybrid_post_quantum_key_exchange_first() {
     #[cfg(not(feature = "fips"))]
@@ -413,10 +410,8 @@ fn the_client_hello_offers_hybrid_post_quantum_key_exchange_first() {
     assert_eq!(first_share, Some(expected[0]), "the first key share");
 }
 
-/// ring has no ML-KEM (rustls deprecates its provider for that), and it is not Engine's provider:
-/// it must be in no build of the CLI, on any target, with any feature. Cargo.lock may still list it
-/// (a weak `ring?/...` feature of rustls-webpki keeps it there, rust-lang/cargo#10801), so this asks
-/// cargo for the build graph itself.
+/// Ensures `ring` never enters the compiled build graph (Cargo.lock may retain an inactive weak
+/// feature entry via rustls-webpki, rust-lang/cargo#10801).
 #[test]
 fn ring_is_in_no_build_of_the_cli() {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -669,6 +664,8 @@ type TomlTable = std::collections::BTreeMap<String, TomlVal>;
 struct TomlParser<'a> {
     src: &'a [u8],
     pos: usize,
+    /// Every assignment `parse_document` read, under its full key path with quoted dots kept.
+    entries: Vec<(Vec<String>, TomlVal)>,
 }
 
 impl<'a> TomlParser<'a> {
@@ -676,6 +673,7 @@ impl<'a> TomlParser<'a> {
         Self {
             src: input.as_bytes(),
             pos: 0,
+            entries: Vec::new(),
         }
     }
 
@@ -915,6 +913,7 @@ impl<'a> TomlParser<'a> {
         let mut sections: std::collections::BTreeMap<String, TomlTable> =
             std::collections::BTreeMap::new();
         let mut current = String::new();
+        let mut current_path: Vec<String> = Vec::new();
         let mut aot_seq = 0usize;
         loop {
             self.skip_ws_and_comments();
@@ -937,6 +936,7 @@ impl<'a> TomlParser<'a> {
                 } else {
                     current = parts.join(".");
                 }
+                current_path = parts;
                 sections.entry(current.clone()).or_default();
                 self.skip_inline_ws();
                 if matches!(self.peek(), Some(b'#')) {
@@ -953,6 +953,8 @@ impl<'a> TomlParser<'a> {
                 self.skip_inline_ws();
                 self.expect(b'=')?;
                 let val = self.parse_value()?;
+                let path = current_path.iter().cloned().chain(parts).collect();
+                self.entries.push((path, val.clone()));
                 let table = sections.entry(current.clone()).or_default();
                 if table.insert(key.clone(), val).is_some() {
                     return Err(format!("duplicate TOML key `{current}.{key}`"));
@@ -1180,41 +1182,46 @@ fn check_source_allowed(source: Option<&str>, policy: &DenyPolicy) -> bool {
     false
 }
 
-fn manifest_has_wildcard_dependency(raw: &str) -> Result<bool, String> {
-    let sections = TomlParser::new(raw).parse_document()?;
-    let is_star = |v: &TomlVal| matches!(v, TomlVal::Str(s) if s.trim() == "*");
-    for (sec, table) in &sections {
-        let is_dotted_dep = sec.contains("dependencies.")
-            || sec.contains("dev-dependencies.")
-            || sec.contains("build-dependencies.");
-        let is_dep_section = is_dotted_dep
-            || sec == "dependencies"
-            || sec == "dev-dependencies"
-            || sec == "build-dependencies"
-            || sec.ends_with(".dependencies")
-            || sec.ends_with(".dev-dependencies")
-            || sec.ends_with(".build-dependencies");
-        if !is_dep_section {
-            continue;
-        }
-        if is_dotted_dep {
-            if table.get("version").is_some_and(is_star) {
-                return Ok(true);
-            }
-            continue;
-        }
-        for (key, val) in table {
-            if is_star(val) && (!key.contains('.') || key.ends_with(".version")) {
-                return Ok(true);
-            }
-            if let TomlVal::Table(inner) = val {
-                if inner.get("version").is_some_and(is_star) {
-                    return Ok(true);
-                }
-            }
-        }
+/// Whether `path` is where Cargo reads a dependency's version requirement: `<table>.<name>` or
+/// `<table>.<name>.version`, at the root, under `target.<spec>` or under `workspace`.
+fn is_dependency_version(path: &[&str]) -> bool {
+    let table = match path {
+        ["target", _, rest @ ..] | ["workspace", rest @ ..] => rest,
+        root => root,
+    };
+    matches!(
+        table,
+        [
+            "dependencies" | "dev-dependencies" | "build-dependencies",
+            _
+        ] | [
+            "dependencies" | "dev-dependencies" | "build-dependencies",
+            _,
+            "version"
+        ]
+    )
+}
+
+fn holds_wildcard_dependency<'v>(path: &mut Vec<&'v str>, val: &'v TomlVal) -> bool {
+    match val {
+        TomlVal::Str(s) => s.trim() == "*" && is_dependency_version(path),
+        TomlVal::Table(inner) => inner.iter().any(|(key, val)| {
+            path.push(key);
+            let found = holds_wildcard_dependency(path, val);
+            path.pop();
+            found
+        }),
+        _ => false,
     }
-    Ok(false)
+}
+
+fn manifest_has_wildcard_dependency(raw: &str) -> Result<bool, String> {
+    let mut parser = TomlParser::new(raw);
+    parser.parse_document()?;
+    Ok(parser.entries.iter().any(|(path, val)| {
+        let mut path = path.iter().map(String::as_str).collect();
+        holds_wildcard_dependency(&mut path, val)
+    }))
 }
 
 /// Enforces every section of `deny.toml` (`[licenses]`, `[bans]`, `[sources]`) directly during
@@ -1258,11 +1265,8 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
         }
     }
 
-    // Evaluate [sources], [licenses], [bans].deny/wrappers/features/multiple-versions on the
-    // exact compiled dependency graph (via `cargo tree --edges normal,build,dev`, covering
-    // workspace dev-dependencies compiled by `cargo test` while excluding unactivated weak
-    // optional deps such as `rustls-webpki`'s `ring?/alloc`) paired with `cargo metadata --locked`
-    // for BOTH default and FIPS-only feature sets.
+    // Evaluate [sources], [licenses], and [bans] against the compiled graph (`cargo tree` +
+    // `cargo metadata --locked`) for both default and FIPS-only feature sets.
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let feature_sets: &[&[&str]] = &[&[], &["--no-default-features", "--features", "fips"]];
     for extra in feature_sets {
@@ -1351,6 +1355,17 @@ fn deny_toml_policy_is_enforced_across_all_builds() {
             .collect();
         let resolve = &meta["resolve"];
         let root_id = resolve["root"].as_str().expect("resolve.root");
+        // [bans].wildcards again, on the requirements Cargo itself resolved.
+        for dep in packages[root_id]["dependencies"]
+            .as_array()
+            .expect("root package dependencies")
+        {
+            assert!(
+                !dep["source"].is_string() || dep["req"] != "*",
+                "wildcard dependency requirement: {}",
+                dep["name"]
+            );
+        }
         let nodes: std::collections::BTreeMap<&str, &serde_json::Value> = resolve["nodes"]
             .as_array()
             .expect("resolve.nodes")
@@ -1576,6 +1591,36 @@ allow-git=[]
         "[dependencies]\nfoo = \"1\"\nbar = { version = \"2.0\" }\n"
     )
     .unwrap());
+
+    // Dependency tables written as dotted keys or inline tables, at any legal position.
+    for (version, wildcard) in [("*", true), ("1", false)] {
+        for manifest in [
+            "dependencies.foo = \"V\"\n",
+            "dependencies = { foo = \"V\" }\n",
+            "dependencies = { foo = { version = \"V\" } }\n",
+            "dependencies.foo.version = \"V\"\n",
+            "dependencies.\"foo.bar\" = \"V\"\n",
+            "[target.'cfg(unix)']\ndependencies.foo = \"V\"\n",
+            "[target.'cfg(unix)']\nbuild-dependencies = { foo = \"V\" }\n",
+            "[workspace]\ndependencies.foo = \"V\"\n",
+            "[workspace.dependencies]\nfoo = \"V\"\n",
+        ] {
+            let manifest = manifest.replace('V', version);
+            assert_eq!(
+                manifest_has_wildcard_dependency(&manifest),
+                Ok(wildcard),
+                "{manifest}"
+            );
+        }
+    }
+    assert_eq!(
+        manifest_has_wildcard_dependency("[package.metadata]\nfoo = \"*\"\n"),
+        Ok(false)
+    );
+    assert_eq!(
+        manifest_has_wildcard_dependency("[package.metadata.dependencies]\nfoo = \"*\"\n"),
+        Ok(false)
+    );
 }
 
 #[test]
@@ -1768,7 +1813,7 @@ fn plane_grant_fields_stops_on_repeated_cursor() {
             body.len(),
             body
         );
-        // Accept up to 2 requests — the client must abort on the 2nd response without looping.
+        // Accept up to 2 requests: the client must abort on the 2nd response without looping.
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
             requests_bg.fetch_add(1, Ordering::SeqCst);
@@ -1822,9 +1867,7 @@ fn idempotency_key_validation_and_mutation_header_semantics() {
         );
     }
 
-    // Valid key must ride on mutating requests (POST /keys/{id}/rotate) and NOT on read-only
-    // requests (GET /info, GET /kinds?category=plane), and an uncertain 5xx must advise replay
-    // with the same --idempotency-key.
+    // Valid key rides on mutations only (not GETs); uncertain 5xx advises same-key replay.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
@@ -2827,7 +2870,7 @@ fn mutation_rejects_mismatched_key_id_missing_issued_kind_and_unexpected_2xx() {
         format!("http://{address}")
     }
 
-    // M1: get_key / revoke_key / rotate_key reject mismatched key id.
+    // get_key / revoke_key / rotate_key reject mismatched key id.
     let mismatch_get = r#"{"id":"vk_other","name":"n"}"#;
     let ep = serve_raw_once(format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2868,7 +2911,7 @@ fn mutation_rejects_mismatched_key_id_missing_issued_kind_and_unexpected_2xx() {
         "mismatched rotation must carry recovery payload for file preservation"
     );
 
-    // M2: requested issued kind missing despite valid primary token fails partial-success with recovery.
+    // Missing requested issued kind with valid primary token fails partial-success with recovery.
     let partial_create = r#"{"id":"vk_1","name":"n","token":"bbk_primary","issued":[]}"#;
     let ep = serve_raw_once(format!(
         "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2900,7 +2943,7 @@ fn mutation_rejects_mismatched_key_id_missing_issued_kind_and_unexpected_2xx() {
         "partial create must preserve minted primary token"
     );
 
-    // M3: unexpected 202 Accepted on create_key / config_apply is classified as unconfirmed.
+    // Unexpected 202 Accepted on create_key / config_apply is classified as unconfirmed.
     let accepted_create = r#"{"id":"vk_1","name":"n","token":"bbk_202_token"}"#;
     let ep = serve_raw_once(format!(
         "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

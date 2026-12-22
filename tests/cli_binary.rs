@@ -350,3 +350,117 @@ fn list_commands_report_more_pages_notice_when_next_cursor_is_present() {
 
     server.join().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn partial_create_error_survives_a_stderr_sink_and_a_closed_stdout() {
+    use std::process::Stdio;
+
+    const PARTIAL: &str = r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"created_at":0,"token":"bbk_partial","expires_at":7}"#;
+    let (endpoint, server) =
+        spawn_http_sequence_status(vec![("201 Created", PARTIAL), ("201 Created", PARTIAL)]);
+    for closed_stdout in [false, true] {
+        let stdout = if closed_stdout {
+            let (read_fd, write_fd) = nix::unistd::pipe().unwrap();
+            drop(read_fd);
+            Stdio::from(write_fd)
+        } else {
+            Stdio::piped()
+        };
+        let out = Command::new(env!("CARGO_BIN_EXE_busbar-admin"))
+            .env("BUSBAR_ADMIN_TOKEN", "adm")
+            .args([
+                "--endpoint",
+                &endpoint,
+                "keys",
+                "create",
+                "svc",
+                "--issue",
+                "sigv4",
+                "--output-secret-to",
+                "/dev/fd/2",
+            ])
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "closed_stdout={closed_stdout}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let (json, error) = stderr
+            .split_once("error: ")
+            .expect("an error line must follow the credential JSON");
+        let doc: serde_json::Value =
+            serde_json::from_str(json).expect("stderr must begin with the credential JSON");
+        assert_eq!(doc["token"], "bbk_partial");
+        assert!(
+            error.contains("requested issued credential(s) (sigv4) were missing"),
+            "closed_stdout={closed_stdout}: {error}"
+        );
+        assert!(
+            !error.contains("credential delivered to stderr; summary output failed"),
+            "closed_stdout={closed_stdout}: {error}"
+        );
+        assert!(!error.contains("bbk_partial"), "{error}");
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn replayed_create_keeps_the_rotated_credential_in_the_output_file() {
+    let (endpoint, server) = spawn_http_sequence_status(vec![
+        (
+            "201 Created",
+            r#"{"id":"vk_1","name":"svc","token":"bbk_created","expires_at":7}"#,
+        ),
+        (
+            "200 OK",
+            r#"{"id":"vk_1","name":"svc","state":"active","enabled":true,"token":"bbk_rotated","expires_at":8,"rotation":{"generation":"1","rotated_at":1,"count":"1"}}"#,
+        ),
+        (
+            "201 Created",
+            r#"{"id":"vk_1","name":"svc","token":"bbk_created","expires_at":7}"#,
+        ),
+    ]);
+    let dir = std::env::temp_dir().join(format!("busbar-create-replay-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("cred.json");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_busbar-admin"))
+            .env("BUSBAR_ADMIN_TOKEN", "adm")
+            .args(["--endpoint", &endpoint, "--output-secret-to"])
+            .arg(&target)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let create = ["--idempotency-key", "mint-1", "keys", "create", "svc"];
+    for args in [&create[..], &["keys", "rotate", "vk_1"][..]] {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let replay = run(&create);
+    server.join().unwrap();
+    let saved = std::fs::read_to_string(&target).unwrap();
+    let recovered = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".busbar-recovery-stale-create-")
+        })
+        .count();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let stderr = String::from_utf8_lossy(&replay.stderr);
+    assert_eq!(replay.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("refusing to overwrite"), "{stderr}");
+    assert!(!stderr.contains("bbk_"), "{stderr}");
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["token"], "bbk_rotated");
+    assert_eq!(recovered, 1);
+}

@@ -11,7 +11,7 @@ workflow:
     - if: '$CI_COMMIT_TAG'
     - if: '$CI_PIPELINE_SOURCE == "web"'
 
-stages: [check]
+stages: [check, publish]
 
 default:
   tags: ["native"] # ordinary fmt, build, lint, tests: class native (Mac host), run once
@@ -95,10 +95,10 @@ ci-pool-tags:
 
 # Scrubbed one-way GitHub mirror (GetBusbar public org only, fail-closed; OpenBao ci-kv role github-mirror / github-mirror-tag).
 mirror:
-  stage: check
+  stage: publish
   tags: [native]
   timeout: 6h
-  needs: []
+  needs: [rust-check, rust-fips-check, ci-pool-tags] # publish only what passed every check
   cache: []
   resource_group: github-mirror
   rules:

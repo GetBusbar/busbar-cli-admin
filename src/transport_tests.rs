@@ -1010,11 +1010,24 @@ struct DenyPolicy {
 fn parse_deny_toml(raw: &str) -> Result<DenyPolicy, String> {
     let sections = TomlParser::new(raw).parse_document()?;
     for sec in sections.keys() {
-        if !matches!(sec.as_str(), "licenses" | "bans" | "sources") {
+        if !matches!(sec.as_str(), "advisories" | "licenses" | "bans" | "sources") {
             return Err(format!(
                 "unsupported or unenforced deny.toml section [{sec}]"
             ));
         }
+    }
+    let advisories = sections
+        .get("advisories")
+        .ok_or_else(|| "deny.toml missing [advisories] section".to_string())?;
+    for key in advisories.keys() {
+        if !matches!(key.as_str(), "version" | "ignore") {
+            return Err(format!(
+                "unsupported/unenforced [advisories].{key} in deny.toml"
+            ));
+        }
+    }
+    if !matches!(advisories.get("ignore"), Some(TomlVal::Array(_))) {
+        return Err("deny.toml missing [advisories].ignore array".to_string());
     }
     let licenses = sections
         .get("licenses")
@@ -1486,6 +1499,9 @@ fn deny_toml_policy_evaluators_reject_violations() {
     // Compact/reformatted TOML (no spaces around `=`, single quotes, inline arrays) must parse
     // identically without silently dropping any rule, and malformed entries must fail closed.
     let compact = r#"
+[advisories]
+version=2
+ignore=[]
 [licenses]
 allow=['MIT',"Apache-2.0"]
 [bans]
@@ -1521,8 +1537,12 @@ allow-git=[]
         "empty [bans].features deny list must fail closed"
     );
     assert!(
-        parse_deny_toml(&format!("{compact}\n[advisories]\nignore=[]\n")).is_err(),
+        parse_deny_toml(&format!("{compact}\n[output]\nfeature-depth=1\n")).is_err(),
         "unenforced section in deny.toml must fail closed"
+    );
+    assert!(
+        parse_deny_toml(&compact.replace("ignore=[]", "unknown=[]")).is_err(),
+        "unsupported key in [advisories] must fail closed"
     );
 
     // Sources: crates.io allowed; git and unknown registries refused.

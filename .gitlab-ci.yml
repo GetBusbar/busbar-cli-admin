@@ -1,0 +1,123 @@
+workflow:
+  rules:
+    - if: '$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/' # owner directive #50: exact release semver tags only (archive/*, v1-experiment, and every other tag never)
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\/.+)$/' # owner directive #50: branch pushes only on dev, qa, main and the merge train
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "qa" || $CI_COMMIT_BRANCH == "main"' # dev and promotions get the same checks regardless of default branch
+    - if: '$CI_COMMIT_BRANCH =~ /^train\/.+$/' # merge train branches get the same checks
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+
+stages: [check, publish]
+
+default:
+  tags: ["native"] # ordinary fmt, build, lint, tests: class native (Mac host), run once
+  interruptible: true
+  retry: { max: 2, when: [runner_system_failure, scheduler_failure] } # no timeout retries: a hung test would wait out the job timeout three times
+
+variables:
+  GIT_DEPTH: "1"
+
+# Runner class tag templates.
+.tag-linux:
+  tags: ["linux"]
+
+.tag-native:
+  tags: ["native"]
+
+rust-check:
+  variables:
+    DISPATCH_JOB_SIZE: M # native compile job: honest host RAM admission charge
+  cache:
+    key:
+      prefix: cargo
+      files: [Cargo.lock]
+    paths:
+      - .cargo-home/registry/index/
+      - .cargo-home/registry/cache/
+      - .cargo-home/git/db/
+  before_script:
+    - . scripts/ci/rust-setup.sh
+  stage: check
+  script:
+    - bash scripts/tests/ci-config.sh
+    - rustc --version
+    - cargo fmt --check
+    - cargo clippy --locked --all-targets -- -D warnings # clippy checks every target; cargo test compiles and runs them
+    - cargo test --locked
+    - bash scripts/ci/cargo-deny-check.sh
+    - bash scripts/tests/qualify-artifacts.sh
+    - bash scripts/tests/release-retry.sh
+    - bash scripts/tests/release-staged.sh
+    - bash scripts/tests/integration.sh
+    - bash scripts/tests/release-upstream.sh
+
+# Real FIPS-only build & provider test gate (runs on Linux where cmake/go for aws-lc-fips-sys live).
+rust-fips-check:
+  extends: .tag-linux
+  variables:
+    DISPATCH_JOB_SIZE: M
+  cache:
+    key:
+      prefix: cargo-fips
+      files: [Cargo.lock]
+    paths:
+      - .cargo-home/registry/index/
+      - .cargo-home/registry/cache/
+      - .cargo-home/git/db/
+  before_script:
+    - . scripts/ci/rust-setup.sh
+    - . scripts/ci/go-setup.sh
+  stage: check
+  script:
+    - rustc --version
+    - cargo clippy --locked --no-default-features --features fips --all-targets -- -D warnings
+    - cargo test --locked --no-default-features --features fips
+
+# All jobs use clean base runner tags (native, linux).
+ci-pool-tags:
+  stage: check
+  extends: .tag-native
+  interruptible: true
+  script:
+    - |
+      awk '
+        /^\.tag-native:/ { tmpl = 1; next }
+        /^[^[:space:]#]/ { tmpl = 0 }
+        tmpl && /^  tags: \["native"\]/ { tmpl_ok = 1 }
+        /^ci-pool-tags:/ { guard = 1; next }
+        guard && /^  extends: \.tag-native$/ { uses = 1 }
+        END { if (!tmpl_ok || !uses) { print "ci-pool-tags requires the native pool"; exit 1 } }
+      ' .gitlab-ci.yml
+    - bash scripts/ci/check-pool-tags.sh .gitlab-ci.yml
+
+# Scrubbed one-way GitHub mirror (GetBusbar public org only, fail-closed; OpenBao ci-kv role github-mirror / github-mirror-tag).
+mirror:
+  stage: publish
+  tags: [native]
+  timeout: 6h
+  needs: [rust-check, rust-fips-check, ci-pool-tags] # publish only what passed every check
+  cache: []
+  resource_group: github-mirror
+  rules:
+    - if: '$CI_PROJECT_ROOT_NAMESPACE != "GetBusbar" || $CI_PROJECT_NAMESPACE != "GetBusbar"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG == null && $CI_COMMIT_BRANCH == "dev"'
+      variables: {RELEASE_KIND: dev}
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG == null && $CI_COMMIT_BRANCH == "qa"'
+      variables: {RELEASE_KIND: qa}
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG == null && $CI_COMMIT_BRANCH == "main"'
+      variables: {RELEASE_KIND: main}
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/'
+      variables: {RELEASE_KIND: final}
+    - when: never
+  environment: {name: github, action: access}
+  id_tokens:
+    BUSBAR_REACH_ID_TOKEN: {aud: "https://iam.googleapis.com/projects/281421083798/locations/global/workloadIdentityPools/gitlab/providers/ci-vault-reach"}
+    BUSBAR_BAO_ID_TOKEN: {aud: "https://vault.deploy.forge.example/v1/auth/gitlab-ci-kv"}
+  variables: {DISPATCH_REUSE: "off", GIT_DEPTH: "0", DISPATCH_JOB_SIZE: XL}
+  script:
+    - sh scripts/ci/mirror.sh

@@ -1,11 +1,15 @@
 # Dependency policy for GetBusbar/busbar-cli-admin (`busbar-admin`).
-# Enforces single-crypto-module hygiene (AWS-LC via aws-lc-rs only; no ring, chacha20,
-# quinn, RustCrypto, OpenSSL, or native-tls), allowed SPDX licenses, and crates.io-only sources.
+# Enforces RustSec advisory scanning, single-crypto-module hygiene (AWS-LC via aws-lc-rs only;
+# no ring, chacha20, quinn, RustCrypto, OpenSSL, or native-tls), allowed SPDX licenses, and
+# crates.io-only sources.
 #
-# Every section below ([licenses], [bans], [sources]) is parsed and enforced directly during
-# `cargo test --locked` (in CI and `scripts/qualify-release.sh`, without requiring `cargo-deny`
-# or an external advisory database) by `transport_tests::deny_toml_policy_is_enforced_across_all_builds`,
-# and remains valid `cargo-deny` configuration for `cargo deny check bans licenses sources`.
+# [advisories] is enforced in CI via `scripts/ci/cargo-deny-check.sh` (`cargo deny check advisories
+# bans licenses sources`). [licenses], [bans], and [sources] are also parsed and enforced directly
+# during `cargo test --locked` by `transport_tests::deny_toml_policy_is_enforced_across_all_builds`.
+
+[advisories]
+version = 2
+ignore = []
 
 [licenses]
 version = 2

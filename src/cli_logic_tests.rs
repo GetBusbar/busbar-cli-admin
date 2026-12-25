@@ -3219,8 +3219,8 @@ fn list_keys_hooks_plugins_pagination_and_cycle_detection() {
     let replies = vec![
         r#"{"items":[{"id":"vk_1","name":"k1","state":"active","enabled":true,"created_at":1}],"next_cursor":"c2"}"#,
         r#"{"items":[{"id":"vk_2","name":"k2","state":"active","enabled":true,"created_at":2}],"next_cursor":null}"#,
-        r#"{"items":[{"name":"h1","kind":"pre","transport":{"kind":"http"},"prompt":false,"global":true}],"next_cursor":"hc2"}"#,
-        r#"{"items":[{"name":"h2","kind":"post","transport":{"kind":"http"},"prompt":false,"global":false}],"next_cursor":null}"#,
+        r#"{"items":[{"name":"h1","kind":"pre","transport":{"kind":"http"},"prompt":"user","global":true}],"next_cursor":"hc2"}"#,
+        r#"{"items":[{"name":"h2","kind":"post","transport":{"kind":"http"},"prompt":"user","global":false}],"next_cursor":null}"#,
         r#"{"items":[{"name":"p1","type":"store","loader":"builtin"}],"next_cursor":"pc2"}"#,
         r#"{"items":[{"name":"p2","type":"store","loader":"dynamic"}],"next_cursor":null}"#,
         // Cycle detection test: repeated cursor on keys list --all.

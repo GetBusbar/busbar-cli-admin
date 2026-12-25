@@ -257,6 +257,35 @@ pub fn is_valid_idempotency_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
+/// Generate a random RFC 4122 UUID v4 suitable for an `Idempotency-Key` header using AWS-LC's
+/// CSPRNG (FIPS-approved under `--features fips`).
+pub fn generate_idempotency_key() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut bytes)
+        .map_err(|_| anyhow!("generating random idempotency key failed"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    ))
+}
+
 /// Validate a quoted Busbar 1.6.0 deployment configuration ETag (`^"dep_[0-9a-f]{32}\.[0-9]+"$`).
 fn is_valid_config_etag(etag: &str) -> bool {
     let Some(inner) = etag
@@ -298,11 +327,47 @@ pub struct Client {
     http: HttpClient,
     endpoint: String,
     idempotency_key: Option<HeaderValue>,
+    idempotency_key_auto: bool,
     if_match: Option<HeaderValue>,
     /// The loopback addresses `localhost` was pinned to for cleartext `http://` (asserted by tests
     /// so the trust-boundary wiring in `Client::new` cannot silently regress).
     #[cfg(test)]
     loopback_pin: Option<[std::net::SocketAddr; 2]>,
+}
+
+/// Maximum number of pages followed by `--all` list commands.
+const MAX_LIST_PAGES: usize = 1000;
+/// Maximum byte length of a pagination cursor returned by the gateway.
+const MAX_LIST_CURSOR_BYTES: usize = 4096;
+/// Cumulative wall-clock budget across all pages of a `--all` list command.
+const MAX_LIST_ALL_BUDGET: Duration = Duration::from_secs(300);
+
+/// Query parameters for `GET /api/v1/admin/keys`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ListKeysQuery<'a> {
+    pub enabled: Option<bool>,
+    pub prefix: Option<&'a str>,
+    pub group: Option<&'a str>,
+    pub limit: Option<u32>,
+    pub cursor: Option<&'a str>,
+    pub include: Option<&'a str>,
+}
+
+/// Pagination query parameters for `GET /api/v1/admin/hooks` and `GET /api/v1/admin/plugins`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ListPageQuery<'a> {
+    pub limit: Option<u32>,
+    pub cursor: Option<&'a str>,
+}
+
+fn validate_list_limit(limit: Option<u32>) -> Result<()> {
+    if let Some(n) = limit {
+        anyhow::ensure!(
+            (1..=1000).contains(&n),
+            "--limit must be between 1 and 1000 (got {n})"
+        );
+    }
+    Ok(())
 }
 
 /// TCP + TLS connect deadline so dead or blackholed gateways fail predictably without starving
@@ -484,6 +549,7 @@ impl Client {
             http,
             endpoint,
             idempotency_key: None,
+            idempotency_key_auto: false,
             if_match: None,
             #[cfg(test)]
             loopback_pin: pinned,
@@ -502,12 +568,27 @@ impl Client {
         let value = HeaderValue::from_str(key)
             .context("--idempotency-key contains characters invalid for an HTTP header")?;
         self.idempotency_key = Some(value);
+        self.idempotency_key_auto = false;
         Ok(self)
     }
 
-    /// Whether the caller configured an `Idempotency-Key` header for replayable requests.
-    pub fn has_idempotency_key(&self) -> bool {
-        self.idempotency_key.is_some()
+    /// Attach an automatically generated `Idempotency-Key` header for a replayable mutation when
+    /// the caller did not supply `--idempotency-key`.
+    pub fn with_auto_idempotency_key(mut self, key: &str) -> Result<Self> {
+        self = self.with_idempotency_key(key)?;
+        self.idempotency_key_auto = true;
+        Ok(self)
+    }
+
+    /// The configured `Idempotency-Key` header value, if any (caller-supplied or auto-generated).
+    pub fn idempotency_key(&self) -> Option<&str> {
+        self.idempotency_key.as_ref().and_then(|v| v.to_str().ok())
+    }
+
+    /// Whether the caller explicitly passed `--idempotency-key` (as opposed to an auto-generated
+    /// key).
+    pub fn has_explicit_idempotency_key(&self) -> bool {
+        self.idempotency_key.is_some() && !self.idempotency_key_auto
     }
 
     /// Attach a caller-supplied `If-Match` ETag header to mutating requests that support
@@ -539,15 +620,18 @@ impl Client {
 
     /// The gateway accepts an `Idempotency-Key` on key revoke and delete but keeps no replay
     /// receipt for either, so only the other mutations may promise the original response.
-    fn retry_guidance(&self, method: &Method, rel: &str) -> &'static str {
-        if self.idempotency_key.is_none() {
-            "inspect gateway state before retrying; do not retry blindly"
-        } else if method == Method::DELETE {
-            "a delete is not replayed by --idempotency-key; reread the key first, and guard any retry with --if-match"
-        } else if rel.ends_with("/revoke") {
-            "a revoke is not replayed by --idempotency-key, but a revoke is idempotent; repeat it, or reread the key to confirm"
-        } else {
-            "retry with the same --idempotency-key and identical request bytes to replay the original response within the gateway's replay window, or inspect gateway state first"
+    fn retry_guidance(&self, method: &Method, rel: &str) -> String {
+        match self.idempotency_key() {
+            None => "inspect gateway state before retrying; do not retry blindly".to_string(),
+            Some(_) if method == Method::DELETE => {
+                "a delete is not replayed by --idempotency-key; reread the key first, and guard any retry with --if-match".to_string()
+            }
+            Some(_) if rel.ends_with("/revoke") => {
+                "a revoke is not replayed by --idempotency-key, but a revoke is idempotent; repeat it, or reread the key to confirm".to_string()
+            }
+            Some(key) => format!(
+                "retry with the same --idempotency-key and identical request bytes (--idempotency-key {key}) to replay the original response within the gateway's replay window, or inspect gateway state first"
+            ),
         }
     }
 
@@ -689,8 +773,10 @@ impl Client {
                             return Err(anyhow!(message));
                         }
                     }
-                    if self.idempotency_key.is_some() {
-                        if let Some(message) = Self::idempotency_conflict(&body, retry_after_secs) {
+                    if let Some(key) = self.idempotency_key() {
+                        if let Some(message) =
+                            Self::idempotency_conflict(&body, retry_after_secs, key)
+                        {
                             return Err(anyhow!(message));
                         }
                     }
@@ -954,7 +1040,11 @@ impl Client {
 
     /// Classify fixed Busbar 1.6.0 `Idempotency-Key` 409 conflict codes from a bounded zeroized
     /// error body without ever echoing server-supplied text.
-    fn idempotency_conflict(body: &[u8], retry_after_secs: Option<u64>) -> Option<String> {
+    fn idempotency_conflict(
+        body: &[u8],
+        retry_after_secs: Option<u64>,
+        key: &str,
+    ) -> Option<String> {
         let value: ConflictEnvelope = serde_json::from_slice(body).ok()?;
         let code = value.error.code.expose();
         let reason = value.error.reason.as_ref().map(Secret::expose);
@@ -964,7 +1054,7 @@ impl Client {
                 None => "wait briefly".to_string(),
             };
             Some(format!(
-                "request with this --idempotency-key is still in flight (409 Conflict); {wait} and retry with the same --idempotency-key and identical request bytes, never a new key"
+                "request with this --idempotency-key is still in flight (409 Conflict); {wait} and retry with the same --idempotency-key and identical request bytes (--idempotency-key {key}), never a new key"
             ))
         } else if reason == Some("idempotency_mismatch") || code == "idempotency_mismatch" {
             Some("this --idempotency-key was already used with different request bytes (409 Conflict); inspect gateway state or choose a new --idempotency-key if starting a different action".to_string())
@@ -1113,9 +1203,105 @@ impl Client {
         self.get("/info")
     }
 
-    /// `GET /api/v1/admin/keys` — one page (default 200). busbar-admin surfaces the first page.
+    /// `GET /api/v1/admin/keys` — one page (default 200).
+    #[cfg(test)]
     pub fn list_keys(&self) -> Result<KeyPage> {
-        self.get("/keys")
+        self.list_keys_with(&ListKeysQuery::default())
+    }
+
+    /// `GET /api/v1/admin/keys` — one page with optional filters, limit, and cursor.
+    pub fn list_keys_with(&self, query: &ListKeysQuery<'_>) -> Result<KeyPage> {
+        validate_list_limit(query.limit)?;
+        self.list_keys_page(query, None)
+    }
+
+    fn list_keys_page(
+        &self,
+        query: &ListKeysQuery<'_>,
+        timeout: Option<Duration>,
+    ) -> Result<KeyPage> {
+        let mut req = self.http.get(self.url("/keys"));
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(enabled) = query.enabled {
+            params.push(("enabled", enabled.to_string()));
+        }
+        if let Some(prefix) = query.prefix {
+            params.push(("prefix", prefix.to_string()));
+        }
+        if let Some(group) = query.group {
+            params.push(("group", group.to_string()));
+        }
+        if let Some(limit) = query.limit {
+            params.push(("limit", limit.to_string()));
+        }
+        if let Some(cursor) = query.cursor.filter(|c| !c.is_empty()) {
+            params.push(("cursor", cursor.to_string()));
+        }
+        if let Some(include) = query.include {
+            params.push(("include", include.to_string()));
+        }
+        if !params.is_empty() {
+            req = req.query(&params);
+        }
+        let (resp, deadline) = self.execute(req, false, "/keys")?;
+        Self::decode(resp, deadline)
+    }
+
+    /// `GET /api/v1/admin/keys` — follow `next_cursor` across all pages.
+    pub fn list_keys_all(&self, query: &ListKeysQuery<'_>) -> Result<KeyPage> {
+        validate_list_limit(query.limit)?;
+        let deadline = std::time::Instant::now() + MAX_LIST_ALL_BUDGET;
+        let mut items = Vec::new();
+        let mut cursor = query.cursor.filter(|c| !c.is_empty()).map(str::to_owned);
+        let mut seen_cursors = std::collections::BTreeSet::new();
+        if let Some(ref initial) = cursor {
+            seen_cursors.insert(initial.clone());
+        }
+        let mut pages = 0usize;
+        loop {
+            anyhow::ensure!(
+                pages < MAX_LIST_PAGES,
+                "GET /keys pagination exceeded {MAX_LIST_PAGES} pages"
+            );
+            pages += 1;
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "GET /keys pagination exceeded {}s cumulative timeout",
+                        MAX_LIST_ALL_BUDGET.as_secs()
+                    )
+                })?;
+            let page_query = ListKeysQuery {
+                cursor: cursor.as_deref(),
+                ..*query
+            };
+            let page =
+                self.list_keys_page(&page_query, Some(remaining.min(DEFAULT_REQUEST_TIMEOUT)))?;
+            items.extend(page.items);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => {
+                    anyhow::ensure!(
+                        next.len() <= MAX_LIST_CURSOR_BYTES,
+                        "GET /keys pagination cursor exceeded {MAX_LIST_CURSOR_BYTES} bytes"
+                    );
+                    anyhow::ensure!(
+                        seen_cursors.insert(next.clone()),
+                        "GET /keys pagination returned a repeated cursor"
+                    );
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Ok(KeyPage {
+            items,
+            next_cursor: None,
+        })
     }
 
     /// `POST /api/v1/admin/keys` — mint a key. Returns the once-shown secret.
@@ -1295,15 +1481,102 @@ impl Client {
 
     /// `GET /api/v1/admin/plugins?type=` — the plugin catalog for one plugin type
     /// (`auth` | `hooks` | `secret` | `store` | `export` | `plane` | `transport`).
+    #[cfg(test)]
     pub fn list_plugins(&self, plugin_type: &str) -> Result<PluginPage> {
-        let (resp, deadline) = self.execute(
-            self.http
-                .get(self.url("/plugins"))
-                .query(&[("type", plugin_type)]),
-            false,
-            "/plugins",
-        )?;
+        self.list_plugins_with(plugin_type, &ListPageQuery::default())
+    }
+
+    /// `GET /api/v1/admin/plugins?type=` — one page with optional limit and cursor.
+    pub fn list_plugins_with(
+        &self,
+        plugin_type: &str,
+        query: &ListPageQuery<'_>,
+    ) -> Result<PluginPage> {
+        validate_list_limit(query.limit)?;
+        self.list_plugins_page(plugin_type, query, None)
+    }
+
+    fn list_plugins_page(
+        &self,
+        plugin_type: &str,
+        query: &ListPageQuery<'_>,
+        timeout: Option<Duration>,
+    ) -> Result<PluginPage> {
+        let mut req = self.http.get(self.url("/plugins"));
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let mut params: Vec<(&str, String)> = vec![("type", plugin_type.to_string())];
+        if let Some(limit) = query.limit {
+            params.push(("limit", limit.to_string()));
+        }
+        if let Some(cursor) = query.cursor.filter(|c| !c.is_empty()) {
+            params.push(("cursor", cursor.to_string()));
+        }
+        req = req.query(&params);
+        let (resp, deadline) = self.execute(req, false, "/plugins")?;
         Self::decode(resp, deadline)
+    }
+
+    /// `GET /api/v1/admin/plugins?type=` — follow `next_cursor` across all pages.
+    pub fn list_plugins_all(
+        &self,
+        plugin_type: &str,
+        query: &ListPageQuery<'_>,
+    ) -> Result<PluginPage> {
+        validate_list_limit(query.limit)?;
+        let deadline = std::time::Instant::now() + MAX_LIST_ALL_BUDGET;
+        let mut items = Vec::new();
+        let mut cursor = query.cursor.filter(|c| !c.is_empty()).map(str::to_owned);
+        let mut seen_cursors = std::collections::BTreeSet::new();
+        if let Some(ref initial) = cursor {
+            seen_cursors.insert(initial.clone());
+        }
+        let mut pages = 0usize;
+        loop {
+            anyhow::ensure!(
+                pages < MAX_LIST_PAGES,
+                "GET /plugins pagination exceeded {MAX_LIST_PAGES} pages"
+            );
+            pages += 1;
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "GET /plugins pagination exceeded {}s cumulative timeout",
+                        MAX_LIST_ALL_BUDGET.as_secs()
+                    )
+                })?;
+            let page_query = ListPageQuery {
+                cursor: cursor.as_deref(),
+                ..*query
+            };
+            let page = self.list_plugins_page(
+                plugin_type,
+                &page_query,
+                Some(remaining.min(DEFAULT_REQUEST_TIMEOUT)),
+            )?;
+            items.extend(page.items);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => {
+                    anyhow::ensure!(
+                        next.len() <= MAX_LIST_CURSOR_BYTES,
+                        "GET /plugins pagination cursor exceeded {MAX_LIST_CURSOR_BYTES} bytes"
+                    );
+                    anyhow::ensure!(
+                        seen_cursors.insert(next.clone()),
+                        "GET /plugins pagination returned a repeated cursor"
+                    );
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Ok(PluginPage {
+            items,
+            next_cursor: None,
+        })
     }
 
     /// `POST /api/v1/admin/plugins` — install a signed plugin tarball (bytes ride as base64;
@@ -1345,8 +1618,92 @@ impl Client {
     }
 
     /// `GET /api/v1/admin/hooks` — the hook registry (a `{items, next_cursor}` page).
+    #[cfg(test)]
     pub fn list_hooks(&self) -> Result<HookPage> {
-        self.get("/hooks")
+        self.list_hooks_with(&ListPageQuery::default())
+    }
+
+    /// `GET /api/v1/admin/hooks` — one page with optional limit and cursor.
+    pub fn list_hooks_with(&self, query: &ListPageQuery<'_>) -> Result<HookPage> {
+        validate_list_limit(query.limit)?;
+        self.list_hooks_page(query, None)
+    }
+
+    fn list_hooks_page(
+        &self,
+        query: &ListPageQuery<'_>,
+        timeout: Option<Duration>,
+    ) -> Result<HookPage> {
+        let mut req = self.http.get(self.url("/hooks"));
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if let Some(limit) = query.limit {
+            params.push(("limit", limit.to_string()));
+        }
+        if let Some(cursor) = query.cursor.filter(|c| !c.is_empty()) {
+            params.push(("cursor", cursor.to_string()));
+        }
+        if !params.is_empty() {
+            req = req.query(&params);
+        }
+        let (resp, deadline) = self.execute(req, false, "/hooks")?;
+        Self::decode(resp, deadline)
+    }
+
+    /// `GET /api/v1/admin/hooks` — follow `next_cursor` across all pages.
+    pub fn list_hooks_all(&self, query: &ListPageQuery<'_>) -> Result<HookPage> {
+        validate_list_limit(query.limit)?;
+        let deadline = std::time::Instant::now() + MAX_LIST_ALL_BUDGET;
+        let mut items = Vec::new();
+        let mut cursor = query.cursor.filter(|c| !c.is_empty()).map(str::to_owned);
+        let mut seen_cursors = std::collections::BTreeSet::new();
+        if let Some(ref initial) = cursor {
+            seen_cursors.insert(initial.clone());
+        }
+        let mut pages = 0usize;
+        loop {
+            anyhow::ensure!(
+                pages < MAX_LIST_PAGES,
+                "GET /hooks pagination exceeded {MAX_LIST_PAGES} pages"
+            );
+            pages += 1;
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "GET /hooks pagination exceeded {}s cumulative timeout",
+                        MAX_LIST_ALL_BUDGET.as_secs()
+                    )
+                })?;
+            let page_query = ListPageQuery {
+                cursor: cursor.as_deref(),
+                ..*query
+            };
+            let page =
+                self.list_hooks_page(&page_query, Some(remaining.min(DEFAULT_REQUEST_TIMEOUT)))?;
+            items.extend(page.items);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => {
+                    anyhow::ensure!(
+                        next.len() <= MAX_LIST_CURSOR_BYTES,
+                        "GET /hooks pagination cursor exceeded {MAX_LIST_CURSOR_BYTES} bytes"
+                    );
+                    anyhow::ensure!(
+                        seen_cursors.insert(next.clone()),
+                        "GET /hooks pagination returned a repeated cursor"
+                    );
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Ok(HookPage {
+            items,
+            next_cursor: None,
+        })
     }
 
     /// `GET /api/v1/admin/kinds?category=plane` — discover every declared plane's `grant_field`

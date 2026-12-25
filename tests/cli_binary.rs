@@ -305,12 +305,16 @@ fn list_commands_report_more_pages_notice_when_next_cursor_is_present() {
     let keys_pop = run(&["keys", "list"]);
     assert!(keys_pop.contains("vk_1"), "{keys_pop}");
     assert!(
-        keys_pop.contains("(more keys available — showing the first page)"),
+        keys_pop.contains(
+            "(more keys available; pass --cursor c2 for the next page, or --all to fetch all pages)"
+        ),
         "{keys_pop}"
     );
     let keys_empty = run(&["keys", "list"]);
     assert!(
-        keys_empty.contains("(no virtual keys on the first page; more keys available)"),
+        keys_empty.contains(
+            "(no virtual keys on this page; pass --cursor c2 for the next page, or --all to fetch all pages)"
+        ),
         "{keys_empty}"
     );
     let keys_last = run(&["keys", "list"]);
@@ -319,12 +323,16 @@ fn list_commands_report_more_pages_notice_when_next_cursor_is_present() {
     let hooks_pop = run(&["hooks", "list"]);
     assert!(hooks_pop.contains("h1"), "{hooks_pop}");
     assert!(
-        hooks_pop.contains("(more hooks available — showing the first page)"),
+        hooks_pop.contains(
+            "(more hooks available; pass --cursor c2 for the next page, or --all to fetch all pages)"
+        ),
         "{hooks_pop}"
     );
     let hooks_empty = run(&["hooks", "list"]);
     assert!(
-        hooks_empty.contains("(no hooks on the first page; more hooks available)"),
+        hooks_empty.contains(
+            "(no hooks on this page; pass --cursor c2 for the next page, or --all to fetch all pages)"
+        ),
         "{hooks_empty}"
     );
     let hooks_last = run(&["hooks", "list"]);
@@ -333,13 +341,16 @@ fn list_commands_report_more_pages_notice_when_next_cursor_is_present() {
     let plugins_pop = run(&["plugins", "list"]);
     assert!(plugins_pop.contains("p1"), "{plugins_pop}");
     assert!(
-        plugins_pop.contains("(more store plugins available — showing the first page)"),
+        plugins_pop.contains(
+            "(more store plugins available; pass --cursor c2 for the next page, or --all to fetch all pages)"
+        ),
         "{plugins_pop}"
     );
     let plugins_empty = run(&["plugins", "list"]);
     assert!(
-        plugins_empty
-            .contains("(no store plugins on the first page; more store plugins available)"),
+        plugins_empty.contains(
+            "(no store plugins on this page; pass --cursor c2 for the next page, or --all to fetch all pages)"
+        ),
         "{plugins_empty}"
     );
     let plugins_last = run(&["plugins", "list"]);

@@ -90,8 +90,8 @@ use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use client::{
-    Client, CreateKeyReq, CreatedKeyView, InfoView, KeyAdminView, KeyView, PlaneGrants, PluginView,
-    RotatedKeyView, Secret, Tls,
+    Client, CreateKeyReq, CreatedKeyView, InfoView, KeyAdminView, KeyView, ListKeysQuery,
+    ListPageQuery, PlaneGrants, PluginView, RotatedKeyView, Secret, Tls,
 };
 
 const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
@@ -296,8 +296,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum KeysCmd {
-    /// List virtual keys (first page).
-    List,
+    /// List virtual keys.
+    List(KeysListArgs),
     /// Mint a new virtual key. The signed token is shown ONCE.
     Create(KeyCreateArgs),
     /// Show one key's metadata (never the secret).
@@ -320,6 +320,44 @@ enum KeysCmd {
         /// The virtual-key id.
         id: String,
     },
+}
+
+#[derive(Args, Default)]
+struct KeysListArgs {
+    /// Fetch all pages by following next_cursor until exhausted.
+    #[arg(long)]
+    all: bool,
+    /// Page size (1..=1000; gateway default 200).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    limit: Option<u32>,
+    /// Opaque continuation cursor from a previous page's next_cursor.
+    #[arg(long)]
+    cursor: Option<String>,
+    /// Filter by enabled state (`true` or `false`).
+    #[arg(long)]
+    enabled: Option<bool>,
+    /// Filter by key-id prefix.
+    #[arg(long)]
+    prefix: Option<String>,
+    /// Filter by bound group.
+    #[arg(long)]
+    group: Option<String>,
+    /// Include additional key states (e.g. `tombstoned` to include hard-deleted keys).
+    #[arg(long)]
+    include: Option<String>,
+}
+
+#[derive(Args, Default)]
+struct ListPageArgs {
+    /// Fetch all pages by following next_cursor until exhausted.
+    #[arg(long)]
+    all: bool,
+    /// Page size (1..=1000; gateway default 200).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    limit: Option<u32>,
+    /// Opaque continuation cursor from a previous page's next_cursor.
+    #[arg(long)]
+    cursor: Option<String>,
 }
 
 #[derive(Args)]
@@ -371,6 +409,8 @@ enum PluginsCmd {
         /// Plugin type: auth | hooks | secret | store | export | plane | transport.
         #[arg(long = "type", value_name = "TYPE", default_value = "store")]
         plugin_type: String,
+        #[command(flatten)]
+        page: ListPageArgs,
     },
     /// Install a signed plugin tarball (.tar.gz). The engine re-verifies the signature.
     Install {
@@ -397,7 +437,7 @@ enum PluginsCmd {
 #[derive(Subcommand)]
 enum HooksCmd {
     /// List registered hooks and their transports.
-    List,
+    List(ListPageArgs),
 }
 
 #[derive(Subcommand)]
@@ -539,6 +579,9 @@ fn run() -> Result<()> {
     let mut c = Client::new(endpoint, &token, tls)?;
     if let Some(key) = idempotency_key {
         c = c.with_idempotency_key(key)?;
+    } else if command_auto_generates_idempotency_key(&cli.command) {
+        let generated = client::generate_idempotency_key()?;
+        c = c.with_auto_idempotency_key(&generated)?;
     }
     if let Some(etag) = if_match {
         c = c.with_if_match(etag)?;
@@ -549,7 +592,7 @@ fn run() -> Result<()> {
     match &cli.command {
         Command::Info => cmd_info(&c, json),
         Command::Keys(k) => match k {
-            KeysCmd::List => cmd_keys_list(&c, json),
+            KeysCmd::List(a) => cmd_keys_list(&c, a, json),
             KeysCmd::Create(a) => cmd_keys_create(&c, a, json, secret_to),
             KeysCmd::Get { id } => cmd_keys_get(&c, id, json),
             KeysCmd::Rotate { id } => cmd_keys_rotate(&c, id, json, secret_to),
@@ -557,7 +600,7 @@ fn run() -> Result<()> {
             KeysCmd::Delete { id } => cmd_keys_delete(&c, id, json),
         },
         Command::Hooks(h) => match h {
-            HooksCmd::List => cmd_hooks_list(&c, json),
+            HooksCmd::List(a) => cmd_hooks_list(&c, a, json),
         },
         Command::Config(cfg) => match cfg {
             ConfigCmd::Version => cmd_config_version(&c, json),
@@ -566,7 +609,7 @@ fn run() -> Result<()> {
             ConfigCmd::Apply { file } => cmd_config_apply(&c, file, json),
         },
         Command::Plugins(p) => match p {
-            PluginsCmd::List { plugin_type } => cmd_plugins_list(&c, plugin_type, json),
+            PluginsCmd::List { plugin_type, page } => cmd_plugins_list(&c, plugin_type, page, json),
             PluginsCmd::Install { tarball, file } => {
                 cmd_plugins_install(&c, tarball, file.as_deref(), json)
             }
@@ -590,6 +633,15 @@ fn command_supports_idempotency_key(cmd: &Command) -> bool {
             | Command::Plugins(
                 PluginsCmd::Install { .. } | PluginsCmd::Inspect { .. } | PluginsCmd::Reload
             )
+    )
+}
+
+fn command_auto_generates_idempotency_key(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Keys(KeysCmd::Create(_) | KeysCmd::Rotate { .. })
+            | Command::Config(ConfigCmd::Apply { .. })
+            | Command::Plugins(PluginsCmd::Install { .. } | PluginsCmd::Reload)
     )
 }
 
@@ -834,14 +886,28 @@ fn write_info(info: &InfoView, json: bool, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-fn cmd_keys_list(c: &Client, json: bool) -> Result<()> {
-    let page = c.list_keys()?;
+fn cmd_keys_list(c: &Client, a: &KeysListArgs, json: bool) -> Result<()> {
+    let query = ListKeysQuery {
+        enabled: a.enabled,
+        prefix: a.prefix.as_deref(),
+        group: a.group.as_deref(),
+        limit: a.limit,
+        cursor: a.cursor.as_deref(),
+        include: a.include.as_deref(),
+    };
+    let page = if a.all {
+        c.list_keys_all(&query)?
+    } else {
+        c.list_keys_with(&query)?
+    };
     if json {
         return print_json(&page);
     }
     if page.items.is_empty() {
-        if page.next_cursor.is_some() {
-            human_println!("(no virtual keys on the first page; more keys available)");
+        if let Some(next) = page.next_cursor.as_deref().filter(|s| !s.is_empty()) {
+            human_println!(
+                "(no virtual keys on this page; pass --cursor {next} for the next page, or --all to fetch all pages)"
+            );
         } else {
             human_println!("no virtual keys");
         }
@@ -866,8 +932,10 @@ fn cmd_keys_list(c: &Client, json: bool) -> Result<()> {
             key_grants_summary(k),
         );
     }
-    if page.next_cursor.is_some() {
-        human_println!("(more keys available — showing the first page)");
+    if let Some(next) = page.next_cursor.as_deref().filter(|s| !s.is_empty()) {
+        human_println!(
+            "(more keys available; pass --cursor {next} for the next page, or --all to fetch all pages)"
+        );
     }
     Ok(())
 }
@@ -1040,7 +1108,7 @@ fn cmd_keys_create(
     // Explicit `--grant FIELD=ITEM` flags are validated directly by `POST /keys`, so neither
     // grantless nor explicit-`--grant` mints require the separate `get_kinds` permission.
     let uses_discovery_shorthand = a.allow_all || a.no_pools || !a.allowed_pools.is_empty();
-    if c.has_idempotency_key() && uses_discovery_shorthand {
+    if c.has_explicit_idempotency_key() && uses_discovery_shorthand {
         anyhow::bail!(
             "--idempotency-key cannot be combined with discovery-dependent flags (--allow-all, --no-pools, --allowed-pool) because GET /kinds outages or catalog changes can block or alter replay; omit grant flags for no access or pass explicit --grant <FIELD>=<ITEM> flags for deterministic replay"
         );
@@ -1055,7 +1123,7 @@ fn cmd_keys_create(
         // Advisory only: an unwritable or stalled stderr must not block the mint.
         let _ = write_stderr_bytes_bounded(Zeroizing::new(warning_buf));
     }
-    let has_idempotency_key = c.has_idempotency_key();
+    let idempotency_key = c.idempotency_key();
     let created = match c.create_key(&req) {
         Ok(created) => created,
         Err(err) => {
@@ -1066,7 +1134,7 @@ fn cmd_keys_create(
                         let saved = match save_created_credential(
                             created,
                             sink.as_mut(),
-                            has_idempotency_key,
+                            idempotency_key,
                         ) {
                             Ok(saved) => saved,
                             Err(e) => anyhow::bail!(
@@ -1094,7 +1162,7 @@ fn cmd_keys_create(
                             ),
                             (None, Err(e)) => anyhow::bail!(
                                 "{err}; {:#}",
-                                summary_failure(e, None, has_idempotency_key)
+                                summary_failure(e, None, idempotency_key)
                             ),
                         }
                     } else if let Some(s) = sink.as_mut() {
@@ -1112,14 +1180,14 @@ fn cmd_keys_create(
             return Err(err);
         }
     };
-    let saved = save_created_credential(&created, sink.as_mut(), has_idempotency_key)?;
+    let saved = save_created_credential(&created, sink.as_mut(), idempotency_key)?;
     match summary_out {
         None => Ok(()),
         Some(out) => out
             .with_writer(|w| {
                 write_created(&created, json, saved, w).and_then(|()| w.flush().map_err(Into::into))
             })
-            .map_err(|e| summary_failure(e, saved, has_idempotency_key)),
+            .map_err(|e| summary_failure(e, saved, idempotency_key)),
     }
 }
 
@@ -1132,16 +1200,15 @@ const RECOVERY_WRITE_FAILED: &str =
 const UNDELIVERED_CREDENTIAL: &str =
     "the gateway committed the change, but its once-shown credential could not be delivered; \
 inspect gateway state before retrying; do not retry blindly";
-const UNDELIVERED_CREDENTIAL_WITH_IDEMPOTENCY_KEY: &str =
-    "the gateway committed the change, but its once-shown credential could not be delivered; \
-retry with the same --idempotency-key and identical request bytes to replay the original \
-response within the gateway's replay window, or inspect gateway state first";
 
-fn undelivered_credential_context(has_idempotency_key: bool) -> &'static str {
-    if has_idempotency_key {
-        UNDELIVERED_CREDENTIAL_WITH_IDEMPOTENCY_KEY
-    } else {
-        UNDELIVERED_CREDENTIAL
+fn undelivered_credential_context(idempotency_key: Option<&str>) -> String {
+    match idempotency_key {
+        Some(key) => format!(
+            "the gateway committed the change, but its once-shown credential could not be delivered; \
+             retry with the same --idempotency-key and identical request bytes (--idempotency-key {key}) \
+             to replay the original response within the gateway's replay window, or inspect gateway state first"
+        ),
+        None => UNDELIVERED_CREDENTIAL.to_string(),
     }
 }
 
@@ -3045,7 +3112,7 @@ fn refuse_overwrite<T: serde::Serialize>(
 fn save_created_credential<'a>(
     created: &CreatedKeyView,
     secret_to: Option<&mut SecretSink<'a>>,
-    has_idempotency_key: bool,
+    idempotency_key: Option<&str>,
 ) -> Result<Option<&'a Path>> {
     let Some(sink) = secret_to else {
         return Ok(None);
@@ -3054,7 +3121,7 @@ fn save_created_credential<'a>(
         if existing.id() == Some(created.id.as_str()) {
             let incoming = serde_json::to_value(created)
                 .map(CredentialDocument)
-                .context(undelivered_credential_context(has_idempotency_key))?;
+                .with_context(|| undelivered_credential_context(idempotency_key))?;
             if existing.is_rotated() || !existing.holds_same_credentials(&incoming) {
                 let refusal = format!(
                     "refusing to overwrite the credential for key {} at {} with a replayed key creation response",
@@ -3065,19 +3132,19 @@ fn save_created_credential<'a>(
             }
         }
     }
-    save_credential(created, Some(sink), has_idempotency_key)
+    save_credential(created, Some(sink), idempotency_key)
 }
 
 /// Save `view` to the secret sink, if any. A failure says the change is already committed.
 fn save_credential<'a, T: serde::Serialize>(
     view: &T,
     secret_to: Option<&mut SecretSink<'a>>,
-    has_idempotency_key: bool,
+    idempotency_key: Option<&str>,
 ) -> Result<Option<&'a Path>> {
     match secret_to {
         Some(sink) => {
             sink.write(view)
-                .context(undelivered_credential_context(has_idempotency_key))?;
+                .with_context(|| undelivered_credential_context(idempotency_key))?;
             Ok(Some(sink.path))
         }
         None => Ok(None),
@@ -3090,7 +3157,7 @@ fn save_credential<'a, T: serde::Serialize>(
 fn save_rotated_credential<'a>(
     rotated: &client::RotatedKeyView,
     secret_to: Option<&mut SecretSink<'a>>,
-    has_idempotency_key: bool,
+    idempotency_key: Option<&str>,
 ) -> Result<Option<&'a Path>> {
     let Some(sink) = secret_to else {
         return Ok(None);
@@ -3124,17 +3191,17 @@ fn save_rotated_credential<'a>(
             }
         }
     }
-    save_credential(rotated, Some(sink), has_idempotency_key)
+    save_credential(rotated, Some(sink), idempotency_key)
 }
 
 /// Context for a failed summary: undelivered unless the credential was already saved.
 fn summary_failure(
     error: anyhow::Error,
     saved: Option<&Path>,
-    has_idempotency_key: bool,
+    idempotency_key: Option<&str>,
 ) -> anyhow::Error {
     match saved {
-        None => error.context(undelivered_credential_context(has_idempotency_key)),
+        None => error.context(undelivered_credential_context(idempotency_key)),
         Some(path) => error.context(SummaryOutputFailed(path.to_path_buf())),
     }
 }
@@ -3163,13 +3230,13 @@ fn render_created(
     out: &mut dyn Write,
 ) -> Result<()> {
     let shared = secret_to.as_ref().is_some_and(|s| s.shares_stdout);
-    let saved = save_created_credential(created, secret_to, false)?;
+    let saved = save_created_credential(created, secret_to, None)?;
     if shared {
         return Ok(());
     }
     write_created(created, json, saved, out)
         .and_then(|()| out.flush().map_err(Into::into))
-        .map_err(|e| summary_failure(e, saved, false))
+        .map_err(|e| summary_failure(e, saved, None))
 }
 
 fn write_created(
@@ -3346,7 +3413,7 @@ fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -
     } else {
         Some(BoundedStdout::prepare(sink.is_none())?)
     };
-    let has_idempotency_key = c.has_idempotency_key();
+    let idempotency_key = c.idempotency_key();
     let rotated = match c.rotate_key(id) {
         Ok(rotated) => rotated,
         Err(err) => {
@@ -3367,14 +3434,14 @@ fn cmd_keys_rotate(c: &Client, id: &str, json: bool, secret_to: Option<&Path>) -
             return Err(err);
         }
     };
-    let saved = save_rotated_credential(&rotated, sink.as_mut(), has_idempotency_key)?;
+    let saved = save_rotated_credential(&rotated, sink.as_mut(), idempotency_key)?;
     match summary_out {
         None => Ok(()),
         Some(out) => out
             .with_writer(|w| {
                 write_rotated(&rotated, json, saved, w).and_then(|()| w.flush().map_err(Into::into))
             })
-            .map_err(|e| summary_failure(e, saved, has_idempotency_key)),
+            .map_err(|e| summary_failure(e, saved, idempotency_key)),
     }
 }
 
@@ -3387,13 +3454,13 @@ fn render_rotated(
     out: &mut dyn Write,
 ) -> Result<()> {
     let shared = secret_to.as_ref().is_some_and(|s| s.shares_stdout);
-    let saved = save_rotated_credential(rotated, secret_to, false)?;
+    let saved = save_rotated_credential(rotated, secret_to, None)?;
     if shared {
         return Ok(());
     }
     write_rotated(rotated, json, saved, out)
         .and_then(|()| out.flush().map_err(Into::into))
-        .map_err(|e| summary_failure(e, saved, false))
+        .map_err(|e| summary_failure(e, saved, None))
 }
 
 fn write_rotated(
@@ -3495,14 +3562,24 @@ fn cmd_keys_delete(c: &Client, id: &str, json: bool) -> Result<()> {
         )
 }
 
-fn cmd_plugins_list(c: &Client, plugin_type: &str, json: bool) -> Result<()> {
-    let page = c.list_plugins(plugin_type)?;
+fn cmd_plugins_list(c: &Client, plugin_type: &str, a: &ListPageArgs, json: bool) -> Result<()> {
+    let query = ListPageQuery {
+        limit: a.limit,
+        cursor: a.cursor.as_deref(),
+    };
+    let page = if a.all {
+        c.list_plugins_all(plugin_type, &query)?
+    } else {
+        c.list_plugins_with(plugin_type, &query)?
+    };
     if json {
         return print_json(&page);
     }
     if page.items.is_empty() {
-        if page.next_cursor.is_some() {
-            human_println!("(no {plugin_type} plugins on the first page; more {plugin_type} plugins available)");
+        if let Some(next) = page.next_cursor.as_deref().filter(|s| !s.is_empty()) {
+            human_println!(
+                "(no {plugin_type} plugins on this page; pass --cursor {next} for the next page, or --all to fetch all pages)"
+            );
         } else {
             human_println!("no {plugin_type} plugins");
         }
@@ -3510,10 +3587,12 @@ fn cmd_plugins_list(c: &Client, plugin_type: &str, json: bool) -> Result<()> {
     }
     let mut out = std::io::stdout().lock();
     write_plugin_rows(&page.items, &mut out)?;
-    if page.next_cursor.is_some() {
+    if let Some(next) = page.next_cursor.as_deref().filter(|s| !s.is_empty()) {
         write_terminal_line(
             &mut out,
-            format_args!("(more {plugin_type} plugins available — showing the first page)"),
+            format_args!(
+                "(more {plugin_type} plugins available; pass --cursor {next} for the next page, or --all to fetch all pages)"
+            ),
         )?;
     }
     Ok(())
@@ -3660,14 +3739,24 @@ fn cmd_plugins_reload(c: &Client, json: bool) -> Result<()> {
         )
 }
 
-fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {
-    let page = c.list_hooks()?;
+fn cmd_hooks_list(c: &Client, a: &ListPageArgs, json: bool) -> Result<()> {
+    let query = ListPageQuery {
+        limit: a.limit,
+        cursor: a.cursor.as_deref(),
+    };
+    let page = if a.all {
+        c.list_hooks_all(&query)?
+    } else {
+        c.list_hooks_with(&query)?
+    };
     if json {
         return print_json(&page);
     }
     if page.items.is_empty() {
-        if page.next_cursor.is_some() {
-            human_println!("(no hooks on the first page; more hooks available)");
+        if let Some(next) = page.next_cursor.as_deref().filter(|s| !s.is_empty()) {
+            human_println!(
+                "(no hooks on this page; pass --cursor {next} for the next page, or --all to fetch all pages)"
+            );
         } else {
             human_println!("no hooks registered");
         }
@@ -3692,8 +3781,10 @@ fn cmd_hooks_list(c: &Client, json: bool) -> Result<()> {
             h.transport.target.as_deref().unwrap_or("-"),
         );
     }
-    if page.next_cursor.is_some() {
-        human_println!("(more hooks available — showing the first page)");
+    if let Some(next) = page.next_cursor.as_deref().filter(|s| !s.is_empty()) {
+        human_println!(
+            "(more hooks available; pass --cursor {next} for the next page, or --all to fetch all pages)"
+        );
     }
     Ok(())
 }

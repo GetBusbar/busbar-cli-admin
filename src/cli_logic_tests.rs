@@ -2682,15 +2682,19 @@ fn cmd_keys_create_allow_all_and_no_pools_send_discovered_grants_in_post_body() 
 
 #[test]
 fn undelivered_credential_advises_same_key_replay_when_idempotency_key_configured() {
-    let err_with_key = summary_failure(anyhow::anyhow!("broken pipe"), None, true);
+    let err_with_key = summary_failure(anyhow::anyhow!("broken pipe"), None, Some("op-replay-1"));
     let rendered = format!("{err_with_key:#}");
     assert!(
         rendered.contains("retry with the same --idempotency-key and identical request bytes"),
         "{rendered}"
     );
+    assert!(
+        rendered.contains("--idempotency-key op-replay-1"),
+        "{rendered}"
+    );
     assert!(rendered.contains("replay window"), "{rendered}");
 
-    let err_without_key = summary_failure(anyhow::anyhow!("broken pipe"), None, false);
+    let err_without_key = summary_failure(anyhow::anyhow!("broken pipe"), None, None);
     let rendered_no_key = format!("{err_without_key:#}");
     assert!(
         rendered_no_key.contains(UNDELIVERED_CREDENTIAL),
@@ -2707,10 +2711,14 @@ fn undelivered_credential_advises_same_key_replay_when_idempotency_key_configure
     let staged = sink.temporary.clone().unwrap();
     std::fs::remove_file(&staged).unwrap();
     std::fs::write(&staged, "decoy").unwrap();
-    let err = save_credential(&created(), Some(&mut sink), true).unwrap_err();
+    let err = save_credential(&created(), Some(&mut sink), Some("op-replay-2")).unwrap_err();
     let rendered = format!("{err:#}");
     assert!(
         rendered.contains("retry with the same --idempotency-key and identical request bytes"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("--idempotency-key op-replay-2"),
         "{rendered}"
     );
 }
@@ -2751,10 +2759,10 @@ fn stale_rotation_replay_never_overwrites_newer_generation_and_saves_recovery_h1
     .unwrap();
 
     let mut sink2 = SecretSink::open(&path).unwrap();
-    save_rotated_credential(&gen2, Some(&mut sink2), false).unwrap();
+    save_rotated_credential(&gen2, Some(&mut sink2), None).unwrap();
 
     let mut sink1 = SecretSink::open(&path).unwrap();
-    let err = save_rotated_credential(&gen1, Some(&mut sink1), true)
+    let err = save_rotated_credential(&gen1, Some(&mut sink1), Some("op-stale-1"))
         .expect_err("older replayed rotation generation must not overwrite newer credential");
     let rendered = format!("{err:#}");
     assert!(
@@ -2963,7 +2971,7 @@ fn replayed_create_never_overwrites_a_rotated_credential_and_saves_recovery() {
     )
     .unwrap();
     let mut sink = SecretSink::open(&path).unwrap();
-    save_rotated_credential(&rotated, Some(&mut sink), false).unwrap();
+    save_rotated_credential(&rotated, Some(&mut sink), None).unwrap();
     drop(sink);
 
     let err = save_create_response(&path, CREATE_VK_1)
@@ -3096,16 +3104,283 @@ fn failed_recovery_write_keeps_the_stale_rotation_refusal() {
     ] {
         let path = tmp("stale-recovery-fails.json");
         let mut sink = SecretSink::open(&path).unwrap();
-        save_rotated_credential(&current, Some(&mut sink), false).unwrap();
+        save_rotated_credential(&current, Some(&mut sink), None).unwrap();
         drop(sink);
         exhaust_recovery_names(&path, tag);
         let stale: RotatedKeyView = serde_json::from_str(stale).unwrap();
         let mut sink = SecretSink::open(&path).unwrap();
-        let err = save_rotated_credential(&stale, Some(&mut sink), true).unwrap_err();
+        let err = save_rotated_credential(&stale, Some(&mut sink), Some("op-stale-2")).unwrap_err();
         assert_keeps_primary_and_recovery_failure(
             &err,
             &["refusing to overwrite", "preserved newer credential"],
         );
         assert_eq!(saved_json(&path)["token"], "bbk_current");
     }
+}
+
+#[test]
+fn list_commands_parse_pagination_and_filter_flags() {
+    let keys_cli = Cli::try_parse_from([
+        "busbar-admin",
+        "keys",
+        "list",
+        "--all",
+        "--limit",
+        "50",
+        "--cursor",
+        "cur_1",
+        "--enabled",
+        "true",
+        "--prefix",
+        "vk_",
+        "--group",
+        "team-a",
+        "--include",
+        "tombstoned",
+    ])
+    .expect("keys list flags should parse");
+    match keys_cli.command {
+        Command::Keys(KeysCmd::List(a)) => {
+            assert!(a.all);
+            assert_eq!(a.limit, Some(50));
+            assert_eq!(a.cursor.as_deref(), Some("cur_1"));
+            assert_eq!(a.enabled, Some(true));
+            assert_eq!(a.prefix.as_deref(), Some("vk_"));
+            assert_eq!(a.group.as_deref(), Some("team-a"));
+            assert_eq!(a.include.as_deref(), Some("tombstoned"));
+        }
+        _ => panic!("expected KeysCmd::List"),
+    }
+
+    let hooks_cli = Cli::try_parse_from([
+        "busbar-admin",
+        "hooks",
+        "list",
+        "--all",
+        "--limit",
+        "100",
+        "--cursor",
+        "cur_h",
+    ])
+    .expect("hooks list flags should parse");
+    match hooks_cli.command {
+        Command::Hooks(HooksCmd::List(a)) => {
+            assert!(a.all);
+            assert_eq!(a.limit, Some(100));
+            assert_eq!(a.cursor.as_deref(), Some("cur_h"));
+        }
+        _ => panic!("expected HooksCmd::List"),
+    }
+
+    let plugins_cli = Cli::try_parse_from([
+        "busbar-admin",
+        "plugins",
+        "list",
+        "--type",
+        "hooks",
+        "--all",
+        "--limit",
+        "25",
+        "--cursor",
+        "cur_p",
+    ])
+    .expect("plugins list flags should parse");
+    match plugins_cli.command {
+        Command::Plugins(PluginsCmd::List { plugin_type, page }) => {
+            assert_eq!(plugin_type, "hooks");
+            assert!(page.all);
+            assert_eq!(page.limit, Some(25));
+            assert_eq!(page.cursor.as_deref(), Some("cur_p"));
+        }
+        _ => panic!("expected PluginsCmd::List"),
+    }
+
+    for bad_limit in ["0", "1001"] {
+        assert!(
+            Cli::try_parse_from(["busbar-admin", "keys", "list", "--limit", bad_limit]).is_err(),
+            "keys list --limit {bad_limit} must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["busbar-admin", "hooks", "list", "--limit", bad_limit]).is_err(),
+            "hooks list --limit {bad_limit} must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["busbar-admin", "plugins", "list", "--limit", bad_limit]).is_err(),
+            "plugins list --limit {bad_limit} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn list_keys_hooks_plugins_pagination_and_cycle_detection() {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let replies = vec![
+        r#"{"items":[{"id":"vk_1","name":"k1","state":"active","enabled":true,"created_at":1}],"next_cursor":"c2"}"#,
+        r#"{"items":[{"id":"vk_2","name":"k2","state":"active","enabled":true,"created_at":2}],"next_cursor":null}"#,
+        r#"{"items":[{"name":"h1","kind":"pre","transport":{"kind":"http"},"prompt":"user","global":true}],"next_cursor":"hc2"}"#,
+        r#"{"items":[{"name":"h2","kind":"post","transport":{"kind":"http"},"prompt":"user","global":false}],"next_cursor":null}"#,
+        r#"{"items":[{"name":"p1","type":"store","loader":"builtin"}],"next_cursor":"pc2"}"#,
+        r#"{"items":[{"name":"p2","type":"store","loader":"dynamic"}],"next_cursor":null}"#,
+        // Cycle detection test: repeated cursor on keys list --all.
+        r#"{"items":[{"id":"vk_loop","name":"loop","state":"active","enabled":true,"created_at":1}],"next_cursor":"loop_cur"}"#,
+        r#"{"items":[{"id":"vk_loop2","name":"loop2","state":"active","enabled":true,"created_at":2}],"next_cursor":"loop_cur"}"#,
+    ];
+    let expected_requests = replies.len();
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for body in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req.lines().next().unwrap_or_default().to_string();
+            seen.push(first_line);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+        seen
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default()).unwrap();
+
+    let keys = client
+        .list_keys_all(&ListKeysQuery {
+            enabled: Some(true),
+            prefix: Some("vk_"),
+            group: Some("eng"),
+            limit: Some(1),
+            cursor: None,
+            include: Some("tombstoned"),
+        })
+        .unwrap();
+    assert_eq!(keys.items.len(), 2);
+    assert_eq!(keys.items[0].id, "vk_1");
+    assert_eq!(keys.items[1].id, "vk_2");
+    assert_eq!(keys.next_cursor, None);
+
+    let hooks = client
+        .list_hooks_all(&ListPageQuery {
+            limit: Some(1),
+            cursor: None,
+        })
+        .unwrap();
+    assert_eq!(hooks.items.len(), 2);
+    assert_eq!(hooks.items[0].name, "h1");
+    assert_eq!(hooks.items[1].name, "h2");
+    assert_eq!(hooks.next_cursor, None);
+
+    let plugins = client
+        .list_plugins_all(
+            "store",
+            &ListPageQuery {
+                limit: Some(1),
+                cursor: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(plugins.items.len(), 2);
+    assert_eq!(plugins.items[0].name, "p1");
+    assert_eq!(plugins.items[1].name, "p2");
+    assert_eq!(plugins.next_cursor, None);
+
+    let loop_err = client
+        .list_keys_all(&ListKeysQuery::default())
+        .expect_err("repeated cursor must fail closed");
+    assert!(
+        loop_err.to_string().contains("repeated cursor"),
+        "unexpected error: {loop_err:#}"
+    );
+
+    let seen = worker.join().unwrap();
+    assert_eq!(seen.len(), expected_requests);
+    assert!(seen[0].contains("enabled=true"), "{}", seen[0]);
+    assert!(seen[0].contains("prefix=vk_"), "{}", seen[0]);
+    assert!(seen[0].contains("group=eng"), "{}", seen[0]);
+    assert!(seen[0].contains("limit=1"), "{}", seen[0]);
+    assert!(seen[0].contains("include=tombstoned"), "{}", seen[0]);
+    assert!(seen[1].contains("cursor=c2"), "{}", seen[1]);
+    assert!(seen[2].contains("limit=1"), "{}", seen[2]);
+    assert!(seen[3].contains("cursor=hc2"), "{}", seen[3]);
+    assert!(seen[4].contains("type=store"), "{}", seen[4]);
+    assert!(seen[5].contains("cursor=pc2"), "{}", seen[5]);
+}
+
+#[test]
+fn auto_generated_idempotency_key_sent_and_surfaced_on_uncertain_failure() {
+    use std::io::{Read as _, Write as _};
+    let k1 = client::generate_idempotency_key().unwrap();
+    let k2 = client::generate_idempotency_key().unwrap();
+    assert_eq!(k1.len(), 36);
+    assert!(client::is_valid_idempotency_key(&k1));
+    assert!(client::is_valid_idempotency_key(&k2));
+    assert_ne!(k1, k2);
+
+    // Verify which commands auto-generate an idempotency key.
+    for argv in [
+        &["busbar-admin", "keys", "create", "svc"][..],
+        &["busbar-admin", "keys", "rotate", "vk_1"][..],
+        &["busbar-admin", "config", "apply", "cfg.json"][..],
+        &["busbar-admin", "plugins", "install", "p.tar.gz"][..],
+        &["busbar-admin", "plugins", "reload"][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        assert!(
+            command_auto_generates_idempotency_key(&cli.command),
+            "expected auto idempotency key for {argv:?}"
+        );
+    }
+    for argv in [
+        &["busbar-admin", "keys", "revoke", "vk_1"][..],
+        &["busbar-admin", "keys", "delete", "vk_1"][..],
+        &["busbar-admin", "plugins", "inspect", "p.tar.gz"][..],
+        &["busbar-admin", "keys", "list"][..],
+        &["busbar-admin", "info"][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        assert!(
+            !command_auto_generates_idempotency_key(&cli.command),
+            "unexpected auto idempotency key for {argv:?}"
+        );
+    }
+
+    // Wire test: auto-generated key is sent on keys rotate and printed when 503 leaves outcome uncertain.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let resp =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes()).unwrap();
+        req
+    });
+
+    let client = Client::new(&format!("http://{address}"), "token", Tls::default())
+        .unwrap()
+        .with_auto_idempotency_key(&k1)
+        .unwrap();
+    assert!(!client.has_explicit_idempotency_key());
+    assert_eq!(client.idempotency_key(), Some(k1.as_str()));
+
+    let err = client
+        .rotate_key("vk_1")
+        .expect_err("503 on rotate must return uncertain mutation error");
+    let raw_req = worker.join().unwrap();
+    let lower_req = raw_req.to_ascii_lowercase();
+    assert!(
+        lower_req.contains(&format!("idempotency-key: {}", k1.to_ascii_lowercase())),
+        "expected Idempotency-Key header in request:\n{raw_req}"
+    );
+    let rendered = format!("{err:#}");
+    assert!(
+        rendered.contains(&format!("--idempotency-key {k1}")),
+        "uncertain failure must print the auto-generated key for safe replay: {rendered}"
+    );
 }

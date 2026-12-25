@@ -48,6 +48,7 @@ rust-check:
     - cargo fmt --check
     - cargo clippy --locked --all-targets -- -D warnings # clippy checks every target; cargo test compiles and runs them
     - cargo test --locked
+    - bash scripts/ci/cargo-deny-check.sh
     - bash scripts/tests/qualify-artifacts.sh
     - bash scripts/tests/release-retry.sh
     - bash scripts/tests/release-staged.sh

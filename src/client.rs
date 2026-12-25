@@ -1204,6 +1204,7 @@ impl Client {
     }
 
     /// `GET /api/v1/admin/keys` — one page (default 200).
+    #[cfg(test)]
     pub fn list_keys(&self) -> Result<KeyPage> {
         self.list_keys_with(&ListKeysQuery::default())
     }
@@ -1480,6 +1481,7 @@ impl Client {
 
     /// `GET /api/v1/admin/plugins?type=` — the plugin catalog for one plugin type
     /// (`auth` | `hooks` | `secret` | `store` | `export` | `plane` | `transport`).
+    #[cfg(test)]
     pub fn list_plugins(&self, plugin_type: &str) -> Result<PluginPage> {
         self.list_plugins_with(plugin_type, &ListPageQuery::default())
     }
@@ -1616,6 +1618,7 @@ impl Client {
     }
 
     /// `GET /api/v1/admin/hooks` — the hook registry (a `{items, next_cursor}` page).
+    #[cfg(test)]
     pub fn list_hooks(&self) -> Result<HookPage> {
         self.list_hooks_with(&ListPageQuery::default())
     }

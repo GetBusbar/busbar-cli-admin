@@ -7,12 +7,12 @@ set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 
-REV="6668cb005492f9c8c6e6feb3a223c5ff0c7c2ec8"
+REV="d92a42c7c2c703f97b7873f5d65bc4d17701a01d"
 case "$(uname -sm)" in
-  "Darwin arm64")                 target="aarch64-apple-darwin";     sum="4bacf67ac8b5866e278ba3892bfa1441fc65c780d3a818601f4ee42c6a6d391b" ;;
-  "Darwin x86_64")                target="x86_64-apple-darwin";      sum="42de2dccb988e34d8a3c801545744c94422d6200a20cedc24cbe13f3c6aa0d91" ;;
-  "Linux aarch64"|"Linux arm64")  target="aarch64-unknown-linux-gnu"; sum="c6d65e55e8b8585bdd59fb64acde7c77b08b6f4b540e113b90aaae2342df0353" ;;
-  "Linux x86_64")                 target="x86_64-unknown-linux-gnu"; sum="88a85eec54e8a8f5b094c73457fb63c3d4183ee4bc5d093198a6422b8381bf93" ;;
+  "Darwin arm64")                 target="aarch64-apple-darwin";     sum="a75aa182e69ab3d0cd0f50318c0168e708e93fc9b72578f2759eb9708aa3313b" ;;
+  "Darwin x86_64")                target="x86_64-apple-darwin";      sum="2ab0ba05669ebd40533b98d7af026c86167ae681b865d504f8fcaad74be99579" ;;
+  "Linux aarch64"|"Linux arm64")  target="aarch64-unknown-linux-gnu"; sum="1529fd338c57e851c84fa25d0d530428c5427ce0f94adfaf9e4bd02bab64758e" ;;
+  "Linux x86_64")                 target="x86_64-unknown-linux-gnu"; sum="2731da0f04b79fac5182201df05a11a519cfa02cfc6f280d46fc308fa7dba79b" ;;
   *) echo "mirror: unsupported host $(uname -sm)" >&2; exit 1 ;;
 esac
 
@@ -49,4 +49,8 @@ fi
 
 chmod 755 "$work/$bin"
 rm -f "$hdr"
-"$work/$bin" mirror
+if [ "${1:-}" = "rebaseline" ]; then
+  "$work/$bin" mirror rebaseline --push
+else
+  "$work/$bin" mirror
+fi

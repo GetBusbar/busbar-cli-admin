@@ -28,7 +28,7 @@ deprecated-freeze-check:
   script:
     - grep -q '^version = "0.2.4"$' Cargo.toml
     - grep -q '"version": "1.5.5"' openapi.json
-    - '! grep -q ''"version": "1.6.'' openapi.json'
+    - 'if grep -q "\"version\": \"1.6." openapi.json; then exit 1; fi'
     - 'test ! -e build.rs && test ! -e deny.toml && test ! -e release/allowed_signers'
 
 # Scrubbed one-way GitHub mirror (GetBusbar public org only, fail-closed; OpenBao ci-kv role github-mirror / github-mirror-tag).

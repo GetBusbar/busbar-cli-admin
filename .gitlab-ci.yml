@@ -26,10 +26,15 @@ deprecated-freeze-check:
   stage: check
   tags: ["native"]
   script:
-    - grep -q '^version = "0.2.4"$' Cargo.toml
-    - grep -q '"version": "1.5.5"' openapi.json
-    - 'if grep -q "\"version\": \"1.6." openapi.json; then exit 1; fi'
-    - 'test ! -e build.rs && test ! -e deny.toml && test ! -e release/allowed_signers'
+    - |
+      set -eu
+      grep -q '^version = "0.2.4"$' Cargo.toml
+      grep -q '"version": "1.5.5"' openapi.json
+      if grep -q '"version": "1.6\.' openapi.json; then
+        echo "FAIL: openapi.json still references 1.6.x" >&2
+        exit 1
+      fi
+      test ! -e build.rs && test ! -e deny.toml && test ! -e release/allowed_signers
 
 # Scrubbed one-way GitHub mirror (GetBusbar public org only, fail-closed; OpenBao ci-kv role github-mirror / github-mirror-tag).
 # Kept active until example-private/infra retires project 4 from github/repositories.json so watch:github-mirror stays green

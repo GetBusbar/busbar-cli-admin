@@ -1,26 +1,13 @@
 [package]
 name = "busbar-admin"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 license = "Apache-2.0"
 description = "A human-facing CLI for the busbar gateway's admin API (/api/v1/admin)."
-repository = "https://github.com/GetBusbar/busbar-cli-admin"
+repository = "https://github.com/GetBusbar/busbar-admin"
 readme = "README.md"
 keywords = ["busbar", "llm", "gateway", "admin", "cli"]
 categories = ["command-line-utilities"]
-
-[features]
-default = ["non-fips"]
-# Software AWS-LC (non-FIPS). Mutually exclusive with `fips`.
-non-fips = ["rustls/aws_lc_rs", "aws-lc-rs/aws-lc-sys"]
-# AWS-LC FIPS in FIPS mode: approved suites and groups only, in Engine's FIPS key exchange order (src/tls.rs).
-# Build with `--no-default-features --features fips` (mutually exclusive with `non-fips`); `aws-lc-rs/fips`
-# binds all runtime cryptographic operations to `aws-lc-fips-sys` and `src/tls.rs` asserts `provider.fips()`
-# at startup. Upstream `rustls/fips` (0.23.46) still transitively enables `aws-lc-rs/aws-lc-sys` at compile
-# time because `rustls`'s `fips` feature depends on `rustls/aws_lc_rs`; `aws-lc-rs` routes all runtime crypto
-# exclusively through `aws-lc-fips-sys` when `fips` is active, and strict single-module Enterprise builds
-# patch `aws-lc-rs` via the Enterprise FIPS overlay.
-fips = ["rustls/fips", "aws-lc-rs/fips"]
 
 [[bin]]
 name = "busbar-admin"
@@ -28,20 +15,11 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
-# TLS is rustls on AWS-LC, Engine's provider and policy (src/tls.rs); reqwest brings no provider of its own,
-# so ring is in no build.
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots-no-provider"] }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12"] }
-aws-lc-rs = { version = "1.19", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = "1"
 anyhow = "1"
-base64 = "0.23"
-bytes = "1"
-zeroize = "1"
-
-[target.'cfg(unix)'.dependencies]
-nix = { version = "0.29", features = ["fs", "poll", "signal", "pthread"] }
+base64 = "0.22"
 
 [profile.release]
 strip = true
